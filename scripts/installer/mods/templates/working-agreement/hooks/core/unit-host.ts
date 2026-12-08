@@ -1,10 +1,18 @@
 import type { DialogKey } from '../domain/dialogs'
+import type { HostStatus } from '../domain/liveness'
 import { isIssueNumber } from '../lib/guards'
+import type { ReadFailure } from '../lib/read'
+import { fail, settle, succeed } from '../lib/result'
+import type { Result } from '../lib/result'
+import { describeReadFailure } from '../domain/read-direction'
 import type { EnginePort } from './engine-port'
-import { isInsideHerdr, listHerdrWorktrees, readField, runHerdr, runHerdrText } from './herdr-worktrees'
+import { HerdrError, isInsideHerdr, listHerdrWorktrees, readField, runHerdr, runHerdrText } from './herdr-worktrees'
 
 /** A spawned unit's workspace in its host. */
 export interface UnitWorkspace { issue: number; workspaceId: string; path: string }
+
+/** The workspace a herdr read found before it failed, kept so its failure names the real id; unset until its listing finds one. */
+export interface FoundWorkspace { workspaceId?: string }
 
 /**
  * What starting a unit session needs: the coordinator's checkout, the unit, its branch, its workspace if one is open, the branch's
@@ -17,12 +25,12 @@ interface StartRequest { root: string; issue: number; branch: string; workspace:
  * The claude arguments a start carries are opaque to the host, which passes them on unchanged.
  */
 export interface UnitHost {
-  list: (port: EnginePort, isStrict?: boolean) => Promise<UnitWorkspace[]>
-  state: (port: EnginePort, workspace: UnitWorkspace | undefined, idleWaitMs: number, isStrict?: boolean) => Promise<SessionState>
+  list: (port: EnginePort) => Promise<UnitWorkspace[]>
+  state: (port: EnginePort, workspace: UnitWorkspace | undefined, idleWaitMs: number) => Promise<SessionState>
   isBlocked: (port: EnginePort, workspace: UnitWorkspace) => Promise<boolean>
   start: (port: EnginePort, request: StartRequest) => Promise<void>
   name: (port: EnginePort, workspace: UnitWorkspace) => Promise<boolean>
-  close: (port: EnginePort, workspace: UnitWorkspace) => Promise<void>
+  close: (port: EnginePort, workspace: UnitWorkspace, timeoutMs: number) => Promise<void>
   screen: (port: EnginePort, workspace: UnitWorkspace) => Promise<string>
   keys: (port: EnginePort, workspace: UnitWorkspace, key: DialogKey) => Promise<void>
 }
@@ -32,7 +40,8 @@ type SessionState = 'none' | 'idle' | 'working'
 
 /** Every spawned workspace's label is this followed by the issue number; the cap counts them. */
 const labelPrefix = 'wa-spawn:'
-const agentStartTimeoutMs = 60000
+// why: with an initial prompt herdr's start wait ends only with the first turn and proves nothing; it stays to surface agent_not_ready, a startup dialog herdr reports within seconds.
+const agentStartTimeoutMs = 20000
 const blockedWaitMs = 1000
 
 /**
@@ -40,24 +49,35 @@ const blockedWaitMs = 1000
  * that pane, since herdr names an agent only when its start wait succeeds, and a slow start leaves a running session unnamed.
  */
 const herdrHost: UnitHost = {
-  list: async (port, isStrict) => (await listHerdrWorktrees(port, labelPrefix, isStrict)).flatMap(({ name, workspaceId, path }) => {
-    if (isIssueNumber(Number(name))) return [{ issue: Number(name), workspaceId, path }]
-    if (isStrict) throw new Error(`herdr lists workspace ${workspaceId} labelled ${labelPrefix}${name}, which names no issue`)
-    return []
+  list: async port => (await listHerdrWorktrees(port, label => label.startsWith(labelPrefix))).map(({ name, workspaceId, path }) => {
+    if (!isIssueNumber(Number(name))) throw new Error(`herdr lists workspace ${workspaceId} labelled ${labelPrefix}${name}, which names no issue`)
+    return { issue: Number(name), workspaceId, path }
   }),
-  state: async (port, workspace, idleWaitMs, isStrict) => {
-    const pane = workspace ? (await listLivePanes(port, workspace.workspaceId, isStrict)).find(hasAgent) : undefined
+  state: async (port, workspace, idleWaitMs) => {
+    const pane = workspace ? (await listLivePanes(port, workspace.workspaceId)).find(hasAgent) : undefined
     if (!pane) return 'none'
     if (idleWaitMs <= 0) return 'working'
-    const isIdle = await runHerdrText(port, ['agent', 'wait', String(readField(pane, 'pane_id')), '--until', 'idle', '--until', 'done', '--timeout', String(idleWaitMs)],
-      idleWaitMs + 5000).then(() => true, () => false)
-    return isIdle ? 'idle' : 'working'
+    try {
+      await runHerdrText(port, ['agent', 'wait', String(readField(pane, 'pane_id')), '--until', 'idle', '--until', 'done', '--timeout', String(idleWaitMs)],
+        idleWaitMs + 5000)
+      return 'idle'
+    } catch (error) {
+      // why: only herdr's timeout code says the agent stayed busy; any other failure, such as agent_not_found, leaves the session unread.
+      if (error instanceof HerdrError && error.code === 'timeout') return 'working'
+      throw error
+    }
   },
-  // why: herdr's wait answers at once for a state already reached, so a short timeout reads the current state without polling.
+  // why: herdr's wait answers at once for a state already reached, so a short timeout reads the current state without polling; only its timeout code says the agent is not blocked, and any other failure leaves it unread.
   isBlocked: async (port, workspace) => {
     const pane = readField((await listLivePanes(port, workspace.workspaceId)).find(hasAgent), 'pane_id')
     if (typeof pane !== 'string') return false
-    return runHerdrText(port, ['agent', 'wait', pane, '--until', 'blocked', '--timeout', String(blockedWaitMs)], blockedWaitMs + 5000).then(() => true, () => false)
+    try {
+      await runHerdrText(port, ['agent', 'wait', pane, '--until', 'blocked', '--timeout', String(blockedWaitMs)], blockedWaitMs + 5000)
+      return true
+    } catch (error) {
+      if (error instanceof HerdrError && error.code === 'timeout') return false
+      throw error
+    }
   },
   start: async (port, { root, issue, branch, workspace, checkout, argv }) => {
     const pane = workspace ? await findIdlePane(port, workspace.workspaceId) : await openWorktree(port, root, issue, branch, checkout)
@@ -66,13 +86,13 @@ const herdrHost: UnitHost = {
   },
   // why: herdr names an agent only when its start wait succeeds; a rename of the agent in the pane names one that wait missed.
   name: async (port, workspace) => {
-    const pane = readField((await listLivePanes(port, workspace.workspaceId, true)).find(hasAgent), 'pane_id')
+    const pane = readField((await listLivePanes(port, workspace.workspaceId)).find(hasAgent), 'pane_id')
     if (typeof pane !== 'string') return false
     await runHerdrText(port, ['agent', 'rename', pane, unitAgent(workspace.issue)])
     return true
   },
-  close: async (port, workspace) => {
-    await runHerdrText(port, ['workspace', 'close', workspace.workspaceId])
+  close: async (port, workspace, timeoutMs) => {
+    await runHerdrText(port, ['workspace', 'close', workspace.workspaceId], timeoutMs)
   },
   // why: a dialog is always on the visible screen, which herdr reads in every state, where a longer read needs the unit idle.
   screen: async (port, workspace) => runHerdrText(port, ['agent', 'read', await readAgentPane(port, workspace), '--source', 'visible']),
@@ -94,12 +114,46 @@ export function unitAgent(issue: number): string {
  * Names the herdr target of an issue's unit session: the pane its agent runs in, whatever name herdr gave it.
  * @param port - The engine calls.
  * @param issue - The issue number.
- * @returns The pane, or the agent name when no unit workspace holds a running agent.
+ * @returns The pane, or the agent name when herdr's answers show no unit workspace holding a running agent; a failure naming herdr's
+ * answer when they cannot be read.
  */
-export async function readUnitTarget(port: EnginePort, issue: number): Promise<string> {
-  const workspace = (await herdrHost.list(port)).find(each => each.issue === issue)
-  const pane = workspace ? readField((await listLivePanes(port, workspace.workspaceId)).find(hasAgent), 'pane_id') : undefined
-  return typeof pane === 'string' ? pane : unitAgent(issue)
+export async function readUnitTarget(port: EnginePort, issue: number): Promise<Result<string>> {
+  // read site: unit-host.readUnitTarget
+  const found: FoundWorkspace = {}
+  const read = await settle((async () => {
+    const workspace = (await herdrHost.list(port)).find(each => each.issue === issue)
+    found.workspaceId = workspace?.workspaceId
+    return workspace ? readField((await listLivePanes(port, workspace.workspaceId)).find(hasAgent), 'pane_id') : undefined
+  })())
+  if (!read.isOk) return fail(`${describeReadFailure(describeHerdrFailure(issue, read.error, found.workspaceId))}; nothing read`)
+  return succeed(typeof read.value === 'string' ? read.value : unitAgent(issue))
+}
+
+/**
+ * Reads the host's status of a unit's agent now: blocked, else idle or done, else working; a workspace whose panes run no agent reads none.
+ * @param port - The engine calls.
+ * @param host - The session host.
+ * @param workspace - The unit's workspace.
+ * @param idleWaitMs - How long to wait for the agent to show idle; the wait answers at once for a state already reached.
+ * @returns The status.
+ * @throws When the host's answer cannot be read.
+ */
+export async function readHostStatus(port: EnginePort, host: UnitHost, workspace: UnitWorkspace, idleWaitMs: number): Promise<HostStatus | 'none'> {
+  if (await host.isBlocked(port, workspace)) return 'blocked'
+  return host.state(port, workspace, idleWaitMs)
+}
+
+/**
+ * Names a failed herdr read of a unit's workspace or session as a read failure.
+ * @param issue - The unit's issue.
+ * @param error - The message of what herdr's read threw.
+ * @param workspaceId - The unit's workspace, when the read got as far as finding it.
+ * @returns The failure, checked against herdr's own lists.
+ */
+export function describeHerdrFailure(issue: number, error: string, workspaceId?: string): ReadFailure {
+  return { what: `#${issue}'s herdr workspace and session`, isPlural: true, error,
+    check: workspaceId ? `\`herdr workspace list\` and \`herdr pane list --workspace ${workspaceId}\``
+      : `\`herdr workspace list\`, then \`herdr pane list --workspace\` with the id of the workspace labelled ${labelPrefix}${issue}` }
 }
 
 /**
@@ -161,15 +215,14 @@ async function findIdlePane(port: EnginePort, workspaceId: string): Promise<stri
  * Lists a unit workspace's panes; a workspace closed since it was listed has none.
  * @param port - The engine calls.
  * @param workspaceId - The workspace.
- * @param isStrict - Whether an answer without a pane list throws instead of reading as none.
  * @returns The panes, empty when the workspace is gone.
- * @throws When herdr fails while the workspace still exists.
+ * @throws When herdr fails or answers malformed while the workspace still exists, or its workspace list cannot be read.
  */
-async function listLivePanes(port: EnginePort, workspaceId: string, isStrict = false): Promise<unknown[]> {
+async function listLivePanes(port: EnginePort, workspaceId: string): Promise<unknown[]> {
   try {
-    return await listPanes(port, workspaceId, isStrict)
+    return await listPanes(port, workspaceId)
   } catch (error) {
-    if ((await herdrHost.list(port, isStrict)).some(workspace => workspace.workspaceId === workspaceId)) throw error
+    if ((await herdrHost.list(port)).some(workspace => workspace.workspaceId === workspaceId)) throw error
     return []
   }
 }
@@ -178,14 +231,21 @@ async function listLivePanes(port: EnginePort, workspaceId: string, isStrict = f
  * Lists a workspace's panes as herdr reports them.
  * @param port - The engine calls.
  * @param workspaceId - The workspace.
- * @param isStrict - Whether an answer without a pane list throws instead of reading as none.
  * @returns The panes, empty when herdr names none.
- * @throws When herdr fails, or, when strict, answers without a pane list.
+ * @throws When herdr fails, answers without a pane list, or with an entry it cannot read.
  */
-async function listPanes(port: EnginePort, workspaceId: string, isStrict = false): Promise<unknown[]> {
+async function listPanes(port: EnginePort, workspaceId: string): Promise<unknown[]> {
   const panes = readField(await runHerdr(port, ['pane', 'list', '--workspace', workspaceId]), 'result', 'panes')
-  if (isStrict && !Array.isArray(panes)) throw new Error(`herdr answered pane list of workspace ${workspaceId} without a pane list`)
-  return Array.isArray(panes) ? panes as unknown[] : []
+  if (!Array.isArray(panes)) throw new Error(`herdr answered pane list of workspace ${workspaceId} without a pane list`)
+  panes.forEach((pane: unknown, index: number) => {
+    const agent = readField(pane, 'agent')
+    // why: an entry read as no agent would show a running session as none, which retire, close and the spawn cap act on.
+    if (typeof pane !== 'object' || pane === null || agent !== undefined && agent !== null && typeof agent !== 'string'
+      || typeof agent === 'string' && typeof readField(pane, 'pane_id') !== 'string') {
+      throw new Error(`herdr answered pane list of workspace ${workspaceId} with entry ${index + 1} malformed`)
+    }
+  })
+  return panes as unknown[]
 }
 
 /**

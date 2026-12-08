@@ -6,10 +6,10 @@ interface GithubSample {
 /** Representative GitHub responses shared by the test fakes and the manual shape check. */
 export const githubSamples = {
   issue: [
-    { status: null, body: { data: { repository: { issue: { state: 'OPEN', title: 't', url: 'https://github.com/o/r/issues/1', labels: { nodes: [{ name: 'ready-for-agent' }] } } } } } },
-    { status: null, body: { data: { repository: { issue: { state: 'CLOSED', title: 't', url: 'https://github.com/o/r/issues/1', labels: { nodes: [{ name: 'ready-for-agent' }] } } } } } },
+    { status: null, body: { data: { repository: { issue: { state: 'OPEN', title: 't', url: 'https://github.com/o/r/issues/1', labels: { nodes: [{ name: 'ready-for-agent' }] }, parent: null } } } } },
+    { status: null, body: { data: { repository: { issue: { state: 'CLOSED', title: 't', url: 'https://github.com/o/r/issues/1', labels: { nodes: [{ name: 'ready-for-agent' }] }, parent: null } } } } },
   ] satisfies [GithubSample, GithubSample],
-  'sub-issues': [{ status: null, body: [{ state: 'open', labels: ['ready-for-agent'] }] }] satisfies [GithubSample],
+  'sub-issues': [{ status: null, body: [{ number: 2, state: 'open', labels: ['ready-for-agent'] }] }] satisfies [GithubSample],
   'issue-comments': [{ status: null, body: [{ url: 'https://github.com/o/r/issues/1#issuecomment-1', createdAt: '1970-01-01T00:00:00.003Z' }] }] satisfies [GithubSample],
   'pull-requests': [{ status: null, body: { data: { repository: { nameWithOwner: 'owner/repo', defaultBranchRef: { name: 'main' }, pullRequests: {
     nodes: [{ number: 5, state: 'OPEN', url: 'https://github.test/pull/5', headRefOid: 'c1', baseRefName: 'main', body: '', isCrossRepository: false,

@@ -1,7 +1,9 @@
 import { findFlow, resolveUnitFlow } from '../domain/flow-definitions'
 import type { EnginePort } from './engine-port'
 import { locatePosition } from './position'
-import { readDeclaration, readSession, readSessionMirrors } from './record-store'
+import { readDeclaration } from './record-declarations'
+import { readSession } from './session-records'
+import { readUnitSession } from './spawn-record'
 
 /** The one form `expects` takes: the unit step the message was written for. */
 const stepForm = /^step:([\w-]+)$/
@@ -24,8 +26,9 @@ export async function judgeExpects(port: EnginePort, issue: number, kind: string
   }
   const id = typeof expects === 'string' ? stepForm.exec(expects)?.[1] : undefined
   if (!id) return 'expects must be step:<id>, a step of the unit\'s declared flow'
-  const record = (await readSessionMirrors(port)).map(mirror => mirror.session).find(session => !session.role && session.unit?.issues.includes(issue))
-  const flow = record?.unit ? findFlow((await readDeclaration(port, record.unit))?.flow ?? null) : undefined
+  const resolved = await readUnitSession(port, issue, { live: true })
+  if (!resolved.isOk) return `${resolved.error}, so no step can be expected`
+  const flow = findFlow((await readDeclaration(port, resolved.value.unit))?.flow ?? null)
   if (!flow) return `#${issue}'s unit has no declared flow this session can read, so no step can be expected`
   // why: a child unit ends with Integrate in place of PR, and both are steps the unit may be expected at.
   const steps = new Set([...flow.steps, ...resolveUnitFlow(flow, true).steps].map(step => step.id))

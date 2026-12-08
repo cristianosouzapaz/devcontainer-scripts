@@ -3,7 +3,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from './kit'
 import { readContentTree } from '../../hooks/lib/git'
-import { conformanceCheckout, gitCheckArgs, gitChecks, treeChecks } from './graph-fixture'
+import { conformanceCheckout, conformanceGraph, gitCheckArgs, gitChecks, headSwitches, treeChecks } from './graph-fixture'
 import { createTestPort, createWorld, gitAnswerNames, root } from './world'
 
 /** What the world's process hook answers a git command with. */
@@ -38,6 +38,11 @@ for (const { command, exitCode, stdout, stdin, dirty, staged, label } of gitChec
   })
 }
 
+test('every branch the real-git harness creates from HEAD is dated in the model as the harness creates it', () => {
+  const made = headSwitches.flatMap(({ args, at }) => args[0] === 'switch' && args[1] === '-c' ? [[args[2], at]] : args[0] === 'branch' ? [[args[1], at]] : [])
+  expect(Object.fromEntries(made)).toEqual(conformanceGraph.createdAt)
+})
+
 test('every git answer entry has a real-git fixture row', async (_$, on) => {
   const world = createWorld(on, conformanceCheckout)
   const port = createTestPort(world)
@@ -49,7 +54,7 @@ test('every git answer entry has a real-git fixture row', async (_$, on) => {
 for (const { commits: [a, b], isSame, dirty } of treeChecks) {
   test(`the world's commit graph gives ${a} and ${b} ${isSame ? 'the same tree' : 'different trees'}, as git does`, async (_$, on) => {
     const run = arrangeGraphWorld(on, dirty)
-    const processes = { run: async (argv: string[]) => ({ ...await run(argv), stderr: '' }) }
+    const processes = { run: async (argv: string[]) => ({ ...await run(argv), stderr: '', isStdoutTruncated: false, isStderrTruncated: false }) }
     const tree = async (revision: string) => revision === 'WORKTREE'
       ? readContentTree(processes, root, '/repo.git/working-agreement/.index-check')
       : (await run(['git', 'rev-parse', `${revision}^{tree}`])).stdout

@@ -1,6 +1,6 @@
-import { readDecisionReasoning } from './delegated-decision'
 import { describeReds } from './records'
 import type { RedPin } from './records'
+import { commentUrl } from './delegated-decision'
 
 /** A user's step a coordinator takes for a delegated unit: approve a diagnosis, skip a step with a reason, or declare a follow-up. */
 export type UserStep = ApproveStep | SkipStep | FollowUpStep
@@ -20,7 +20,6 @@ export const relayContract = 'Relayed means sent, not applied: send the unit not
   + 'with a done naming the outcome (applied, refused, or did not finish). If no done arrives, read the unit\'s pane (unit_read) and the user\'s /flow inbox: '
   + 'the unit may not have read the step yet, or its done may not have been sent, which its mod resends at its next prompt or, when it cannot, '
   + 'tells the user about in that pane.'
-const commentUrl = /^https:\/\/\S+#issuecomment-\d+$/
 
 /**
  * Writes the command a step runs, as the user would type it: a step message carries it as its body.
@@ -84,39 +83,11 @@ export function describeUnpinned(pin: Exclude<RedPin, { kind: 'pinned' }>, diagn
 }
 
 /**
- * Names a step as its delegated decision's Choice must name it, exactly.
+ * Names a step by its command, as results and refusals word it.
  * @param step - The step.
- * @returns The text the Choice contains.
+ * @returns The command's name, such as `/flow skip diagnose`.
  */
 export function nameStep(step: UserStep): string {
   if (step.kind === 'approve') return '/flow approve'
   return step.kind === 'skip' ? `/flow skip ${step.step}` : `/flow follow-up #${step.issue}`
-}
-
-/**
- * Lists what a step's decision cites in its Choice or Reason, to show it read what the step rests on.
- * @param step - The step.
- * @param red - For an approval, the red command the diagnosis was written on.
- * @returns The citations.
- */
-function listCitations(step: UserStep, red: string): string[] {
-  if (step.kind === 'approve') return [step.diagnosis, red]
-  return step.kind === 'skip' ? [step.step, step.reason] : [`#${step.issue}`]
-}
-
-/**
- * Judges a delegated decision's text against the step it authorises: well-formed, its Choice naming the step exactly, its Choice or Reason
- * citing what the step rests on.
- * @param body - The decision comment's markdown.
- * @param step - The step.
- * @param red - For an approval, the red command the diagnosis was written on; empty otherwise.
- * @returns The first unmet check, or undefined when the text authorises the step.
- */
-export function judgeStepDecision(body: string, step: UserStep, red: string): string | undefined {
-  const reasoning = readDecisionReasoning(body)
-  if (!reasoning) return 'it is not a well-formed delegated decision'
-  if (!reasoning.choice.includes(nameStep(step))) return `its Choice does not name the step ${nameStep(step)}`
-  const text = `${reasoning.choice}\n${reasoning.reason}`
-  const missing = listCitations(step, red).filter(citation => !text.includes(citation))
-  return missing.length ? `its Choice or Reason does not cite ${missing.join(' and ')}` : undefined
 }

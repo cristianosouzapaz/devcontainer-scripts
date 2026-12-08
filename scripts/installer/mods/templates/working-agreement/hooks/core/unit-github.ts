@@ -1,5 +1,5 @@
 import type { Identity, PullRequest, Unit } from '../domain/records'
-import { isChildUnit } from '../domain/step-states'
+import { describeFailedRead, isChildUnit } from '../domain/step-states'
 import type { DeliveryFact, Evidence, UnitSlice } from '../domain/step-states'
 import { compareCommits, listPullRequests, readCommitChecks, readIssue, readRequiredChecks } from '../lib/github'
 import type { GitState } from '../lib/git'
@@ -7,11 +7,11 @@ import type { CommitCheck, Comparison, PullRequestCandidate, RequiredChecks } fr
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { readGithubStatus } from './github-sync'
+import { describeProbeFailure, readGithubStatus, refuseUncached } from './github-sync'
 import { sessionMemory } from './session-memory'
 import { githubTtlMs } from './timing'
 import { knownEnd, readChildEnd } from './child-end'
-import { readDeclaration } from './record-store'
+import { readDeclaration } from './record-declarations'
 import { readUnitSlice } from './unit-slice'
 import { facts } from '../domain/facts'
 import { moduleState } from '../lib/module-state'
@@ -23,24 +23,6 @@ type Delivery = Pick<Evidence, 'checks' | 'pullRequest' | 'prFact' | 'prDetail' 
 
 /** The latest answer for each pair whose comparison is not cached as immutable, which a cache-only observation reuses. */
 const pendingReads = moduleState(() => ({ comparisons: new Map<string, Result<Comparison | null>>() }))
-/** Marks the error a cache-only observation throws on a GitHub fact its cache lacks. */
-const cacheMissMark = 'GitHub fact not cached'
-
-/**
- * Tells whether an error is a cache-only observation's refusal to read GitHub.
- * @param error - The thrown value.
- * @returns Whether the observation needs a full read.
- */
-export const isGithubCacheMiss = (error: unknown): boolean => error instanceof Error && error.message === cacheMissMark
-
-/**
- * Refuses a GitHub read in a cache-only observation, before any cache entry is written.
- * @param port - The observation's port.
- */
-function refuseUncached(port: EnginePort): void {
-  if (port.isGithubCacheOnly) throw new Error(cacheMissMark)
-}
-
 /**
  * Identifies one lifetime of a unit for absorbing conclusions.
  * @param identity - The branch and issues.
@@ -64,7 +46,8 @@ export async function readCandidates(port: EnginePort, branch: string, isLocal =
   const held = readCached(cached, now, isLocal, isForced)
   if (held) return held
   refuseUncached(port)
-  const result = await readGithubStatus(port, isForced) === 'connected' ? await listPullRequests(port.processes, branch) : fail('GitHub unreachable')
+  const github = await readGithubStatus(port, isForced)
+  const result = github === 'connected' ? await listPullRequests(port.processes, branch) : fail(describeProbeFailure(github))
   sessionMemory.candidates.set(key, { at: now, result })
   return result
 }
@@ -82,7 +65,8 @@ export async function readIssueState(port: EnginePort, issue: number, isLocal = 
   const held = readCached(sessionMemory.issueStates.get(issue), now, isLocal, isForced)
   if (held) return held
   refuseUncached(port)
-  const read = await readGithubStatus(port, isForced) === 'connected' ? await readIssue(port.processes, issue) : fail('GitHub unreachable')
+  const github = await readGithubStatus(port, isForced)
+  const read = github === 'connected' ? await readIssue(port.processes, issue) : fail(describeProbeFailure(github))
   const result = read.isOk ? succeed(read.value.state) : read
   sessionMemory.issueStates.set(issue, { at: now, result })
   return result
@@ -193,11 +177,12 @@ export function examineCandidates(own: Result<PullRequestCandidate[]>, parent: R
  * @param candidates - The complete candidate list, with a child unit's parent branch's candidates beside its own.
  * @param defaultBranch - The default branch, which a child unit's delivering PR targets.
  * @param isChild - Whether the unit is a child unit.
- * @param end - The unit's slice end, null when its slice is unreadable or holds no commit; only a child unit is judged on it.
+ * @param end - The unit's slice end; null for a deleted branch whose end is never observed, ambiguous or unknown, or for a real slice
+ *   that is rewritten or holds no commit, where a held conclusion stands; only a child unit is judged on it, and a failed read never reaches it.
  * @returns The merged PR or null, or a comparison failure.
  */
 export async function readConclusion(port: EnginePort, identity: Identity, unit: Unit, candidates: PullRequestCandidate[], defaultBranch: string,
-  isChild: boolean, end: string | null = null): Promise<Result<PullRequest | null>> {
+  isChild: boolean, end: string | null): Promise<Result<PullRequest | null>> {
   const childEnd = isChild ? end : null
   const key = unitMemoryKey(identity, unit)
   const held = sessionMemory.concluded.get(key)
@@ -228,12 +213,12 @@ export async function readConclusion(port: EnginePort, identity: Identity, unit:
  */
 export async function readDelivery(port: EnginePort, slice: UnitSlice | null, issues: number[], describeMissing: (issue: number) => DeliveryFact, unit: Unit, candidates: Result<PullRequestCandidate[]>, isLocal: boolean, isForced = false): Promise<Delivery> {
   const unknown: Delivery = { checks: 'off', isConcluded: false }
-  if (!candidates.isOk) return { ...unknown, prFact: facts.githubUnreachable, prFactCode: 'github-unreachable' }
+  if (!candidates.isOk) return { ...unknown, ...describeFailedRead("the unit's PRs", candidates.error, facts.pullRequestsUnreadable) }
   const chosen = selectBasePullRequest(candidates.value)
   if (!chosen.isOk) return { ...unknown, prFact: facts.closeExtraPrs, prDetail: chosen.error, prFactCode: 'pr-ambiguous' }
   const eligible = candidates.value.filter(pr => pr.state === 'OPEN' || (slice && slice.commits > 0 && pr.state === 'MERGED')).sort((a, b) => a.number - b.number)
   const found = slice ? await filterByComparison(port, slice.end, eligible, isContaining) : succeed([])
-  if (!found.isOk) return { ...unknown, prFact: facts.githubUnreachable, prFactCode: 'github-unreachable' }
+  if (!found.isOk) return { ...unknown, ...describeFailedRead('the PR heads compared with the slice end', found.error, facts.pullRequestsUnreadable) }
   const containing = found.value
   const selected = containing.find(pr => pr.state === 'MERGED') ?? containing.find(pr => pr.state === 'OPEN')
   const open = eligible.find(pr => pr.state === 'OPEN')
@@ -277,7 +262,9 @@ async function readCi(port: EnginePort, sha: string, base: string, isLocal: bool
  * @returns The CI state and any fact preventing delivery.
  */
 function judgeCi(reported: Result<CommitCheck[]> | undefined, required: Result<RequiredChecks> | undefined): Pick<Delivery, 'checks' | 'prFact' | 'prDetail' | 'prFactCode'> {
-  if (!reported?.isOk || !required?.isOk) return { checks: 'unknown', prFact: facts.ciUnreadable, prFactCode: 'ci-unreadable' }
+  if (reported && !reported.isOk) return { checks: 'unknown', ...describeFailedRead('the checks reported on the slice end', reported.error, facts.ciUnreadable) }
+  if (required && !required.isOk) return { checks: 'unknown', ...describeFailedRead("the base branch's required checks", required.error, facts.ciUnreadable) }
+  if (!reported || !required) return { checks: 'unknown', prFact: facts.ciUnreadable }
   const failing = reported.value.find(check => check.state === 'failing')
   if (failing) return { checks: 'failing', prFact: facts.ciFailing, prDetail: `CI failing: ${failing.name}` }
   const pending = reported.value.find(check => check.state === 'pending')
@@ -317,6 +304,8 @@ export async function readDeclaredConclusion(port: EnginePort, identity: Identit
   const parent = isChild && unit.baseBranch ? await readCandidates(port, unit.baseBranch, false, true) : null
   const examined = examineCandidates(succeed(candidates), parent)
   if (!examined.isOk) return examined
-  const end = isChild ? await readChildEnd(port, identity, unit, await readUnitSlice(port, identity, unit, git, wholeBranch)) : undefined
-  return readConclusion(port, identity, unit, examined.value, git.base, isChild, knownEnd(end))
+  if (!isChild) return readConclusion(port, identity, unit, examined.value, git.base, false, null)
+  // read site: unit-github.readDeclaredConclusion
+  const end = await readChildEnd(port, identity, unit, await readUnitSlice(port, identity, unit, git, wholeBranch))
+  return end.isOk ? readConclusion(port, identity, unit, examined.value, git.base, true, knownEnd(end.value)) : end
 }

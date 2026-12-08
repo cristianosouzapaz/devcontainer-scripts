@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { noFlow } from '../support/builders'
-import { readFlowStatus, readPromptContext } from '../support/helpers'
+import { failRootRead, readFlowStatus, readPromptContext, rootUnreadable } from '../support/helpers'
 import { createWorld, root } from '../support/world'
 import type { World } from '../support/world'
 
@@ -48,4 +48,27 @@ test('a missing config is no error: nothing is shown and Verify is just not conf
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
   expect(readConfigNote(world)).toBeUndefined()
   expect(await readPromptContext($)).not.toContain('is invalid for the installed mod')
+})
+
+// contract: regression: a working-tree config whose repository root cannot be read shows as unreadable on the pane, the prompt and /flow status, and opens the pane at start
+test('an unreadable repository root opens the pane at session start with the config unreadable notice, and the prompt and /flow status name the read', async ($, on) => {
+  const world = createWorld(on, { branch: 'main' }, { session: noFlow, failRun: failRootRead })
+  world.files.set(configFile, JSON.stringify({ always: [['make', 'test']] }))
+  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  expect(readConfigNote(world)).toBe('config unreadable — see /flow status')
+  expect(world.opened.length).toBeGreaterThan(0)
+  const prompt = await readPromptContext($)
+  expect(prompt).toContain('.claude/working-agreement.json cannot be read')
+  expect(prompt).toContain(rootUnreadable)
+  const status = await readFlowStatus($)
+  expect(status).toContain('in the working tree · unreadable')
+  expect(status).toContain(rootUnreadable)
+})
+
+// contract: preservation: outside a repository the working-tree config reads as missing, as before: no notice, no pane opened for it
+test('outside a repository the config is missing: no notice and no config line', async ($, on) => {
+  const world = createWorld(on, { branch: 'main' }, { session: noFlow, isOutsideRepo: true })
+  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  expect(readConfigNote(world)).toBeUndefined()
+  expect(await readPromptContext($)).not.toContain('.claude/working-agreement.json')
 })

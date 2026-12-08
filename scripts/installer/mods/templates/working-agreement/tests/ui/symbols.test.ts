@@ -2,8 +2,8 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { buildChanged, buildParentGraph, diagnoseRuns, diagnosisComment, noFlow, verifyFile } from '../support/builders'
 import { endTurn, inside, mountPane, readFlowStatus, readSurfaces, runFlowCommand, textOf } from '../support/helpers'
-import { createWorld } from '../support/world'
-import type { Checkout, Gate, Options } from '../support/world'
+import { createGate, createWorld } from '../support/world'
+import type { Checkout, Options } from '../support/world'
 import { parChild } from '../support/parallel-worktrees'
 
 const waiting: [string, Checkout, Options][] = [
@@ -13,9 +13,9 @@ const waiting: [string, Checkout, Options][] = [
 ]
 
 test('a live Verify run leaves every step drawn in its real state', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const { clock } = createWorld(on, buildChanged(),
-    { verifyFile, approvedConfig: verifyFile, spawnGate: new Promise<void>(resolve => { gate.open = resolve }) })
+    { verifyFile, approvedConfig: verifyFile, spawnGate: gate.promise })
   const pending = $.tool.call({ tool: 'mcp__working-agreement__verify' })
   await clock.settle()
   const pane = await mountPane($)
@@ -23,7 +23,7 @@ test('a live Verify run leaves every step drawn in its real state', async ($, on
   expect(live).toContain('✓ Code')
   expect(live).toContain('▸ Verify')
   expect(live).not.toContain('▸ Verify ·')
-  gate.open?.()
+  gate.open()
   await clock.settle()
   await pending
   await pane.unmount()

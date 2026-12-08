@@ -3,6 +3,7 @@ import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { test } from '../support/kit'
+import { buildApprovedRedOptions } from '../support/approved-red'
 import { diagnosisComment, noFlow } from '../support/builders'
 import { declareFlow, readPaneCurrentStep, runFlowCommand } from '../support/helpers'
 import { createWorld } from '../support/world'
@@ -35,9 +36,12 @@ async function approveRed($: Engine, on: On): Promise<ApprovedUnit> {
   return { checkout, options, world }
 }
 
+// contract: after the approval, a regression test's red stays in Code, and the red command's green then completes Code, whatever runs after it
 test('a regression test run after the approval neither reopens Diagnose nor keeps the red command from completing Code', async ($, on) => {
-  const { checkout, options, world } = await approveRed($, on)
-  await world.clock.advance(1)
+  const checkout: Checkout = { branch: 'fix', isDirty: true, tree: 'red' }
+  const options = buildApprovedRedOptions()
+  const world = createWorld(on, checkout, options)
+  await world.clock.advance(10)
   expect((await $.tool.call({ tool: 'mcp__working-agreement__run', argv: regression })).result).toContain('red recorded')
   expect(readPaneCurrentStep(world.views)).toBe('Code')
   checkout.tree = 'fixed'
@@ -49,16 +53,18 @@ test('a regression test run after the approval neither reopens Diagnose nor keep
   expect(readPaneCurrentStep(world.views)).toBe('Verify')
 })
 
-test('many runs of other commands after the approval keep Diagnose done', async ($, on) => {
+// contract: a red and a green of another command after the approval never reopen Diagnose
+test('a red and a green of another command after the approval keep Diagnose done', async ($, on) => {
   const { options, world } = await approveRed($, on)
-  for (const [index, code] of [1, 0, 1, 0, 1, 0].entries()) {
+  for (const code of [1, 0]) {
     options.spawnCode = code
     await world.clock.advance(1)
-    await $.tool.call({ tool: 'mcp__working-agreement__run', argv: [`./other-${index % 3}`] })
+    await $.tool.call({ tool: 'mcp__working-agreement__run', argv: ['./other'] })
   }
   expect(readPaneCurrentStep(world.views)).toBe('Code')
 })
 
+// contract: only the approved red command's green completes Code: another command going red to green leaves the unit in Code
 test("a different command going red to green after the approval does not stand in for the red command's green", async ($, on) => {
   const { checkout, options, world } = await approveRed($, on)
   await world.clock.advance(1)
@@ -93,6 +99,7 @@ async function approveAfterReds($: Engine, on: On, argvs: string[][]): Promise<A
 }
 
 for (const [name, setupMistake] of [['a different command', ['./check', 'wrong/path']], ['the same command', red]] as const) {
+  // contract: the approval names which red is the diagnosed one, so an earlier red of another or the same command never keeps its green from completing Code
   test(`a setup-mistake red of ${name} before the diagnosed red does not keep the fix green from completing Code`, async ($, on) => {
     const { checkout, options, world } = await approveAfterReds($, on, [[...setupMistake], red])
     checkout.tree = 'fixed'

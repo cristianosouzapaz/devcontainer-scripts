@@ -1,17 +1,30 @@
-import { isAncestor, readGitOutput, readWorktreeStatus } from '../lib/git'
+import { judgeAncestry, readGitOutput, readWorktreeStatus } from '../lib/git'
 import { parseJson } from '../lib/json'
-import { executeProcess } from '../lib/process'
-import { formatErrorLine } from '../lib/result'
+import { executeProcess, runProcess } from '../lib/process'
+import { fail, settle } from '../lib/result'
+import { describeReadFailure } from '../domain/read-direction'
+import { logFailure } from './best-effort'
 import type { EnginePort } from './engine-port'
 import { readRepositoryRoot } from './repository'
 import { holdError, sessionMemory } from './session-memory'
+
+/** How a herdr worktree creation ended: outside herdr, at the checkout herdr reported, left to Claude Code's default creator, or blocked. */
+export type HerdrCreation = { kind: 'outside' } | { kind: 'created'; path: string } | { kind: 'default' } | { kind: 'blocked'; reason: string }
+
+/** How a herdr worktree removal ended: removed, not a mod-created worktree and left to the chain, or blocked with why. */
+export type HerdrRemoval = { kind: 'removed' } | { kind: 'unowned' } | { kind: 'blocked'; reason: string }
 
 /** Names a worktree this mod created through herdr: its workspace, checkout and Claude Code worktree name. */
 interface HerdrWorktree { workspaceId: string; path: string; name: string }
 
 const herdrTimeoutMs = 5000
-/** Every mod-created workspace label starts with this, followed by the creating session's id prefix. */
+/** Every mod-created workspace label starts with this, followed by the creating session's id prefix, a colon and the worktree name. */
 const labelPrefix = 'claude-'
+/**
+ * The whole shape of a mod-created workspace label: the 8 hex characters a Claude session id starts with, then the worktree name. A user's
+ * own `claude-…` label, such as `claude-code:scratch`, is not the mod's.
+ */
+const modLabel = /^claude-[0-9a-f]{8}:.+$/
 /** Where a parallel unit starts inside herdr: the coordinator's spawn tool opens its workspace and session. */
 export const spawnGuide = 'a coordinator session (/flow coordinate) starts it with the spawn tool, in its own herdr workspace and Claude session'
 /** The refusal of a unit tool in a session outside herdr. */
@@ -27,39 +40,58 @@ export async function isInsideHerdr(port: EnginePort): Promise<boolean> {
 }
 
 /**
- * Creates a Claude Code worktree as a herdr worktree workspace, without focus, from the chat checkout's HEAD.
+ * Creates a Claude Code worktree as a herdr worktree workspace, without focus, from the chat checkout's HEAD. Only a herdr that could not
+ * start, with its label proven absent from the workspace list, leaves the worktree to Claude Code's default creator: any other end may have
+ * made or be making the checkout, so it blocks, naming the label and its listed checkout and the checks to read.
  * @param port - The engine calls.
  * @param name - The worktree name Claude Code chose.
  * @param cwd - The directory the hook runs in, inside the repository.
- * @returns The checkout path, or undefined outside herdr or after a failure held in the worktree error window.
+ * @returns The checkout herdr reported, the default creator's turn, a block with its reason, or outside herdr; a failure is held in the
+ * worktree error window.
  */
-export async function createHerdrWorktree(port: EnginePort, name: string, cwd: string): Promise<string | undefined> {
-  if (!await isInsideHerdr(port)) return undefined
-  try {
-    const label = `${await ownLabelPrefix(port)}${name}`
-    const reply = await runHerdr(port, ['worktree', 'create', '--cwd', cwd, '--branch', `worktree-${name}`, '--base', 'HEAD', '--label', label, '--no-focus'])
-    const path = readField(reply, 'result', 'worktree', 'path')
-    if (typeof path !== 'string') throw new Error('the reply names no worktree path')
+export async function createHerdrWorktree(port: EnginePort, name: string, cwd: string): Promise<HerdrCreation> {
+  if (!await isInsideHerdr(port)) return { kind: 'outside' }
+  const label = `${await ownLabelPrefix(port)}${name}`
+  const run = await runProcess(port.processes, ['herdr', 'worktree', 'create', '--cwd', cwd, '--branch', `worktree-${name}`, '--base', 'HEAD', '--label', label, '--no-focus'], herdrTimeoutMs)
+  const reply = run.isOk && run.value.exitCode === 0 ? parseJson(run.value.stdout) : null
+  const path = reply?.isOk ? readField(reply.value, 'result', 'worktree', 'path') : undefined
+  if (typeof path === 'string') {
     sessionMemory.worktreeError = null
-    return path
-  } catch (error) {
-    sessionMemory.worktreeError = holdError(sessionMemory.worktreeError, formatErrorLine(error), await port.now())
-    return undefined
+    return { kind: 'created', path }
   }
+  const why = !run.isOk ? run.error : run.value.exitCode === 0 ? 'herdr exited 0 without naming a checkout'
+    : `herdr worktree create: exit ${run.value.exitCode}${run.value.stderr.trim() ? `: ${run.value.stderr.trim().split(/\r?\n/)[0]}` : ''}`
+  sessionMemory.worktreeError = holdError(sessionMemory.worktreeError, why, await port.now())
+  const found = await settle(listHerdrWorktrees(port, each => each === label))
+  // why: no herdr error code is proven to mean nothing ran, so only a herdr that never started may leave the creation to the default.
+  if (!run.isOk && run.kind === 'spawn' && found.isOk && !found.value.length) return { kind: 'default' }
+  const listing = !found.isOk ? `herdr workspace list cannot be read (${found.error}), so whether herdr made it is unknown`
+    : found.value[0] ? `${label} is listed at ${found.value[0].path}, but herdr did not report the checkout finished`
+      : `no workspace labelled ${label} is listed now, and herdr may still complete it`
+  return { kind: 'blocked', reason: `herdr worktree create for ${name}, labelled ${label}, did not finish (${why}): ${listing}; check herdr workspace list and git worktree list before creating it again` }
 }
 
 /**
  * Removes a mod-created herdr worktree Claude Code has already confirmed for removal, then its branch when merged.
  * @param port - The engine calls.
  * @param path - The checkout path Claude Code removes.
- * @returns True when the path was a mod-created herdr worktree and is removed.
+ * @returns Removed when the path was a mod-created herdr worktree and is gone, unowned for any other path; blocked when herdr's workspace
+ * list cannot be read, so neither herdr nor Claude Code's default removes the path, saying nothing was removed, or when
+ * `herdr worktree remove` fails once started, saying the removal may be partial and what to check.
  */
-export async function removeHerdrWorktree(port: EnginePort, path: string): Promise<boolean> {
-  const worktree = (await listHerdrWorktrees(port, labelPrefix)).find(entry => entry.path === path)
-  if (!worktree) return false
-  await runHerdr(port, ['worktree', 'remove', '--workspace', worktree.workspaceId, '--force'])
+export async function removeHerdrWorktree(port: EnginePort, path: string): Promise<HerdrRemoval> {
+  // read site: herdr-worktrees.removeHerdrWorktree
+  const listed = await settle(listHerdrWorktrees(port, label => modLabel.test(label)))
+  if (!listed.isOk) return { kind: 'blocked', reason: `${path} was not removed: ${listed.error}` }
+  const worktree = listed.value.find(entry => entry.path === path)
+  if (!worktree) return { kind: 'unowned' }
+  const removed = await settle(runHerdr(port, ['worktree', 'remove', '--workspace', worktree.workspaceId, '--force']))
+  if (!removed.isOk) {
+    return { kind: 'blocked', reason: `${path} may be partially removed: herdr worktree remove ran for workspace ${worktree.workspaceId} and `
+      + `failed (${removed.error}); check \`herdr workspace list\` and \`git worktree list\`` }
+  }
   await readGitOutput(port.processes, ['branch', '-d', `worktree-${worktree.name}`])
-  return true
+  return { kind: 'removed' }
 }
 
 /**
@@ -70,34 +102,40 @@ export async function removeHerdrWorktree(port: EnginePort, path: string): Promi
  */
 export async function sweepHerdrWorktrees(port: EnginePort): Promise<void> {
   if (!await isInsideHerdr(port)) return
-  const root = await readRepositoryRoot(port)
-  for (const worktree of await listHerdrWorktrees(port, await ownLabelPrefix(port))) {
+  const read = await readRepositoryRoot(port)
+  // read site: herdr-worktrees.sweepHerdrWorktrees.root
+  // why: without the root the session's own worktree cannot be told from the others, so the sweep removes nothing until a later run reads it.
+  if (read.kind === 'unreadable') return logFailure(port, 'worktree sweep', fail(describeReadFailure(read.failure)))
+  const root = read.kind === 'found' ? read.value : null
+  // read site: herdr-worktrees.sweepHerdrWorktrees
+  const own = await ownLabelPrefix(port)
+  for (const worktree of await listHerdrWorktrees(port, label => label.startsWith(own))) {
     if (worktree.path === root || await readWorktreeStatus(port.processes, worktree.path) !== '') continue
     const head = await readGitOutput(port.processes, ['-C', worktree.path, 'rev-parse', 'HEAD'])
-    if (!head || !await isAncestor(port.processes, head, 'HEAD')) continue
+    // read site: herdr-worktrees.sweepHerdrWorktrees.ancestry
+    if (!head || (await judgeAncestry(port.processes, head, 'HEAD')).kind !== 'yes') continue
     await runHerdr(port, ['worktree', 'remove', '--workspace', worktree.workspaceId])
     await readGitOutput(port.processes, ['branch', '-d', `worktree-${worktree.name}`])
   }
 }
 
 /**
- * Lists the herdr worktree workspaces whose label carries a prefix.
+ * Lists the herdr worktree workspaces whose label a caller takes as its own.
  * @param port - The engine calls.
- * @param prefix - The label prefix: one session's, any mod-created one, or the spawn label.
- * @param isStrict - Whether an answer without a workspace list throws instead of reading as none.
+ * @param isOwn - Tells a label of the caller's: one session's prefix, the mod-created shape, or the spawn label.
  * @returns The matching worktrees, each named by what its label holds after the first colon.
- * @throws When herdr fails or answers with no JSON, or, when strict, with no workspace list.
+ * @throws When herdr fails or answers with no JSON, with no workspace list, or with an entry it cannot read.
  */
-export async function listHerdrWorktrees(port: EnginePort, prefix: string, isStrict = false): Promise<HerdrWorktree[]> {
+export async function listHerdrWorktrees(port: EnginePort, isOwn: (label: string) => boolean): Promise<HerdrWorktree[]> {
   const workspaces = readField(await runHerdr(port, ['workspace', 'list']), 'result', 'workspaces')
-  if (isStrict && !Array.isArray(workspaces)) throw new Error('herdr answered workspace list without a workspace list')
-  return (Array.isArray(workspaces) ? workspaces : []).flatMap((workspace: unknown, index: number) => {
+  if (!Array.isArray(workspaces)) throw new Error('herdr answered workspace list without a workspace list')
+  return workspaces.flatMap((workspace: unknown, index: number) => {
     const label = readField(workspace, 'label')
     const workspaceId = readField(workspace, 'workspace_id')
     const path = readField(workspace, 'worktree', 'checkout_path')
-    const isOurs = typeof label === 'string' && label.startsWith(prefix)
+    const isOurs = typeof label === 'string' && isOwn(label)
     // why: a count that skips an entry it cannot read would report a slot free that may not be.
-    if (isStrict && (typeof workspace !== 'object' || workspace === null || isOurs && (typeof workspaceId !== 'string' || typeof path !== 'string'))) {
+    if ((typeof workspace !== 'object' || workspace === null || isOurs && (typeof workspaceId !== 'string' || typeof path !== 'string'))) {
       throw new Error(`herdr answered workspace list with entry ${index + 1} malformed${isOurs ? ` (${label})` : ''}`)
     }
     if (!isOurs || typeof workspaceId !== 'string' || typeof path !== 'string') return []

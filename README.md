@@ -283,6 +283,14 @@ shell or session started before the container was rebuilt onto a release with th
 keeps its old environment and needs one restart. `EDITOR`, `VISUAL` and `GIT_EDITOR` are left
 unset, so a `git commit` run by an agent never waits on an editor tab.
 
+Docker credentials follow the same live connection. The image sets `DOCKER_CONFIG`, so Docker
+reads its config from there and ignores `~/.docker/config.json`; set `DOCKER_CONFIG` in
+`containerEnv` to opt out. Registry access goes through `docker-credential-devcontainer`, which
+uses the credentials of the connected VS Code window and lets Docker go on anonymously when none is
+connected, so `docker login` needs a connected window. `docker-credential-devcontainer --status`
+shows which connection it would use and why it skipped the others. A project generated earlier
+needs the new `Dockerfile` for this.
+
 ### Global Agent Assets
 
 The `agents` category of the shared `devcontainer-shared-data` volume, surfaced at
@@ -294,9 +302,8 @@ Assets` task and shared by every project built from this template.
 - **Update**: re-run the task; it re-fetches from the latest release (the `stable` channel), or from `SCRIPTS_REF` when that is not a release tag (see [Following Unreleased `main`](#following-unreleased-main)).
 - **Reset**: run `devcontainer-data reset agents` (follow it with a re-sync to repopulate).
 - **Working-agreement mod**: the task also installs the Claude Code mod that enforces the
-  working agreement. It is on by default in every session; turn it off with
-  `claude plugin disable working-agreement@skills-dir` and back on with
-  `claude plugin enable working-agreement@skills-dir`. A sync never changes that choice.
+  working agreement. The sync never reads or writes Claude Code's settings, so whether the mod is
+  enabled stays your choice; toggle it with `claude plugin disable|enable working-agreement@skills-dir`.
 
 ## SSH Commit Signing
 

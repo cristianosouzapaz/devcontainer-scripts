@@ -1,10 +1,11 @@
 import { expect } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 import { test } from '../../support/kit'
 import { conformanceGraph } from '../../support/graph-fixture'
 import { declareFlow, readFlowStatus, readPromptContext, readStepStates, runFlowCommand } from '../../support/helpers'
 import { buildParentGraph, buildPullRequest, noFlow } from '../../support/builders'
 import { parseSession } from '../../../hooks/domain/records'
-import { createWorld, records } from '../../support/world'
+import { commitOid, createWorld, declarationFile, records } from '../../support/world'
 import type { Checkout, Graph, Options } from '../../support/world'
 
 /**
@@ -12,6 +13,27 @@ import type { Checkout, Graph, Options } from '../../support/world'
  * @returns The world options.
  */
 const readyIssues = (): Options => ({ session: noFlow, issueLabels: { 1: ['ready-for-agent'], 2: ['ready-for-agent'], 3: ['ready-for-agent'] } })
+
+/**
+ * Tells whether a git argv asks whether one commit is an ancestor of another.
+ * @param argv - The command's arguments.
+ * @param base - The commit asked about.
+ * @param tip - The commit whose history is searched.
+ * @returns Whether the argv is that ancestry read.
+ */
+const isAncestryOf = (argv: string[], base: string, tip: string): boolean =>
+  argv.includes('--is-ancestor') && argv.at(-2) === base && argv.at(-1) === tip
+
+/**
+ * Declares issue 1 under a flow and reads how it was refused, whether as a deny or as a failed call.
+ * @param $ - The test's engine.
+ * @param flow - The flow to declare.
+ * @returns The deny or the failure's message, or an empty string when the declaration went through.
+ */
+async function readRefusal($: Engine, flow: string): Promise<string> {
+  return await declareFlow($, flow, [1]).then(result => result.deny ?? (result.isError ? String(result.text ?? result.result ?? 'error') : ''),
+    (error: unknown) => `threw: ${String(error)}`)
+}
 
 function branch(): Checkout {
   return { branch: 'feat', graph: structuredClone(conformanceGraph) }
@@ -112,6 +134,67 @@ test('re-declaring a rewritten first unit restores its slice from the live merge
   expect(repaired).not.toContain('rewritten')
   expect(repaired).toContain('✓ Code')
   expect((await readStepStates(world)).Commit).toBe('done')
+})
+
+test('an ancestry read git cannot answer never shows the branch as rewritten nor orders a re-declare', async ($, on) => {
+  const checkout = branch()
+  checkout.graph!.refs.feat = 'm2'
+  const failing = { isOn: false }
+  const world = createWorld(on, checkout, { session: noFlow, issueLabels: { 1: ['ready-for-agent'] },
+    failRun: argv => failing.isOn && argv.includes('--is-ancestor') ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined })
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  checkout.graph!.commits.c = { parents: ['m2'], files: { 'src/a.ts': 'a1' } }
+  checkout.graph!.refs.feat = 'c'
+  expect((await readStepStates(world)).Commit).toBe('done')
+  failing.isOn = true
+  expect(await readFlowStatus($)).not.toContain('rewritten')
+  expect(await readPromptContext($)).not.toContain('re-declare')
+})
+
+test('a re-declaration whose kept-base ancestry git cannot answer writes no record', async ($, on) => {
+  const checkout = branch()
+  checkout.graph!.refs.feat = 'm2'
+  const failing = { isOn: false }
+  const world = createWorld(on, checkout, { session: noFlow, issueLabels: { 1: ['ready-for-agent'] },
+    failRun: argv => failing.isOn && isAncestryOf(argv, 'm2', 'c') ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined })
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  checkout.graph!.commits.c = { parents: ['m2'], files: { 'src/a.ts': 'a1' } }
+  checkout.graph!.refs.feat = 'c'
+  const before = structuredClone(world.sessions.get('sid'))
+  failing.isOn = true
+  expect(await readRefusal($, 'small-feature')).toBeTruthy()
+  expect(world.sessions.get('sid')).toEqual(before)
+})
+
+test('a merged PR whose delivery git cannot answer writes no declaration', async ($, on) => {
+  const failing = { isOn: true }
+  const world = createWorld(on, branch(), { session: noFlow, issueLabels: { 1: ['ready-for-agent'] },
+    prs: [buildPullRequest({ state: 'MERGED', headRefName: 'feat', headRefOid: commitOid('f1') })],
+    failRun: argv => failing.isOn && isAncestryOf(argv, commitOid('f1'), 'f2') ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined })
+  expect(await readRefusal($, 'small-feature')).toBeTruthy()
+  expect(world.files.has(await declarationFile({ branch: 'feat', issues: [1] }))).toBe(false)
+  expect(world.sessions.get('sid')?.units ?? []).toEqual([])
+  failing.isOn = false
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(world.sessions.get('sid')?.units[0]?.base, 'the delivered PR makes the tip the base').toBe('f2')
+})
+
+test('a branch base whose fork-point ancestry git cannot answer writes no declaration', async ($, on) => {
+  // why: main's first-parent chain meets feat at c0, below their merge-base s1, so only the ancestry read picks s1.
+  const graph: Graph = {
+    commits: { c0: { parents: [], files: {} }, s1: { parents: ['c0'], files: { 'src/s.ts': 's' } },
+      mx: { parents: ['c0', 's1'], files: { 'src/s.ts': 's' } }, f1: { parents: ['s1'], files: { 'src/s.ts': 's', 'src/a.ts': 'a' } } },
+    refs: { main: 'mx', 'origin/main': 'mx', feat: 'f1' },
+  }
+  const failing = { isOn: true }
+  const world = createWorld(on, { branch: 'feat', graph }, { session: noFlow, issueLabels: { 1: ['ready-for-agent'] },
+    failRun: argv => failing.isOn && isAncestryOf(argv, 'c0', 's1') ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined })
+  expect(await readRefusal($, 'small-feature')).toBeTruthy()
+  expect(world.files.has(await declarationFile({ branch: 'feat', issues: [1] }))).toBe(false)
+  expect(world.sessions.get('sid')?.units ?? []).toEqual([])
+  failing.isOn = false
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(world.sessions.get('sid')?.units[0]?.base, 'the merge-base above the fork point is the base').toBe('s1')
 })
 
 test('re-declaring a rewritten later unit still takes the tip as its base', async ($, on) => {
@@ -318,9 +401,9 @@ for (const [label, prs, base] of [['a PR into next', [buildPullRequest({ baseRef
   })
 }
 
-test('a PR into another base than the unit base came from is a mismatch until re-declaration makes the unit a child of the PR\'s base', async ($, on) => {
+test('a PR into another base than the unit base came from is a mismatch that names re-declaration', async ($, on) => {
   const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] } }
-  const { clock, sessions } = createWorld(on, { branch: 'feat', graph: cutFromNext() }, options)
+  const { clock } = createWorld(on, { branch: 'feat', graph: cutFromNext() }, options)
   await declareFlow($, 'small-feature', [1])
   await runFlowCommand($, 'skip verify covered separately')
   options.prs = [buildPullRequest({ baseRefName: 'next', headRefOid: 'f1' })]
@@ -329,11 +412,93 @@ test('a PR into another base than the unit base came from is a mismatch until re
   expect(status).toContain("▸ PR #5 · PR #5 targets next, but the unit's base was taken from main")
   expect(status).toContain('Slice       c0..f1 · base from main, PR into next')
   expect(await readPromptContext($)).toContain("call declare_flow again with the same flow and issues, so the unit's base is taken from next")
+})
+
+test('a unit cut from its holder\'s branch with its base taken from main is told to re-declare, and re-declaration alone makes it that branch\'s child', async ($, on) => {
+  // why: the hierarchy and the reflog already place the unit under next, so only the PR's retarget, and the re-declaration, change.
+  const options: Options = { session: noFlow, prs: [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1' })], issueLabels: { 1: ['ready-for-agent'] },
+    holders: { 70: 'next' }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(), created: { feat: 'next' } } }
+  const { clock, sessions } = createWorld(on, checkout, options)
+  await declareFlow($, 'small-feature', [1])
+  await runFlowCommand($, 'skip verify covered separately')
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
+  options.prs = [buildPullRequest({ baseRefName: 'next', headRefOid: 'f1' })]
+  await clock.advance(61000)
+  const status = await readFlowStatus($)
+  expect(status).toContain("▸ PR #5 · #1's unit was cut from next, the branch the hierarchy gives, but its base was taken from main")
+  expect(status).toContain('Slice       c0..f1 · base from main, PR into next')
+  expect(await readPromptContext($)).toContain("call declare_flow again with the same flow and issues, so the unit's base is taken from next")
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
   expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
   const redeclared = await readFlowStatus($)
   expect(redeclared).toContain('Slice       n1..f1')
   expect(redeclared).toContain('▸ Integrate\n')
+})
+
+test('a unit cut from its holder\'s branch whose PR into main was closed instead of retargeted becomes that branch\'s child by re-declaration alone', async ($, on) => {
+  // why: a closed PR cannot be retargeted, and it stays the latest PR the declaration reads.
+  const options: Options = { session: noFlow, prs: [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1' })], issueLabels: { 1: ['ready-for-agent'] },
+    holders: { 70: 'next' }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(), created: { feat: 'next' } } }
+  const { sessions } = createWorld(on, checkout, options)
+  await declareFlow($, 'small-feature', [1])
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
+  options.prs = [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1', state: 'CLOSED' })]
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
+  await runFlowCommand($, 'skip verify covered separately')
+  expect(await readFlowStatus($)).toContain('▸ Integrate\n')
+})
+
+test('a newer closed PR into the default branch does not move a base that an older merged PR delivered onto the holder\'s branch', async ($, on) => {
+  const graph = cutFromNext()
+  graph.commits.f0 = { parents: ['n1'], files: { 'src/next.ts': 'n', 'src/a.ts': 'a0' } }
+  graph.commits.f1 = { parents: ['f0'], files: { 'src/next.ts': 'n', 'src/a.ts': 'a' } }
+  const options: Options = { session: noFlow, issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 },
+    prs: [buildPullRequest({ number: 1, state: 'MERGED', baseRefName: 'main', headRefName: 'feat', headRefOid: commitOid('f0') }),
+      buildPullRequest({ number: 2, state: 'CLOSED', baseRefName: 'main', headRefName: 'feat', headRefOid: commitOid('f1') })] }
+  const { sessions } = createWorld(on, { branch: 'feat', graph: { ...graph, created: { feat: 'next' } } }, options)
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(sessions.get('sid')?.units[0]?.base).toBe('f1')
+})
+
+test('a unit whose origin became provable after its declaration takes its holder\'s branch as base by re-declaration alone', async ($, on) => {
+  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: cutFromNext() }
+  const { sessions } = createWorld(on, checkout, options)
+  await declareFlow($, 'small-feature', [1])
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
+  checkout.graph!.created = { feat: 'next' }
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
+  await runFlowCommand($, 'skip verify covered separately')
+  expect(await readFlowStatus($)).toContain('▸ Integrate\n')
+})
+
+test('a unit with no holder keeps its default base after re-declaring, though its reflog proves another branch', async ($, on) => {
+  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(), created: { feat: 'next' } } }
+  const { sessions } = createWorld(on, checkout, { prs: [], issueLabels: { 1: ['ready-for-agent'] }, unit: { base: 'c0', baseBranch: 'main' } })
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
+})
+
+test('a hierarchy read that fails at re-declaration keeps the default base, and the hold names the failed read', async ($, on) => {
+  const failing = { isOn: false }
+  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 },
+    failRun: argv => failing.isOn && argv.some(arg => /i\d+:issue\(number:\d+\)\{number parent\{/.test(arg)) ? { exitCode: 1, stderr: 'HTTP 502: Bad Gateway' } : undefined }
+  const checkout: Checkout = { branch: 'feat', graph: cutFromNext() }
+  const { clock, sessions } = createWorld(on, checkout, options)
+  await declareFlow($, 'small-feature', [1])
+  checkout.graph!.created = { feat: 'next' }
+  failing.isOn = true
+  expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
+  await runFlowCommand($, 'skip verify covered separately')
+  await clock.advance(61000)
+  const status = await readFlowStatus($)
+  expect(status).toContain("▸ PR · whether the hierarchy still allows feat's base is unknown: the ancestor chain of #1 is unreadable")
+  expect(status).toContain('HTTP 502: Bad Gateway')
 })
 
 test('a PR base that is not fetched refuses the declaration with the fetch to run', async ($, on) => {

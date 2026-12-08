@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 
 import { allowedCommands } from '../../hooks/domain/coordinator'
 import { buildWriteCall, coordinator, noFlow, trivialFlow } from '../support/builders'
-import { declareFlow, inside, readFlowStatus, readPromptContext, runFlowCommand, startSession } from '../support/helpers'
+import { declareFlow, inside, readFlowStatus, readPromptContext, runFlowCommand, startSession, takeDraft } from '../support/helpers'
 import { test } from '../support/kit'
 import { createWorld } from '../support/world'
 import type { Options } from '../support/world'
@@ -66,20 +66,34 @@ test('/flow coordinate is refused from a non-composer origin and on a session wi
 })
 
 // contract: (pin, not a red: its change only lets the ticks pass that deliver fixed prompts one idle window at a time) /flow coordinate submits the same fixed prompt each time, with free text appended verbatim
-test('/flow coordinate submits a fixed prompt that starts nothing, with the free text appended verbatim', async ($, on) => {
+// contract: /flow coordinate at the composer with an empty box leaves exactly its fixed prompt, which starts nothing, in the box with the free text appended verbatim, says it is ready for Enter, and submits none
+test('/flow coordinate fills the box with a fixed prompt that starts nothing, with the free text appended verbatim', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: noFlow, herdrEnv: inside })
   await startSession($)
-  await runFlowCommand($, 'coordinate')
-  await runFlowCommand($, 'coordinate')
-  await runFlowCommand($, 'coordinate  focus on #12\n  first')
-  // why: each fixed prompt waits for the idle window the one before it claimed, so the ticks after it deliver the rest in order.
+  const starts: string[] = []
+  const replies: string[] = []
+  for (const args of ['coordinate', 'coordinate', 'coordinate  focus on #12\n  first']) {
+    replies.push((await runFlowCommand($, args)).text ?? '')
+    starts.push(takeDraft(world))
+  }
   await world.clock.advance(3 * tickMs)
   await world.clock.settle()
-  expect(world.prompts).toHaveLength(3)
-  expect(world.prompts[0]).toBe(world.prompts[1] ?? '')
-  expect(world.prompts[0]).toContain('Start nothing: spawn no unit')
-  expect(world.prompts[0]).not.toContain("User's instructions:")
-  expect(world.prompts[2]).toBe(`${world.prompts[0]}\n\nUser's instructions:\nfocus on #12\n  first`)
+  expect({ ready: replies.every(reply => reply.includes('in the prompt box, ready for Enter')), prompts: world.prompts, fills: world.fills.length }).toEqual({ ready: true, prompts: [], fills: 3 })
+  expect(starts[0]).toContain('Start nothing: spawn no unit')
+  expect(starts[0]).toBe(starts[1] ?? '')
+  expect(starts[0]).not.toContain("User's instructions:")
+  expect(starts[2]).toBe(`${starts[0]}\n\nUser's instructions:\nfocus on #12\n  first`)
+  const entered = await $.prompt.submit({ text: starts[0] ?? '', wait: false, origin: { kind: 'composer' } })
+  expect((entered.context ?? []).join('\n')).toContain('This session is the coordinator')
+})
+
+// contract: /flow coordinate with a draft in the box leaves the draft byte for byte, fills nothing, and says the draft was kept, carrying the start prompt
+test('/flow coordinate keeps the user\'s draft and carries its start prompt in the reply', async ($, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { session: noFlow, herdrEnv: inside, draft: 'mine' })
+  await startSession($)
+  const reply = (await runFlowCommand($, 'coordinate')).text ?? ''
+  expect({ box: world.box.text, fills: world.fills, isKept: /Your draft in the prompt box was kept, so the start prompt was not put there; to start, send:\nShow the open/.test(reply) })
+    .toEqual({ box: 'mine', fills: [], isKept: true })
 })
 
 test('a refused /flow coordinate submits no prompt', async ($, on) => {
@@ -87,16 +101,31 @@ test('a refused /flow coordinate submits no prompt', async ($, on) => {
   await startSession($)
   await runFlowCommand($, 'coordinate')
   await world.clock.settle()
-  expect(world.prompts).toEqual([])
+  expect({ prompts: world.prompts, box: world.box.text, fills: world.fills }).toEqual({ prompts: [], box: '', fills: [] })
 })
 
-test('asking for a manager pre-fills /flow coordinate without setting the role', async ($, on) => {
+// contract: suggest_coordinate called inside a model turn with an empty box leaves exactly /flow coordinate in the box, says so, and sets no role
+test('asking for a manager fills the box with /flow coordinate without setting the role', async ($, on) => {
   const world = createAllowingWorld(on, { session: noFlow })
+  await $.turn.start({ text: 'I want a manager', turnId: 't' })
   const result = await $.tool.call({ tool: 'mcp__working-agreement__suggest_coordinate' } as never)
-  expect(String(result.result)).toContain('/flow coordinate')
-  expect(world.suggestions).toContain('/flow coordinate')
+  expect({ box: world.box.text, isReady: String(result.result).includes('/flow coordinate is in the prompt box, ready for Enter') }).toEqual({ box: '/flow coordinate', isReady: true })
   expect(await readRefusal($, buildWriteCall('/tmp/notes.md'), undefined)).toBe('')
 })
+
+for (const [name, options, said] of [
+  ['a kept draft', { draft: 'mine' }, "The user's draft in the prompt box was kept, so the command was not put there"],
+  ['a differing box', { fillAnswer: () => ({ kind: 'rewrite', text: 'other' } as const) }, 'The prompt box differs from the start prompt; check it before Enter'],
+  ['a refusal', { fillAnswer: () => ({ kind: 'refuse' } as const) }, 'The prompt box took nothing: a plugin hook kept it out, with no cause given'],
+] as const) {
+  // contract: suggest_coordinate on a kept draft, a differing box or a refusal names it, or the cause, and tells the agent the command for the user to type
+  test(`suggest_coordinate on ${name} says so and tells the agent the command to type`, async ($, on) => {
+    createAllowingWorld(on, { session: noFlow, ...options })
+    await $.turn.start({ text: 'I want a manager', turnId: 't' })
+    const result = await $.tool.call({ tool: 'mcp__working-agreement__suggest_coordinate' } as never)
+    expect(String(result.result)).toContain(`${said} — tell the user to type /flow coordinate`)
+  })
+}
 
 for (const agentId of loops) {
   for (const [name, call] of [

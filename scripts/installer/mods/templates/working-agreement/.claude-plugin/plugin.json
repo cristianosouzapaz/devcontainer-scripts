@@ -1,17 +1,33 @@
 {
   "name": "working-agreement",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "description": "Enforces and shows the AGENTS.md work flows",
   "author": {
     "name": "cristianosouzapaz"
   },
   "types": "./types/index.d.ts",
+  "experimental": {
+    "monitors": [
+      {
+        "name": "coordinator-mail",
+        "command": "perl \"${CLAUDE_PLUGIN_ROOT}\"/scripts/coordinator-monitor.pl",
+        "description": "working-agreement mail wake",
+        "when": "always"
+      }
+    ]
+  },
   "userConfig": {
     "handoffTokens": {
       "type": "number",
       "title": "Handoff threshold (tokens)",
       "description": "Context size, in tokens, from which the Flow pane offers Continue in new session",
       "default": 150000
+    },
+    "autoHandoff": {
+      "type": "boolean",
+      "title": "Hand delegated units off by themselves",
+      "description": "Whether a delegated unit whose session is long continues in a new session by itself at a safe turn end, with no one pressing Continue in new session",
+      "default": true
     },
     "spawnLimit": {
       "type": "number",

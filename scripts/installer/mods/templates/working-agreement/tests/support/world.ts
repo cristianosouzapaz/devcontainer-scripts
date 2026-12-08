@@ -1,20 +1,27 @@
-import type { Args, CommandSpec, On, PaneOpenArgs, HookStream, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnResult, SessionContextUsage, ToolSpec, UiLogSink } from 'claude-code'
+import type { Args, CommandSpec, On, PaneOpenArgs, PromptBox, PromptFilled, PromptFillMode, HookStream, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult, SessionContextUsage, SessionSendResult, ToolSpec, UiLogSink } from 'claude-code'
 import { mock } from 'claude-code/testing'
-import type { FlowView, ReadFailure, RunView } from '../../types'
+import type { FlowView, ProgressSnapshot, ReadFailure, RunView } from '../../types'
+import { outputCapUnits, runSpawned } from '../../hooks/lib/process'
 import type { ProcessPort } from '../../hooks/lib/process'
 import type { EnginePort, PaneView } from '../../hooks/core/engine-port'
+import { recordBuckets } from '../../hooks/core/record-paths'
+import type { RecordBucket } from '../../hooks/core/record-paths'
 import { createEmptySession } from '../../hooks/domain/records'
 import type { Identity, SessionRecord } from '../../hooks/domain/records'
-import type { MockClock } from 'claude-code/testing'
+import type { Engine, MockClock } from 'claude-code/testing'
 import { githubSamples } from './github-samples'
+import { answerHierarchy } from './hierarchy'
+import type { TreeIssue } from './hierarchy'
 import { createHostLocks, isHostLockArgv } from './host-locks'
 import type { HostLocks } from './host-locks'
+import { checkOwnPrompt } from './prompt-invariant'
+import { checkRows } from './row-invariant'
 
 type CheckRun = (typeof githubSamples)['check-runs'][number]['body'][number]
 type Status = (typeof githubSamples)['statuses'][number]['body'][number]
 type WorkflowRun = (typeof githubSamples)['workflow-runs'][number]['body'][number]
 type IssueComment = (typeof githubSamples)['issue-comments'][number]['body'][number]
-type SubIssue = (typeof githubSamples)['sub-issues'][number]['body'][number]
+type SubIssue = Omit<(typeof githubSamples)['sub-issues'][number]['body'][number], 'number'> & { number?: number }
 
 /** The live checkout, with working-file and index overlays and an optional tree alias for seeded records. */
 export interface Checkout extends Worktree {
@@ -25,7 +32,7 @@ export interface Checkout extends Worktree {
 }
 
 /** A commit's parents, file hashes by repo-relative path, and optional committer date in epoch seconds. */
-interface Commit { parents: string[]; files: Record<string, string>; committerDate?: number; isSigned?: boolean }
+interface Commit { parents: string[]; files: Record<string, string>; committerDate?: number; isSigned?: boolean; subject?: string }
 
 /**
  * Seeded commit ids are immutable and ordered by creation time; the real-git harness assigns dates in that order.
@@ -38,13 +45,24 @@ interface Commit { parents: string[]; files: Record<string, string>; committerDa
 export interface Graph {
   commits: Record<string, Commit>; refs: Record<string, string>
   trees?: Record<string, Record<string, string>>; blobs?: Record<string, string>; upstreams?: Record<string, string>
+  /** The symbolic refs, by full name, each naming the full ref it points to, which may not exist (a dangling one). */
+  symrefs?: Record<string, string>
+  /** Whether each merge commit built gets a SHA of its own, so a merge rebuilt from the same parents has another SHA. */
+  isMergeFresh?: boolean
   created?: Record<string, string>
+  /** When each listed branch's oldest reflog entry was written, in epoch seconds; 2000-01-01 for every other branch, as the real-git harness dates it. */
+  createdAt?: Record<string, number>
+  /** Each worktree's HEAD reflog, newest first, by worktree path; a worktree not listed has none. */
+  headMoves?: Record<string, HeadMove[]>
   moved?: string[]
   /** The commit a moved branch's oldest reflog entry records, by branch; a branch that never moved records its tip. */
   cuts?: Record<string, string>
   /** The git aliases `git config` lists, by name; none when unset. */
   aliases?: Record<string, string>
 }
+
+/** A HEAD reflog entry: when it was written, in epoch seconds, the commit HEAD then pointed to, and its subject. */
+export interface HeadMove { at: number; to: string; subject: string }
 
 interface Worktree {
   branch: string; head?: string; dirty?: Record<string, string>; staged?: Record<string, string>; tree?: string; isDirty?: boolean
@@ -65,7 +83,40 @@ interface DelegationSeed {
   spawned?: number[]
   /** The coordinator's process; the world's running coordinator by default, none when null. */
   host?: unknown
+  /** The escalation target the scope publishes; the account's default by default, none when null. */
+  target?: unknown
 }
+
+/**
+ * A host answer to a process call: an exit code, or the signal that ended it, and what it printed first; a stream that fails after
+ * the child printed; a command that could not start; or no answer at all, which the mod's own deadline ends. A stdout or stderr past
+ * the output cap is cut by the production collector.
+ */
+type FailedRun = { exitCode: number; stdout?: string; stderr?: string } | { signal: string; stdout?: string; stderr?: string }
+  | { streamError: string; stdout?: string } | { isHung: true } | { isUnstartable: true }
+
+/** A process call as the world answers it: the command, and where and with what input it runs. */
+interface RunCall { argv: readonly string[]; init?: { cwd?: string; stdin?: string } }
+
+/** How the world answered a process call: its output, and the signal when one ended it. */
+interface RunAnswer { value: ProcessRunResult; signal?: string; streamError?: string }
+
+/** A prompt box write as the world received it, beneath every plugin's hook. */
+interface Fill { text: string; mode: PromptFillMode }
+
+/** How the world answers a prompt box write instead of taking it as given. */
+type FillAnswer =
+  /** The engine's own refusal, or with no cause a plugin hook's. */
+  | { kind: 'refuse'; refusal?: 'no_composer' | 'dialog' }
+  /** The engine's call throws this message. */
+  | { kind: 'throw'; message: string }
+  /** A plugin hook rewrites the write on its way down. */
+  | { kind: 'rewrite'; text?: string; mode?: PromptFillMode }
+  /** The person types this into the box after the writer read it and before the write lands. */
+  | { kind: 'type'; text: string }
+
+/** Who holds the session: the commands dispatched and not yet answered, and whether a main-loop model turn runs. */
+interface Busy { commands: number; isTurn: boolean }
 
 /** The records and external responses that replace a world's defaults. */
 export interface Options {
@@ -76,13 +127,15 @@ export interface Options {
   /** Runs before every process call is answered, such as another session reacting to what the mod just wrote; the call waits for a returned promise. */
   beforeRun?: (argv: string[]) => void | Promise<void>
   /** Answers a process call in place of the world, as a host whose command failed would; the world answers it when this returns undefined. */
-  failRun?: (argv: string[]) => { exitCode: number; stdout?: string; stderr?: string } | undefined
+  failRun?: (argv: string[]) => FailedRun | undefined
   herdrGate?: Promise<void>
   ghResponse?: GhResponse
   /** Answers a gh call ahead of every modelled one; undefined leaves it to them. */
   gh?: (args: string[]) => CliAnswer | undefined
-  /** The value the engine's `/config` Model row holds, as the menu shows it; the row reads as the default when unset. */
-  configModel?: string
+  /** The value the engine's `/config` Model row holds, as the menu shows it, or a function asked at each listing; the row reads as the default when unset. */
+  configModel?: string | (() => string | undefined)
+  /** Makes the engine's `/config` listing throw while it returns true, as a config read that fails does; asked at each listing. */
+  configFails?: () => boolean
   /** The mod's `allowRemoteCommands` row in `/config`; the row is absent when unset, and the read throws on 'unreadable'. */
   allowRemoteCommands?: boolean | 'unreadable'
   /** How long, in clock milliseconds, a gh call with these arguments takes before it is answered; none when unset. */
@@ -101,24 +154,39 @@ export interface Options {
   spawnCode?: number | null | (() => number | null)
   spawnSignal?: string | null
   spawnGate?: Promise<void>
+  /** Holds a spawned command's first chunk, its start token, until the promise settles or the stream is left, so a stop can land between the spawn and the token. */
+  holdStart?: Promise<void>
   /** The first stdout text a spawned command's wrapper prints, its start token when unset, or `fork-fails` for a spawn that fails before it. */
   spawnStart?: string
   spawnOutput?: string
+  /** What `tee` echoes in place of its stdin, which it still appends: an echo past the output cap is cut. */
+  teeOutput?: string
   afterSpawn?: () => void
   beforeSessionId?: () => void
-  beforePromptSubmit?: (text: string) => void
+  /** Runs before a submitted prompt is answered; a returned promise holds the submit until it settles, as an engine waiting for idle does. */
+  beforePromptSubmit?: (text: string) => void | Promise<void>
   /** Runs before the engine registers a mod tool: a throw fails that registration, and a returned promise holds it until it settles. */
   beforeToolRegister?: () => void | Promise<void>
   /** A slash command whose run the engine rejects. */
   failedCommand?: string
+  /** How the engine answers a plugin's `$.session.send` to this receiver and text; queued when unset. */
+  sendAnswer?: (to: string, text: string) => SessionSendResult
   /** How the engine answers a submitted prompt instead of entering it: held without ever settling, or dropped with a reason; entered when unset. */
   promptAnswer?: (text: string) => 'held' | { drop: string } | undefined
-  /** Whether the engine shows a proposed prompt suggestion; true when unset. */
-  isSuggestionShown?: boolean
+  /** The draft the prompt box holds when the world starts; empty when unset. */
+  draft?: string
+  /** Answers a prompt box write instead of taking it; it lands as written when this returns undefined. */
+  fillAnswer?: (fill: Fill) => FillAnswer | undefined
   contextUsage?: (args: Args<'session.usage'>) => SessionContextUsage
   session?: Record<string, unknown>
   unit?: Record<string, unknown>
   issues?: Record<number, string>
+  /** Each issue's native parent as GitHub answers it, read at each call so a test may change it; an issue it leaves out has none. */
+  parents?: Record<number, number>
+  /** Holder units another spawned session runs, issue → unit branch, so an issue's native parent resolves to that branch. */
+  holders?: Record<number, string>
+  /** Each issue's native blockers as GitHub answers them, read at each call; an issue it leaves out has none. */
+  blockers?: Record<number, number[]>
   missing?: number[]
   prs?: Record<string, unknown>[]
   prsHasNextPage?: boolean
@@ -137,15 +205,25 @@ export interface Options {
   listFailurePrefix?: string
   /** Makes listing this directory fail, asked at each listing, as an I/O error that starts mid-test does. */
   listFails?: (directory: string) => boolean
+  /** Runs before each listing of a directory, the listing waiting for a returned promise, as another process acting while the engine lists does. */
+  beforeList?: (directory: string) => void | Promise<void>
+  /** Runs right after a directory is listed, as another process acting between two listings does. */
+  afterList?: (directory: string) => void
   /** The pid namespace `readlink /proc/self/ns/pid` prints, `hostNamespace` when unset; empty, the host exposes none. */
   pidNamespace?: string
   /** Makes reading a present file under this prefix reject, as an I/O error does. */
   readFailurePrefix?: string
   /** Makes reading a present file reject while it returns true for its path, for a fault that comes and goes. */
   failRead?: (path: string) => boolean
+  /** Refuses a file read under the engine's own process folder, /proc/self/ or /proc/<ownPid>/, with UNHELD, as Claude Code 2.1.334 does. */
+  isOwnProcRefused?: boolean
+  /** Runs before every file read; the read waits for a returned promise, as one a slow disk holds does. */
+  beforeRead?: (path: string) => void | Promise<void>
   /** Fails a stat of this path, as an unreadable ancestor directory does. */
   statFails?: (path: string) => boolean
-  /** Runs after a file write lands, as another process acting right after it would. */
+  /** Fails a file write with the reason returned, asked at each write before it lands, as a write into a directory moved away does; undefined lets it land. */
+  writeFails?: (path: string) => string | undefined
+  /** Runs after a file write lands, a lock holder's link included, as another process acting right after it would. */
   afterWrite?: (path: string) => void
   /** Answers an exists of this path: `reject` as an I/O error does, `absent` as a host that cannot see a present file does; undefined leaves it to the files. */
   existsFault?: (path: string) => 'reject' | 'absent' | undefined
@@ -156,9 +234,13 @@ export interface Options {
   renameFailures?: number
   /** Fails a rename onto this target, asked at each rename, as a full disk does once it fills. */
   renameFails?: (target: string) => boolean
+  /** Fails a lock holder's link onto this target with the reason returned, asked at each link; undefined lets it link. */
+  linkFails?: (target: string) => string | undefined
   casMisses?: number
   /** Makes every session write of this value miss its compare-and-set while it returns true, as a writer that never settles does. */
   missSessionWrite?: (value: SessionRecord) => boolean
+  /** Runs before every session write reaches the store; the write waits for a returned promise, as one held at the record lock's boundary does. */
+  beforeSessionWrite?: (value: SessionRecord) => void | Promise<void>
   watchPaths?: string[]
   isStateAbsent?: boolean
   /** Holds the first GitHub issue read until it opens. */
@@ -198,10 +280,13 @@ interface HeldSession { value: SessionRecord | undefined; version: number }
 
 interface WorldBoundaries extends Pick<EnginePort, 'files' | 'readCwd' | 'readSessionId' | 'readHerdrEnv' | 'readClaudeDir'> { processes: ProcessPort }
 interface LogEntry { text: string; to: UiLogSink }
-interface HerdrCall { argv: string[]; timeoutMs?: number }
+interface HerdrCall { argv: string[] }
 
-/** A promise gate controlled by its test. */
-export interface Gate { open?: () => void }
+/** A plugin's peer send as the engine faked it: the receiver, the text, the deny of the sender's `tool.call` and the verdict of its `tool.check` for the SendMessage it raises. */
+interface Sent { to: string; text: string; deny: string | undefined; decision: string | undefined }
+
+/** A promise a fake waits on until its test opens the gate. */
+export interface Gate { promise: Promise<void>; open: () => void }
 
 /** The mocked engine's observable state: command, prompt, run and herdr logs, files, sessions, views and clock. */
 export interface World {
@@ -215,21 +300,47 @@ export interface World {
   peekSessionState: () => Awaited<ReturnType<EnginePort['readSessionState']>>
   /** The process state a direct-dispatch port holds as the host holds it: kept across a reload, undefined in a new process. */
   processState: { value: unknown }
+  /** The pid of the process the engine runs the mod in now, which /proc/self names: the coordinator's until a test starts another one. */
+  ownPid: { value: number }
+  /** The Progress view's snapshot a direct-dispatch port holds. */
+  progress: { value: ProgressSnapshot | null }
   /** What `$.session.usage()` answers for when the session began, read live; a set error makes a read with no breakdown, the start's read, throw it. */
   usage: { startedAt: number; error?: string }
   herdrCalls: HerdrCall[]
   registeredCommands: CommandSpec[]
   registeredTools: Pick<ToolSpec, 'name' | 'isDeferred'>[]
+  /** Each registered tool's description, by name, as the engine received it. */
+  toolDescriptions: Map<string, string>
   logs: LogEntry[]
   commands: string[]
+  /** The arguments of each plugin-run command, in order, empty when it took none. */
+  commandArgs: string[]
   prompts: string[]
+  /** Every plugin `$.session.send`, in order: its receiver as the engine spells it, its text, and what the sender's own SendMessage guards answered. */
+  sends: Sent[]
+  /** The test's own engine, which raises the sender's SendMessage guards for each plugin send once a test sets it; a hook's own engine may not. */
+  guards: { engine: Engine | undefined }
   /** Every native notification raised, in order. */
   notifications: string[]
   /** Every toast shown, in order. */
   toasts: string[]
+  /** Every suggestion proposed, shown or not. */
   suggestions: string[]
+  /** The suggestions the engine showed: proposed while the session was idle and the box empty. */
+  shownSuggestions: string[]
+  /** The prompt box as the person sees it; a test types into it by changing it. */
+  box: PromptBox
+  /** Every prompt box write as the world received it, before its fill answer applied. */
+  fills: Fill[]
+  /** Answers a prompt box write as the engine would, its fill answer applied; throws what a `throw` answer names. */
+  fillBox: (fill: Fill) => PromptFilled
+  busy: Busy
   clock: MockClock
   files: Map<string, string>
+  /** The directories the world made, as a mkdir does, which hold no file yet. */
+  directories: Set<string>
+  /** Native parents a seeding helper states for the units it seeds, issue → parent; the options' parents override them. */
+  nativeParents: Record<number, number>
   /** A file's modification time in epoch ms, where it differs from now. */
   modified: Map<string, number>
   runs: string[]
@@ -251,21 +362,16 @@ export interface World {
   /** The host locks `host-lock.pl` would hold, by lock file. */
   hostLocks: HostLocks
   /**
-   * Answers a spawned command other than the host-lock script, as the engine's spawn does in this world.
-   * @param argv - The spawn's argv.
-   * @param signal - The spawn's signal, which ends a gated spawn.
-   * @returns How the command ended.
+   * Spawns a command as the engine's spawn does in this world, for a port that runs mod code beside the engine.
+   * @param request - The spawn's request.
+   * @returns The stream; leaving it aborts a held host lock or a gated command at once.
    */
-  spawnCommand: (argv: readonly string[], signal: AbortSignal) => Promise<ProcessSpawnResult>
-  /** The first chunk a spawned command's wrapper prints, as the engine's stream yields it: its start token, unless the spawn fails before it. */
-  startChunk: () => ProcessSpawnChunk
+  spawnDirect: (request: ProcessSpawnRequest) => HookStream<ProcessSpawnChunk, ProcessSpawnResult>
   /** The load numbers the session's loads took, as the host's counter holds them, and the number of the load whose view stands. */
-  loadSeq: { value: number }
-  viewSeq: { value: number }
 }
 
 interface GraphCache { highest: number; linear?: Graph; indexed?: Graph }
-interface GitAnswer { exitCode: number; stdout: string }
+interface GitAnswer { exitCode: number; stdout: string; stderr?: string }
 interface MergedFiles { files: Record<string, string>; conflicts: string[] }
 interface GitContext {
   graph: Graph; checkout: Checkout; main?: string; worktrees: Record<string, Worktree>; stdin: string
@@ -281,6 +387,8 @@ interface GitContext {
   createBranch: (name: string, id: string, from?: string) => void
   /** Moves the selected worktree's branch onto a commit, adding it to the seeded graph when given. */
   moveBranch: (sha: string, commit?: Commit) => void
+  /** Points an existing branch at a commit, whichever worktree holds it. */
+  setRef: (name: string, id: string) => void
   /** Deletes a ref the graph holds, seeded or created. */
   deleteRef: (name: string) => void
   /** Drops a linked worktree from the list git keeps. */
@@ -295,7 +403,11 @@ interface GitContext {
 interface GitEntry { name: string; pattern: RegExp; answer: (context: GitContext, match: readonly string[]) => GitAnswer | Promise<GitAnswer> }
 
 const ancestorCache = new WeakMap<Commit, string[]>()
+// why: a test's `$` dispatches outside every hook the world registers, and tests run one at a time, so the latest world is the one dispatching.
+const current: { busy: Busy } = { busy: { commands: 0, isTurn: false } }
 const fatal: GitAnswer = { exitCode: 128, stdout: '' }
+/** What git answers in a directory no repository owns. */
+const notRepository: GitAnswer = { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' }
 const gitAnswers: GitEntry[] = [
   { name: 'hash', pattern: /^hash-object --stdin$/, answer: c => ok(configBlob(c.stdin)) },
   { name: 'common', pattern: /^rev-parse --path-format=absolute --git-common-dir$/, answer: c => ok(c.owner[1].common) },
@@ -304,19 +416,31 @@ const gitAnswers: GitEntry[] = [
   { name: 'own', pattern: /^rev-parse --path-format=absolute --git-dir --git-common-dir$/, answer: c => ok(`${c.localRoot === (c.main ?? root)
     ? c.owner[1].common : `${c.owner[1].common}/worktrees/${c.localRoot.split('/').at(-1)}`}\n${c.owner[1].common}`) },
   { name: 'root', pattern: /^rev-parse --show-toplevel$/, answer: c => ok(c.owner[0]) },
+  { name: 'shallow', pattern: /^rev-parse --is-shallow-repository$/, answer: () => ok('false') },
   { name: 'symbolic', pattern: /^symbolic-ref (--short -q|-q) HEAD$/, answer: (c, m) => c.checkout.branch === 'HEAD'
     ? { exitCode: 1, stdout: '' } : ok(m[1] === '--short -q' ? c.checkout.branch : `refs/heads/${c.checkout.branch}`) },
-  { name: 'abbrev', pattern: /^rev-parse --abbrev-ref (HEAD|origin\/HEAD)$/, answer: (c, m) => ok(m[1] === 'HEAD' ? c.checkout.branch : 'origin/main') },
   { name: 'verify', pattern: /^rev-parse --verify --quiet (\S+)$/, answer: (c, m) => {
     const id = c.resolve(m[1] ?? '')
     return id ? ok(id) : { exitCode: 1, stdout: '' }
   } },
+  { name: 'verify-commit', pattern: /^rev-parse -q --verify --end-of-options (.+)\^\{commit\}$/, answer: (c, m) =>
+    c.resolve((m[1] ?? '').replace(/([~^]\d*)+$/, '')) ? ok(c.resolve((m[1] ?? '').replace(/([~^]\d*)+$/, '')) ?? '') : { exitCode: 1, stdout: '' } },
   { name: 'head', pattern: /^rev-parse HEAD$/, answer: c => c.resolve('HEAD') ? ok(c.resolve('HEAD') ?? '') : fatal },
-  { name: 'refs', pattern: /^for-each-ref --format=%\(refname\) %\(objectname\)$/, answer: c => ok(Object.entries(c.graph.refs)
-    .filter(([ref]) => ref !== 'HEAD').map(([ref, sha]) => {
-      const name = ref.startsWith('refs/') ? ref : ref.startsWith('origin/') ? `refs/remotes/${ref}` : `refs/heads/${ref}`
-      return `${name} ${sha}`
-    }).sort().join('\n')) },
+  { name: 'refs', pattern: /^for-each-ref --format=%\(refname\) %\(objectname\)$/, answer: c => ok(listRefs(c.graph)
+    .map(([name, sha]) => `${name} ${sha}`).join('\n')) },
+  // why: a pattern lists the ref itself and every ref below it up to a slash, as git's literal match does.
+  { name: 'exact-ref', pattern: /^for-each-ref --format=%\(refname\) %\(objectname\) %\(symref\) (\S+)$/, answer: (c, m) => ok(listRefs(c.graph)
+    .filter(([name]) => name === m[1] || name.startsWith(`${m[1]}/`)).map(([name, sha, symref]) => `${name} ${sha} ${symref}\n`).join('')) },
+  { name: 'upstream', pattern: /^for-each-ref --format=%\(refname\) %\(upstream\) refs\/heads\/(\S+)$/, answer: (c, m) => {
+    const upstream = c.graph.upstreams?.[m[1] ?? '']
+    return ok(isLocalBranch(c.graph, m[1] ?? '') ? `refs/heads/${m[1]} ${upstream === undefined ? '' : toFullRef(upstream)}\n` : '')
+  } },
+  { name: 'symbolic-remote', pattern: /^symbolic-ref -q (refs\/remotes\/\S+)$/, answer: (c, m) => {
+    const target = c.graph.symrefs?.[m[1] ?? '']
+    return target ? ok(`${target}\n`) : { exitCode: 1, stdout: '' }
+  } },
+  { name: 'full-name', pattern: /^rev-parse --symbolic-full-name HEAD$/, answer: c => ok(c.checkout.branch === 'HEAD' ? 'HEAD\n' : `refs/heads/${c.checkout.branch}\n`) },
+  { name: 'verify-head', pattern: /^rev-parse --verify -q HEAD$/, answer: c => c.resolve('HEAD') ? ok(`${c.resolve('HEAD')}\n`) : { exitCode: 1, stdout: '' } },
   { name: 'first-parent', pattern: /^rev-list --first-parent --parents (\S+) --not (\S+)$/, answer: (c, m) => {
     const [from, stop] = [c.resolve(m[1] ?? ''), c.resolve(m[2] ?? '')]
     return from && stop ? ok(walkFirstParents(c.graph, from, new Set(listAncestors(c.graph, stop))).join('\n')) : fatal
@@ -324,6 +448,15 @@ const gitAnswers: GitEntry[] = [
   { name: 'reflog', pattern: /^log --walk-reflogs --format=%gs refs\/heads\/(\S+) --$/, answer: (c, m) =>
     isLocalBranch(c.graph, m[1] ?? '') ? ok([...c.graph.moved?.includes(m[1] ?? '') ? ['commit: work'] : [],
       c.graph.created?.[m[1] ?? ''] ? `branch: Created from ${c.graph.created[m[1] ?? '']}` : ''].join('\n')) : fatal },
+  { name: 'head-reflog-dates', pattern: /^log --walk-reflogs --date=unix --format=%gd%x09%H%x09%gs HEAD --$/, answer: c =>
+    ok((c.graph.headMoves?.[c.localRoot] ?? []).map(move => `HEAD@{${move.at}}\t${move.to}\t${move.subject}`).join('\n')) },
+  { name: 'reflog-dates', pattern: /^log --walk-reflogs --date=unix --format=%gd%x09%H%x09%gs refs\/heads\/(\S+) --$/, answer: (c, m) => {
+    const branch = m[1] ?? ''
+    const [tip, at, created] = [c.resolve(branch) ?? '', c.graph.createdAt?.[branch] ?? 946684800, c.graph.created?.[branch]]
+    const isMoved = c.graph.moved?.includes(branch)
+    return isLocalBranch(c.graph, branch) ? ok([...isMoved ? [`${branch}@{${at + 1}}\t${tip}\tcommit: work`] : [],
+      `${branch}@{${at}}\t${isMoved ? c.graph.cuts?.[branch] ?? '' : tip}\t${created ? `branch: Created from ${created}` : ''}`].join('\n')) : fatal
+  } },
   { name: 'reflog-ids', pattern: /^log --walk-reflogs --format=%H%x09%gs refs\/heads\/(\S+) --$/, answer: (c, m) => {
     const branch = m[1] ?? ''
     const tip = c.resolve(branch) ?? ''
@@ -334,24 +467,26 @@ const gitAnswers: GitEntry[] = [
   } },
   { name: 'show-ref', pattern: /^show-ref --verify --quiet refs\/heads\/(\S+)$/, answer: (c, m) =>
     isLocalBranch(c.graph, m[1] ?? '') ? ok('') : { exitCode: 1, stdout: '' } },
+  // why: --ignore-missing skips the revisions after it that git lacks; the ones before it must still resolve.
+  { name: 'list-ignoring', pattern: /^rev-list --count (\S+) --not (\S+) --ignore-missing(?: (.+))?$/, answer: (c, m) =>
+    revisionDifference(c, m[1] ?? '', [m[2] ?? '', ...(m[3] ?? '').split(' ').filter(id => id && c.resolve(id))].join(' '), true) },
   { name: 'list', pattern: /^rev-list (--count )?(?:--min-age=(-?\d+) )?(.+) --not (.+)$/, answer: (c, m) =>
     revisionDifference(c, m[3] ?? '', m[4] ?? '', m[1] !== undefined, m[2] === undefined ? undefined : Number(m[2])) },
   { name: 'count', pattern: /^rev-list --count (\S+)\.\.(\S+)$/, answer: (c, m) => revisionDifference(c, m[2] ?? '', m[1] ?? '', true) },
+  { name: 'count-all', pattern: /^rev-list --count (\S+)$/, answer: (c, m) => {
+    const id = c.resolve(m[1] ?? '')
+    return id ? ok(String(listAncestors(c.graph, id).length)) : fatal
+  } },
   { name: 'merge', pattern: /^merge-base (?!-)(\S+) (\S+)$/, answer: (c, m) => {
     const [from, to] = [c.resolve(m[1] ?? ''), c.resolve(m[2] ?? '')]
     const base = from && to ? findMergeBase(c.graph, from, to) : undefined
     return base ? ok(base) : { exitCode: from && to ? 1 : 128, stdout: '' }
   } },
   // why: a conflicting merge moves no ref: it leaves the merge in progress, with the conflicted paths left to the staged overlay.
-  { name: 'merge-run', pattern: /^merge --no-gpg-sign --no-edit (--ff-only|--no-ff) (\S+)$/, answer: (c, m) => {
-    const [head, theirs] = [c.resolve('HEAD'), c.resolve(m[2] ?? '')]
+  { name: 'merge-run', pattern: /^merge --no-gpg-sign --no-edit --no-ff (\S+)$/, answer: (c, m) => {
+    const [head, theirs] = [c.resolve('HEAD'), c.resolve(m[1] ?? '')]
     if (!head || !theirs) return fatal
     if (listAncestors(c.graph, head).includes(theirs)) return ok('Already up to date.')
-    if (listAncestors(c.graph, theirs).includes(head) && m[1] === '--ff-only') {
-      c.moveBranch(theirs)
-      return ok('')
-    }
-    if (m[1] === '--ff-only') return fatal
     const { files, conflicts } = mergeFiles(c, head, theirs)
     if (conflicts.length) {
       c.checkout.merging = theirs
@@ -408,6 +543,14 @@ const gitAnswers: GitEntry[] = [
     const text = known === `${id}\n` ? Object.values(c.graph.blobs ?? {}).find(content => configBlob(content) === id) : known
     return text === undefined ? fatal : ok(text)
   } },
+  // why: git answers each id on stdin with its type and size, or `<id> missing` for an object the repository does not hold.
+  { name: 'batch-check', pattern: /^cat-file --batch-check$/, answer: c => ok(c.stdin.split('\n').filter(Boolean).map(id => {
+    const commit = c.graph.commits[id] ? id : /^[0-9a-f]{40}$/.test(id) ? Object.keys(c.graph.commits).find(alias => commitOid(alias) === id) : undefined
+    if (commit) return `${id} commit ${sizeCommit(commit, c.graph.commits[commit]?.parents.length ?? 0)}`
+    const known = c.blobText(id)
+    const text = known === `${id}\n` ? Object.values(c.graph.blobs ?? {}).find(content => configBlob(content) === id) : known
+    return text === undefined ? `${id} missing` : `${id} blob ${text.length}`
+  }).map(line => `${line}\n`).join('')) },
   { name: 'diff', pattern: /^diff --name-only -z --no-renames --no-ext-diff (\S+) (\S+) --(?: (.*))?$/, answer: (c, m) => {
     const [from, to] = [c.filesAt(m[1] ?? ''), c.filesAt(m[2] ?? '')]
     const patterns = m[3]?.split(' ').map(pattern => pattern.startsWith(':(top,glob)') ? pattern.slice(11) : `${c.prefix}${pattern.replace(/^:\(glob\)/, '')}`) ?? []
@@ -424,6 +567,9 @@ const gitAnswers: GitEntry[] = [
     return ok(changed.filter(path => !isIgnored(c, path)).map(path => before[path]
       ? `1 ${before[path] === index[path] ? '.' : 'M'}${index[path] === c.working[path] ? '.' : c.working[path] ? 'M' : 'D'}`
         + ` N... 100644 100644 ${c.working[path] ? '100644' : '000000'} ${before[path]} ${index[path]} ${path}\0`
+      // why: a file only the index adds is an ordinary entry added in the index, as git reports it, not an untracked one.
+      : index[path] ? `1 A${index[path] === c.working[path] ? '.' : c.working[path] ? 'M' : 'D'} N... 000000 100644 ${c.working[path] ? '100644' : '000000'}`
+        + ` ${'0'.repeat(40)} ${index[path]} ${path}\0`
       : `? ${path}\0`).join(''))
   } },
   { name: 'ignore', pattern: /^check-ignore -- (.+)$/, answer: (c, m) => isIgnored(c, (m[1] ?? '').replace(`${c.owner[0]}/`, ''))
@@ -455,6 +601,11 @@ const gitAnswers: GitEntry[] = [
     return { ...c.filesAt('HEAD'), ...c.checkout.staged }[relative] ? ok(relative) : { exitCode: 1, stdout: '' }
   } },
   { name: 'add', pattern: /^add -A$/, answer: () => ok('') },
+  // why: staging a named path copies its working content into the index overlay; a deleted file stages as removed.
+  { name: 'add-paths', pattern: /^--literal-pathspecs add -- (.+)$/, answer: (c, m) => {
+    c.checkout.staged = { ...c.checkout.staged, ...Object.fromEntries((m[1] ?? '').split(' ').map(path => [path, c.working[path] ?? ''])) }
+    return ok('')
+  } },
   // why: a safe delete leaves the graph alone: tests read the deletion from the recorded runs.
   { name: 'branch-delete', pattern: /^branch -d (\S+)$/, answer: (c, m) => {
     const tip = isLocalBranch(c.graph, m[1] ?? '') ? c.resolve(m[1] ?? '') : undefined
@@ -472,6 +623,16 @@ const gitAnswers: GitEntry[] = [
     c.createBranch(m[2] ?? '', id, m[1])
     return ok('')
   } },
+  // why: an old value makes the update a compare-and-set: a branch that is no longer at it is left alone.
+  { name: 'update-ref-cas', pattern: /^update-ref refs\/heads\/(\S+) (\S+) (\S+)$/, answer: (c, m) => {
+    const [tip, id, old] = [isLocalBranch(c.graph, m[1] ?? '') ? c.resolve(m[1] ?? '') : undefined, c.resolve(m[2] ?? ''), c.resolve(m[3] ?? '')]
+    if (!id || !old) return fatal
+    if (tip !== old) return { exitCode: 128, stdout: '', stderr: `fatal: update_ref failed for ref 'refs/heads/${m[1]}': cannot lock ref` }
+    c.setRef(m[1] ?? '', id)
+    return ok('')
+  } },
+  // why: the model's working files follow the branch a worktree holds, so a two-tree read with both trees known only answers.
+  { name: 'read-tree', pattern: /^read-tree -u -m (\S+) (\S+)$/, answer: (c, m) => c.resolve(m[1] ?? '') && c.resolve(m[2] ?? '') ? ok('') : fatal },
   // why: a retirement archives a branch tip as a ref outside refs/heads, written create-only.
   { name: 'archive-ref', pattern: /^update-ref (refs\/(?!heads\/)\S+) (\S+) $/, answer: (c, m) => {
     const id = c.resolve(m[2] ?? '')
@@ -519,8 +680,21 @@ const gitAnswers: GitEntry[] = [
   { name: 'commit-tree', pattern: /^commit-tree --no-gpg-sign (\S+) -p (\S+) -p (\S+) -F -$/, answer: (c, m) => {
     const [files, ours, theirs] = [c.filesAt(m[1] ?? ''), c.resolve(m[2] ?? ''), c.resolve(m[3] ?? '')]
     if (!files || !ours || !theirs) return fatal
-    c.addCommit(`merge-${theirs}`, { parents: [ours, theirs], files })
-    return ok(`merge-${theirs}`)
+    // why: a graph that mints fresh merges names each build apart, as git does when the commit time moves on.
+    const name = c.graph.isMergeFresh ? `merge-${theirs}-r${Object.keys(c.graph.commits).filter(id => id.startsWith(`merge-${theirs}`)).length + 1}` : `merge-${theirs}`
+    c.addCommit(name, { parents: [ours, theirs], files, subject: c.stdin.split('\n')[0] ?? '' })
+    return ok(name)
+  } },
+  { name: 'first-parent-log', pattern: /^log --first-parent --format=%H%x09%P%x09%s (\S+)(?: --not (.+))? --$/, answer: (c, m) => {
+    const from = c.resolve(m[1] ?? '')
+    const stops = (m[2] ?? '').split(' ').filter(Boolean).map(ref => c.resolve(ref))
+    if (!from || stops.some(stop => !stop)) return fatal
+    const reached = new Set(stops.flatMap(stop => listAncestors(c.graph, stop ?? '')))
+    return ok(walkFirstParents(c.graph, from, reached).map(line => {
+      const [id = '', ...parents] = line.split(' ')
+      // why: the real-git harness commits each fixture commit with its id as its message.
+      return `${id}\t${parents.join(' ')}\t${c.graph.commits[id]?.subject ?? id}`
+    }).join('\n'))
   } },
   // why: the model stages nothing, so the index is the working files `add -A` would stage; each changed path prints as one file header.
   { name: 'diff-cached', pattern: /^diff --cached --binary HEAD$/, answer: c => ok(diffFiles(c.filesAt('HEAD') ?? {}, c.working).filter(path => !isIgnored(c, path))
@@ -549,12 +723,25 @@ const hostNamespace = 'pid:[1]'
 /** The running coordinator process a scope names by default, whose stat line the world's /proc holds. */
 export const coordinatorHost = { pidns: hostNamespace, pid: 200, pidStart: '7000', bootId: 'boot' }
 
+/** The pid of a cat the mod spawns, which its own /proc/self names. */
+const catPid = 900
+
 /**
  * Names a unit's declaration file.
  * @param identity - The unit identity.
  * @returns The declaration's path.
  */
 export const declarationFile = async (identity: Identity): Promise<string> => `${records}/u/${await hashIdentity(identity.branch, identity.issues)}.json`
+
+/**
+ * Builds a closed gate, which a fake waits on until its test opens it.
+ * @returns The gate.
+ */
+export function createGate(): Gate {
+  const opener = { open: (): void => {} }
+  const promise = new Promise<void>(resolve => { opener.open = resolve })
+  return { promise, open: () => { opener.open() } }
+}
 
 /**
  * Names a coordinator's delegation scope file.
@@ -569,8 +756,29 @@ export const scopeFile = (sessionId: string): string => `${records}/delegation/$
  * @param issues - The issues.
  * @param sessionId - The session spawn started.
  */
-export function markSpawned(world: Pick<World, 'files'>, issues: number[], sessionId = 'sid'): void {
-  for (const issue of issues) world.files.set(`${records}/spawn/${issue}.json`, JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', sessionId }))
+export function markSpawned(world: Pick<World, 'files' | 'directories'>, issues: number[], sessionId = 'sid'): void {
+  for (const issue of issues) {
+    world.files.set(`${records}/spawn/${issue}.json`, JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId, mailEpoch: testEpoch(issue) }))
+    makeUnitBoxes(world, issue)
+  }
+}
+
+/**
+ * Makes the boxes of an issue's unit under the test epoch, as spawn makes them once it records the epoch.
+ * @param world - The world.
+ * @param issue - The issue.
+ */
+export function makeUnitBoxes(world: Pick<World, 'directories'>, issue: number): void {
+  for (const box of ['tmp', 'new', 'cur', 'bad']) world.directories.add(`${records}/mail/${issue}_${testEpoch(issue)}/${box}`)
+}
+
+/**
+ * Names the mail epoch a test records for an issue's unit, fixed so a test can name its mailbox; spawn draws a random one for a unit it records.
+ * @param issue - The issue.
+ * @returns The epoch: the issue in hex, padded to 16 characters.
+ */
+export function testEpoch(issue: number): string {
+  return issue.toString(16).padStart(16, '0')
 }
 
 /**
@@ -578,10 +786,11 @@ export function markSpawned(world: Pick<World, 'files'>, issues: number[], sessi
  * @param sessionId - The coordinator session.
  * @param issues - The delegated issues.
  * @param host - The coordinator's process; the world's running coordinator by default, none when null.
+ * @param target - The escalation target it publishes; the account's default by default, none when null.
  * @returns The scope's JSON.
  */
-export const buildScope = (sessionId: string, issues: number[], host: unknown = coordinatorHost): string =>
-  JSON.stringify({ v: 1, sessionId, issues, coversCreated: false, ...host === null ? {} : { host } })
+export const buildScope = (sessionId: string, issues: number[], host: unknown = coordinatorHost, target: unknown = { model: 'default' }): string =>
+  JSON.stringify({ v: 1, sessionId, issues, coversCreated: false, ...host === null ? {} : { host }, ...target === null ? {} : { target } })
 
 /**
  * Delegates issues to a coordinator and records the world's session as the unit spawn started for them.
@@ -590,8 +799,8 @@ export const buildScope = (sessionId: string, issues: number[], host: unknown = 
  * @param issues - The delegated issues.
  * @param seed - The spawned issues and the coordinator's process, when they differ from the defaults.
  */
-export function seedDelegation(world: Pick<World, 'files'>, coordinator: string, issues: number[], seed: DelegationSeed = {}): void {
-  world.files.set(scopeFile(coordinator), buildScope(coordinator, issues, seed.host))
+export function seedDelegation(world: Pick<World, 'files' | 'directories'>, coordinator: string, issues: number[], seed: DelegationSeed = {}): void {
+  world.files.set(scopeFile(coordinator), buildScope(coordinator, issues, seed.host, seed.target))
   markSpawned(world, seed.spawned ?? issues)
 }
 
@@ -610,13 +819,37 @@ export const buildStat = (pid: number, start: string): string => `${pid} (claude
  */
 export const delegatedFile = (key: string): string => `${records}/delegated/${key}.json`
 
+
 /**
- * Names the record of a branch tip the mod itself placed for another unit, as spawn and merge_child write it.
- * @param branch - The branch.
- * @param sha - The tip the mod set it to.
- * @returns The record's path.
+ * Words the start of the session's /handoff turn as the engine does: the command envelope, whose arguments name the document the
+ * running handoff expects, so the mod binds that turn by its path.
+ * @param world - The world whose current chat runs a handoff.
+ * @returns The turn's text, or a bare /handoff envelope when no handoff runs.
  */
-export const placedFile = (branch: string, sha: string): string => `${records}/placed/${encodeURIComponent(branch)}@${sha}.json`
+export function handoffTurnText(world: World): string {
+  const running = world.sessions.get(world.chat.id)?.handoff
+  return handoffEnvelope(running?.state === 'running' ? `Write the handoff document with the Write tool at ${running.document}.` : '')
+}
+
+/**
+ * Words a /handoff turn's start text as the engine does: the command envelope, its arguments verbatim.
+ * @param args - The /handoff arguments.
+ * @returns The envelope.
+ */
+export function handoffEnvelope(args: string): string {
+  return `<command-message>handoff</command-message>\n<command-name>/handoff</command-name>\n<command-args>${args}</command-args>`
+}
+/**
+ * Lists the record files written outside the mod's record buckets, so a test proves on disk that no retired bucket is written.
+ * @param world - The world.
+ * @returns The paths of the files in a bucket the mod does not name.
+ */
+export const listStrayRecords = (world: World): string[] => [...world.files.keys()].filter(path => {
+  const parts = path.startsWith(`${records}/`) ? path.slice(records.length + 1).split('/') : []
+  // why: the record type names these buckets too, but pruning does not sweep them, so they are not in the swept list.
+  const unswept: RecordBucket[] = ['sign', 'log', 'end', 'verify', 'mail']
+  return parts.length > 1 && ![...recordBuckets, ...unswept].includes(parts[0] as RecordBucket)
+})
 
 /**
  * Finds the best common ancestor of two commits: a common ancestor that is no ancestor of another one.
@@ -629,6 +862,19 @@ function findMergeBase(graph: Graph, from: string, to: string): string | undefin
   const ancestors = new Set(listAncestors(graph, to))
   const common = listAncestors(graph, from).filter(id => ancestors.has(id))
   return common.find(id => !common.some(other => other !== id && listAncestors(graph, other).includes(id)))
+}
+
+/**
+ * Resolves a path as `realpath -m` reads it in the modelled filesystem: dot segments folded, then the longest configured symlink followed.
+ * @param path - The absolute path.
+ * @param symlinks - Each link and its target; a dangling link resolves to itself.
+ * @returns The canonical path.
+ */
+function canonicalPath(path: string, symlinks: Record<string, string | null>): string {
+  const folded = `/${path.split('/').reduce<string[]>((parts, part) => part === '..' ? parts.slice(0, -1) : part && part !== '.' ? [...parts, part] : parts, []).join('/')}`
+  const link = Object.entries(symlinks).filter(([name, target]) => target !== null && (folded === name || folded.startsWith(`${name}/`)))
+    .sort(([a], [b]) => b.length - a.length)[0]
+  return link ? `${link[1]}${folded.slice(link[0].length)}` : folded
 }
 
 /**
@@ -734,7 +980,7 @@ function matchesGlob(path: string, pattern: string): boolean {
 export const hashIdentity = async (branch: string, issues: number[]): Promise<string> => configBlob(JSON.stringify({ branch, issues }))
 
 /**
- * Resolves a revision of a graph to a commit id: a branch, `refs/heads/<branch>`, `origin/HEAD` (the default branch), `HEAD` or a commit id.
+ * Resolves a revision of a graph to a commit id: a branch, `refs/heads/<branch>`, a symbolic ref through its target, `HEAD` or a commit id.
  *
  * @param graph - The graph.
  * @param head - HEAD's commit.
@@ -744,7 +990,9 @@ export const hashIdentity = async (branch: string, issues: number[]): Promise<st
 function resolveRevision(graph: Graph, head: string | undefined, revision: string): string | undefined {
   const name = revision.replace(/^refs\/heads\//, '').replace(/^refs\/remotes\//, '')
   if (name === 'HEAD') return head
-  if (name === 'origin/HEAD') return graph.refs['origin/main'] ?? graph.refs.main
+  if (/^[0-9a-f]{40}$/.test(name) && !graph.commits[name]) return Object.keys(graph.commits).find(alias => commitOid(alias) === name)
+  const target = graph.symrefs?.[toFullRef(name)]
+  if (target) return target === toFullRef(name) ? undefined : resolveRevision(graph, head, target)
   return graph.refs[name] ?? (graph.commits[name] ? name : undefined)
 }
 
@@ -771,6 +1019,60 @@ function listAncestors(graph: Graph, id: string): string[] {
   const result = [...seen]
   ancestorCache.set(commit, result)
   return result
+}
+
+/**
+ * Sizes a graph commit's object as git does for the Bats harness's commit: a tree line, a line per parent, its fixed author and
+ * committer lines with a nine-digit date, an empty line and its alias as the message.
+ * @param alias - The commit's name in the graph.
+ * @param parents - How many parents it has.
+ * @returns The object's size in bytes.
+ */
+const sizeCommit = (alias: string, parents: number): number => 113 + 48 * parents + alias.length
+
+/**
+ * Gives a graph commit the 40-hex id GitHub would name it by, which the world resolves to that commit, as a PR's head is.
+ * @param alias - The commit's name in the graph.
+ * @returns Its stand-in object id.
+ */
+export const commitOid = (alias: string): string => configBlob(`commit ${alias}`)
+
+/**
+ * Names a graph's ref key as git's full ref: `origin/<b>` is a remote-tracking ref, a bare name a branch.
+ * @param key - The graph's key, or a full ref.
+ * @returns The full ref.
+ */
+/**
+ * Tells the mod's command-run wrapper, which the world answers with its start token and the test's exit, from an ordinary command.
+ * @param argv - The spawn's argv.
+ * @returns Whether it is the wrapper.
+ */
+const isCommandWrapper = (argv: readonly string[]): boolean => argv[0] === 'sh' && argv[1] === '-c' && argv[3] === 'verify'
+
+/**
+ * Tells the host-lock script's holder, which the world's host locks answer as a stream, from its one-shot forms such as `list`.
+ * @param argv - The spawn's argv.
+ * @returns Whether it holds a lock.
+ */
+const isLockHolder = (argv: readonly string[]): boolean => isHostLockArgv(argv) && argv[2] === 'wait'
+
+const toFullRef = (key: string): string => key.startsWith('refs/') ? key : key.startsWith('origin/') ? `refs/remotes/${key}` : `refs/heads/${key}`
+
+/**
+ * Lists a graph's refs as git does, sorted by full name, each with its commit and, for a symbolic ref, its target; a dangling symbolic
+ * ref is not listed.
+ * @param graph - The graph.
+ * @returns The full name, commit and symbolic target (empty for a plain ref) of each ref.
+ */
+function listRefs(graph: Graph): [string, string, string][] {
+  const symbolic = graph.symrefs ?? {}
+  const plain = Object.entries(graph.refs).filter(([key]) => key !== 'HEAD' && symbolic[toFullRef(key)] === undefined)
+    .map(([key, sha]): [string, string, string] => [toFullRef(key), sha, ''])
+  const pointed = Object.entries(symbolic).flatMap(([name, target]): [string, string, string][] => {
+    const sha = resolveRevision(graph, undefined, target)
+    return sha ? [[name, sha, target]] : []
+  })
+  return [...plain, ...pointed].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
 }
 
 /**
@@ -830,11 +1132,47 @@ export function linearGraph(tips: Record<string, number>, config?: string, highe
     refs: { ...Object.fromEntries(Object.entries(tips).flatMap(([branch, tip]) => [
       [branch, `c${tip}`], [`origin/${branch}`, `c${tip}`],
     ])), main: 'c0', 'origin/main': 'c0' },
+    symrefs: { 'refs/remotes/origin/HEAD': 'refs/remotes/origin/main' },
     trees, blobs: config === undefined ? {} : { [configBlob(config)]: config },
     upstreams: Object.fromEntries(Object.keys(tips).filter(branch => branch !== 'HEAD').map(branch => [branch, `origin/${branch}`])),
   }
 }
 
+/**
+ * Builds the native hierarchy the world's GitHub answers from: its parents, sub-issues, issue states and labels, each given explicitly, never
+ * inferred from where a unit was cut, so a fixture never manufactures the relation a guard checks.
+ * @param options - The world's options.
+ * @param seeded - The native parents the world's seeding helpers stated, which the options' parents override.
+ * @returns The issues by number.
+ */
+function buildTree(options: Options, seeded: Record<number, number>): Record<number, TreeIssue> {
+  const tree: Record<number, TreeIssue> = {}
+  const state = (value: string | undefined): 'OPEN' | 'CLOSED' => value?.toUpperCase() === 'CLOSED' ? 'CLOSED' : 'OPEN'
+  for (const [number, parent] of Object.entries({ ...seeded, ...options.parents })) tree[Number(number)] = { parent }
+  for (const [parent, children] of Object.entries(options.subIssues ?? {})) {
+    children.forEach((child, index) => { tree[child.number ?? 1000 + index] = { parent: Number(parent), state: state(child.state), labels: child.labels } })
+  }
+  for (const [number, value] of Object.entries(options.issues ?? {})) tree[Number(number)] = { ...tree[Number(number)], state: state(value) }
+  for (const [number, blockedBy] of Object.entries(options.blockers ?? {})) tree[Number(number)] = { ...tree[Number(number)], blockedBy }
+  for (const [number, labels] of Object.entries(options.issueLabels ?? {})) tree[Number(number)] = { ...tree[Number(number)], labels }
+  return tree
+}
+
+/** The world's files, which tell the fake host locks of each write or removal, as a watch on the host sees one. */
+class WatchedFiles extends Map<string, string> {
+  /** Told the path each write or removal changes. */
+  onChange: (path: string) => void = () => {}
+  override set(path: string, text: string): this {
+    super.set(path, text)
+    this.onChange(path)
+    return this
+  }
+  override delete(path: string): boolean {
+    const isRemoved = super.delete(path)
+    if (isRemoved) this.onChange(path)
+    return isRemoved
+  }
+}
 /**
  * Mocks the engine beneath the mod: a Small feature session at Code on issue 1 (ready-for-agent) by default,
  * checked out on `git.branch`, with GitHub connected and every gh issue open unless `issues` says otherwise.
@@ -857,17 +1195,37 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   const session = { get cwd() { return options.cwd ?? root } }
   const chat = { id: 'sid' }
   const commands: string[] = []
+  const commandArgs: string[] = []
   const runs: string[] = []
   const herdrCalls: World['herdrCalls'] = []
   const registeredCommands: World['registeredCommands'] = []
   const registeredTools: World['registeredTools'] = []
+  const toolDescriptions: World['toolDescriptions'] = new Map()
   const statusGates = new Set<Promise<void>>()
   const issueGates = new Set<Promise<void>>()
   const prompts: string[] = []
+  const sends: Sent[] = []
+  const guards: { engine: Engine | undefined } = { engine: undefined }
   const notifications: string[] = []
   const toasts: string[] = []
   const suggestions: string[] = []
-  const files = new Map<string, string>()
+  const shownSuggestions: string[] = []
+  const box: PromptBox = { text: options.draft ?? '', cursor: options.draft?.length ?? 0 }
+  const fills: Fill[] = []
+  const busy: Busy = { commands: 0, isTurn: false }
+  current.busy = busy
+  const fillBox = (fill: Fill): PromptFilled => {
+    fills.push(fill)
+    const answer = options.fillAnswer?.(fill)
+    if (answer?.kind === 'throw') throw new Error(answer.message)
+    if (answer?.kind === 'refuse') return answer.refusal ? { isFilled: false, refusal: answer.refusal, ...box } : { isFilled: false, ...box }
+    if (answer?.kind === 'type') Object.assign(box, { text: `${box.text}${answer.text}`, cursor: box.text.length + answer.text.length })
+    const { text, mode } = answer?.kind === 'rewrite' ? { text: answer.text ?? fill.text, mode: answer.mode ?? fill.mode } : fill
+    const [before, after] = mode === 'replace' ? ['', ''] : mode === 'append' ? [box.text, ''] : [box.text.slice(0, box.cursor), box.text.slice(box.cursor)]
+    Object.assign(box, { text: `${before}${text}${after}`, cursor: before.length + text.length })
+    return { isFilled: true, ...box }
+  }
+  const files = new WatchedFiles()
   const modified = new Map<string, number>()
   // why: only directories a bare mkdir made are kept; every other directory exists only while a file lives under it.
   const created = new Set<string>()
@@ -879,6 +1237,8 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   if (options.approvedConfig !== undefined) approveConfig(options.approvedConfig)
   files.set('/plugin/.claude-plugin/plugin.json', JSON.stringify({ version: '1.2.3' }))
   files.set(`/proc/${coordinatorHost.pid}/stat`, buildStat(coordinatorHost.pid, coordinatorHost.pidStart))
+  // why: a Linux host always serves a process its own stat line, so a world shows no Host fault unless a test takes it away.
+  files.set('/proc/self/stat', buildStat(coordinatorHost.pid, coordinatorHost.pidStart))
   files.set('/proc/sys/kernel/random/boot_id', `${coordinatorHost.bootId}\n`)
   const engineChat = chat.id
   const sessions = new Map<string, SessionRecord>()
@@ -893,6 +1253,13 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   const initial: SessionRecord = { ...record, unit: options.session?.flow === null ? null : identity } as SessionRecord
   const seed = options.isStateAbsent ? undefined : initial
   if (seed) sessions.set(chat.id, seed)
+  // why: a holder's unit branch resolves only through its spawn record and the session it names, as spawn writes them.
+  for (const [number, branch] of Object.entries(options.holders ?? {})) {
+    const holder = { branch, issues: [Number(number)] }
+    files.set(`${records}/s/holder-${number}.json`, JSON.stringify({ ...initial, role: undefined, sessionId: `holder-${number}`,
+      info: { [number]: { title: branch, labels: [] } }, unit: holder, units: [{ identity: holder, skills: [], verifyRuns: [], runs: [] }] }))
+    markSpawned({ files, directories: created }, [Number(number)], `holder-${number}`)
+  }
   const flow = options.session?.flow ?? (options.session?.flow === null ? null : 'small-feature')
   const ready = flow ? declarationFile(identity).then(path => {
     files.set(path, JSON.stringify({ v: 1, identity, flow }))
@@ -905,6 +1272,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   const tips = new Map<string, number>()
   const answeredEntries = new Set<string>()
   const herdrActivity = { calls: 0, active: 0, maximum: 0 }
+  const nativeParents: Record<number, number> = {}
   const initialConfig = options.verifyFile
   const graphCache: GraphCache = { highest: 0 }
   // why: branches the mod created are laid over whichever graph the checkout holds without changing a shared fixture.
@@ -920,7 +1288,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     treeFiles.set(name, contents)
     return name
   }
-  on('state.set', { plugin: 'working-agreement', key: 'view' }, (_$, e, next) => { views.push(e.value?.view ?? null); return next(e) })
+  on('state.set', { plugin: 'working-agreement', key: 'view' }, (_$, e, next) => { checkRows(e.value ?? null); views.push(e.value ?? null); return next(e) })
   on('state.set', { plugin: 'working-agreement', key: 'liveRun' }, (_$, e, next) => { liveRuns.push(e.value); return next(e) })
   // why: the kit hosts one engine session, so only the first chat has the engine's store; another chat is another session, and a direct-dispatch port runs beside the engine, so the world holds those stores to answer live reads rather than one moment per dispatch; a held store and the engine's never share a record.
   const readHeld = (id: string): HeldSession => held.get(id) ?? { value: sessions.get(id), version: 0 }
@@ -956,6 +1324,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     return seed && read.value && read.value.value === undefined && read.value.version === 0 ? { value: { value: seed, version: 0 } } : read
   })
   on('state.set', { plugin: 'working-agreement', key: 'session' }, async (_$, e, next) => {
+    await options.beforeSessionWrite?.(e.value)
     if (chat.id !== engineChat) return { value: { isSet: writeHeld(chat.id, e.value, e.ifVersion ?? readHeld(chat.id).version), version: readHeld(chat.id).version } }
     refuseMixed()
     if (failures.compares > 0) { failures.compares -= 1; return { value: { isSet: false, version: e.ifVersion ?? 0 } } }
@@ -966,13 +1335,31 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   })
   const clock = mock.clock(on)
   // why: a holder's rename meets the same faults a record rename does, as the script's own rename would.
-  const renameFile = (source: string, target: string): string | null => {
+  const renameFile = (source: string, target: string, isStamped = false): string | null => {
     if (failures.renames > 0) { failures.renames -= 1; return 'rename failed' }
     if (options.renameFails?.(target)) return 'rename failed'
     const text = files.get(source)
-    if (text === undefined) return 'missing temporary record'
-    files.set(target, text)
+    // why: the holder's rename(2) moves a directory as well, every file under it with it, which is how a removal sets one aside.
+    const nested = [...files.keys()].filter(path => path.startsWith(`${source}/`))
+    const dirs = [...created].filter(path => path === source || path.startsWith(`${source}/`))
+    if (text === undefined && !nested.length && !dirs.length) return 'missing temporary record'
+    if (text !== undefined) files.set(target, text)
+    // why: a copy a removal sets aside keeps an mtime from its rename, which the expiry sweep reads; every other file never stamped reads as fresh.
+    if (isStamped && target.slice(target.lastIndexOf('/') + 1).startsWith('.tmp-')) modified.set(target, modified.get(source) ?? clock.now())
     files.delete(source)
+    for (const path of nested) { files.set(`${target}${path.slice(source.length)}`, files.get(path) ?? ''); files.delete(path) }
+    for (const path of dirs) { created.delete(path); created.add(`${target}${path.slice(source.length)}`) }
+    return null
+  }
+  // why: link(2) fails on an existing target, unlike a rename, as the holder's link does.
+  const linkFile = (source: string, target: string): string | null => {
+    const failure = options.linkFails?.(target)
+    if (failure !== undefined) return failure
+    const text = files.get(source)
+    if (text === undefined) return 'No such file or directory'
+    if (files.has(target)) return 'File exists'
+    files.set(target, text)
+    options.afterWrite?.(target)
     return null
   }
   const takeFile = (path: string): string | undefined => {
@@ -980,14 +1367,15 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     files.delete(path)
     return text
   }
-  const hostLocks = createHostLocks(clock, dir => [...files.keys()].filter(path => path.startsWith(`${dir}/`)).sort().join('\0'), { take: takeFile, rename: renameFile })
+  const hostLocks = createHostLocks(clock, dir => [...files.keys()].filter(path => path.startsWith(`${dir}/`)).sort().join('\0'), { take: takeFile, rename: (source, target) => renameFile(source, target, true), link: linkFile })
+  files.onChange = hostLocks.touch
   on('session.id', async () => ({ value: await boundaries.readSessionId() }))
   on('session.cwd', () => ({ value: session.cwd }))
   on('config.list', () => {
-    if (options.allowRemoteCommands === 'unreadable') throw new Error('config unreadable')
+    if (options.allowRemoteCommands === 'unreadable' || options.configFails?.()) throw new Error('config unreadable')
     const remote = options.allowRemoteCommands === undefined ? []
       : [{ key: 'working-agreement.allowRemoteCommands', label: 'Allow remote commands', kind: 'boolean' as const, value: options.allowRemoteCommands, provider: { plugin: 'working-agreement', tier: 'user' as const }, isLocked: false }]
-    return { value: [{ key: 'model', label: 'Model', kind: 'choice', value: options.configModel ?? 'Default (recommended)', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }, ...remote] }
+    return { value: [{ key: 'model', label: 'Model', kind: 'choice', value: (typeof options.configModel === 'function' ? options.configModel() : options.configModel) ?? 'Default (recommended)', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }, ...remote] }
   })
   const usage: World['usage'] = { startedAt: 0 }
   on('session.usage', (_$, e) => {
@@ -1002,11 +1390,12 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   on('tool.register', async (_$, e) => {
     await options.beforeToolRegister?.()
     registeredTools.push({ name: e.name, isDeferred: e.isDeferred })
+    toolDescriptions.set(e.name, e.description)
     return { value: { tool: `mcp__working-agreement__${e.name}` } }
   })
   // why: a host `sleep` after failed gh calls, with only gh calls between, is a retry's or a read-back's wait: it moves the clock by its length itself, so even a loop mistaken for one ends; any other `sleep` waits for the test's clock, as a poll does.
   const ghFailures = { pending: 0 }
-  const run = async (e: Args<'process.run'>): Promise<{ value: ProcessRunResult }> => {
+  const run = async (e: RunCall): Promise<RunAnswer> => {
     if (e.argv[0] === 'sleep' && ghFailures.pending > 0 && options.isSleepInstant === undefined) {
       ghFailures.pending -= 1
       await clock.advance(Number(e.argv[1]) * 1000)
@@ -1015,16 +1404,18 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (e.argv[0] !== 'gh' && e.argv[0] !== 'sleep') ghFailures.pending = 0
     try {
       const answered = await answerRun(e)
-      if (e.argv[0] === 'gh' && answered.value.exitCode !== 0) ghFailures.pending += 1
+      // why: an answer past the output cap fails at the mod's boundary even when gh exits 0, so its retry or readback wait follows too.
+      const isCut = answered.value.stdout.length > outputCapUnits || answered.value.stderr.length > outputCapUnits
+      if (e.argv[0] === 'gh' && (answered.signal !== undefined || answered.value.exitCode !== 0 || isCut)) ghFailures.pending += 1
       return answered
     } catch (error) {
       if (e.argv[0] === 'gh') ghFailures.pending += 1
       throw error
     }
   }
-  const answerRun = async (e: Args<'process.run'>): Promise<{ value: ProcessRunResult }> => {
+  const answerRun = async (e: RunCall): Promise<RunAnswer> => {
     await ready
-    if (e.argv[0] === 'herdr') herdrCalls.push({ argv: [...e.argv], timeoutMs: e.init?.timeoutMs })
+    if (e.argv[0] === 'herdr') herdrCalls.push({ argv: [...e.argv] })
     await options.beforeRun?.([...e.argv])
     const raw = e.argv.filter(arg => arg !== '--no-optional-locks')
     const withoutEnv = raw[0] === 'env' ? raw.slice(raw.indexOf('git')) : raw
@@ -1034,6 +1425,10 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (options.failing !== undefined && command.startsWith(options.failing)) throw new Error(`${command} failed`)
     const buildResult = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
     const answered = options.failRun?.([...e.argv])
+    if (answered && 'isHung' in answered) return new Promise<never>(() => {})
+    if (answered && 'isUnstartable' in answered) throw new Error(`${e.argv[0] ?? ''}: cannot start`)
+    if (answered && 'signal' in answered) return { ...buildResult(answered.stdout ?? '', 1, answered.stderr ?? ''), signal: answered.signal }
+    if (answered && 'streamError' in answered) return { ...buildResult(answered.stdout ?? '', 1), streamError: answered.streamError }
     if (answered) return buildResult(answered.stdout ?? '', answered.exitCode, answered.stderr ?? '')
     if (e.argv[0] === 'herdr') {
       herdrActivity.calls += 1
@@ -1042,13 +1437,23 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       try { options.beforeHerdr?.(); if (herdrActivity.calls === 1) await options.herdrGate
         const herdrDelayMs = options.herdrDelayMs?.(e.argv.slice(1)) ?? 0
         if (herdrDelayMs > 0) await clock.sleep(herdrDelayMs)
-        const reply = options.herdrReply?.(e.argv.slice(1)) ?? ''
+        // why: a live herdr always answers its workspace list, so a world that models no herdr lists none rather than a malformed answer.
+        const reply = options.herdrReply?.(e.argv.slice(1)) ?? (e.argv[1] === 'workspace' && e.argv[2] === 'list' ? JSON.stringify({ result: { workspaces: [] } })
+          // why: a unit session's own pane is already named for its unit, so a world that models no rename sees the name repair find nothing to do.
+          : e.argv[1] === 'agent' && e.argv[2] === 'get' ? JSON.stringify({ result: { type: 'agent_info', agent: { pane_id: e.argv[3],
+            name: `issue-${sessions.get(chat.id)?.unit?.issues[0] ?? 0}`, agent_session: { value: chat.id } } } }) : '')
         const answer = typeof reply === 'string' ? { stdout: reply } : reply
         return buildResult(answer.stdout ?? '', answer.exitCode ?? options.herdrResult?.exitCode ?? 0, answer.stderr ?? options.herdrResult?.stderr ?? '')
       } finally { herdrActivity.active -= 1 }
     }
     if (command === 'uname -s') return buildResult(options.platform ?? 'Linux')
+    if (e.argv[0] === 'kill') {
+      const killed = hostLocks.signal(e.argv)
+      return buildResult('', killed.exitCode, killed.stderr)
+    }
     if (isHostLockArgv(e.argv)) return buildResult(e.argv[2] === 'list' ? hostLocks.list(e.argv) : '', e.argv[2] === 'list' ? 0 : 2)
+    // why: the walk runs in the session's directory, the checkout's root, which holds a .git unless the world is outside a repository.
+    if (e.argv[0] === 'perl' && e.argv[1]?.endsWith('/scripts/git-discovery.pl')) return buildResult(options.isOutsideRepo ? 'absent root\n' : `unreadable ${root}/.git\n`)
     if (e.argv[0] === 'tail') return buildResult((options.spawnOutput ?? '').replace(/\n$/, '').split('\n').slice(-4).join('\n'))
     if (e.argv[0] === 'sh') return buildResult(options.spawnOutput ?? '')
     if (e.argv[0] === 'claude') {
@@ -1056,7 +1461,20 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       return buildResult(answer.stdout ?? '', answer.exitCode ?? 0, answer.stderr ?? '')
     }
     if (e.argv[0] === 'sleep') { if (!options.isSleepInstant) await clock.sleep(Number(e.argv[1]) * 1000); return buildResult('') }
-    if (e.argv[0] === 'cp' || e.argv[0] === 'mkdir' && e.argv[1] === '-p') return buildResult('')
+    if (e.argv[0] === 'cp') return buildResult('')
+    if (e.argv[0] === 'cat' && e.argv.length === 2) {
+      // why: cat runs as a child process of its own, so its /proc/self names cat, never the engine.
+      const path = (e.argv[1] ?? '').replace(/^\/proc\/self\//, `/proc/${catPid}/`)
+      // why: the engine's own stat line is the one /proc/self/stat holds, read by the engine's pid.
+      const text = path.startsWith(`/proc/${catPid}/`) ? buildStat(catPid, String(catPid * 10))
+        : files.get(path) ?? (path === `/proc/${ownPid.value}/stat` ? files.get('/proc/self/stat') : undefined)
+      return text === undefined ? buildResult('', 1, `cat: ${e.argv[1] ?? ''}: No such file or directory`) : buildResult(text)
+    }
+    if (e.argv[0] === 'mkdir' && e.argv[1] === '-p') {
+      // why: a unit's boxes are proven gone only by a listing, so the directories a send judges must stay listed once made.
+      for (const directory of e.argv.slice(2).filter(arg => arg !== '--')) created.add(directory)
+      return buildResult('')
+    }
     const isPresent = (path: string) => created.has(path) || files.has(path) || [...files.keys()].some(file => file.startsWith(`${path}/`))
     if (e.argv[0] === 'mkdir') {
       const directory = e.argv[2] ?? ''
@@ -1069,8 +1487,8 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       for (const path of e.argv.slice(2)) if (isPresent(path)) modified.set(path, clock.now())
       return buildResult('')
     }
-    // why: the modelled filesystem holds no symlinks, so every path is already canonical.
-    if (e.argv[0] === 'realpath') return buildResult(`${e.argv.at(-1) ?? ''}\n`)
+    // why: the modelled filesystem holds only the configured symlinks, so a path is canonical once they are followed and its dot segments folded.
+    if (e.argv[0] === 'realpath') return buildResult(`${canonicalPath(e.argv.at(-1) ?? '', options.symlinks ?? {})}\n`)
     if (e.argv[0] === 'readlink') return (options.pidNamespace ?? hostNamespace) ? buildResult(`${options.pidNamespace ?? hostNamespace}\n`) : buildResult('', 1)
     // why: a hard link fails on an existing target, unlike a rename.
     if (e.argv[0] === 'ln' && e.argv[1] === '--') {
@@ -1095,7 +1513,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       if (options.appendExitCode) return buildResult('', options.appendExitCode, 'append failed')
       const target = e.argv[3] ?? ''
       files.set(target, (files.get(target) ?? '') + (e.init?.stdin ?? ''))
-      return buildResult(e.init?.stdin ?? '')
+      return buildResult(options.teeOutput ?? e.init?.stdin ?? '')
     }
     if (e.argv[0] === 'rm') {
       if (options.removeExitCode) return buildResult('', options.removeExitCode, 'delete failed')
@@ -1158,8 +1576,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
         ...(config === undefined ? {} : { '.claude/working-agreement.json': blob }),
         ...(options.ignored?.length ? { '.gitignore': options.ignored.map(path => path.replace(`${owner?.[0] ?? root}/`, '')).join('\n') } : {}),
       }).filter(([, hash]) => hash))
-      const resolve = (revision: string) => resolveRevision(graph, head,
-        revision === '@{u}' ? graph.upstreams?.[git.branch] ?? '' : revision)
+      const resolve = (revision: string) => resolveRevision(graph, head, revision)
       const filesAt = (revision: string): Record<string, string> | undefined =>
         graph.commits[resolve(revision) ?? '']?.files ?? treeFiles.get(revision)
       const entry = gitAnswers.find(candidate => candidate.pattern.test(local))
@@ -1172,6 +1589,10 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
           if (!checkout.graph) throw new Error('A merge needs a seeded graph')
           checkout.graph = { ...checkout.graph, commits: commit ? { ...checkout.graph.commits, [sha]: commit } : checkout.graph.commits,
             refs: { ...checkout.graph.refs, [git.branch]: sha } }
+        },
+        setRef: (name, id) => {
+          if (!checkout.graph) throw new Error('A ref move needs a seeded graph')
+          checkout.graph = { ...checkout.graph, refs: { ...checkout.graph.refs, [name]: id } }
         },
         deleteRef: name => {
           delete createdRefs.refs[name]
@@ -1186,11 +1607,11 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
         addDetachedWorktree: (path, sha) => { checkout.worktrees = { ...checkout.worktrees ?? { [root]: checkout }, [path]: { branch: 'HEAD', head: sha } } },
         setWorktrees: next => { checkout.worktrees = next },
         blobText: id => id === blob ? config ?? '' : graph.blobs?.[id] ?? `${id}\n`, stdin: e.init?.stdin ?? '',
-      }, local.match(entry.pattern) ?? []) : fatal
+      }, local.match(entry.pattern) ?? []) : notRepository
       answeredEntries.add(entry.name)
       const gate = local.startsWith('status ') ? options.statusGate : undefined
       if (gate && !statusGates.has(gate)) { statusGates.add(gate); await gate }
-      return buildResult(answer.stdout, answer.exitCode)
+      return buildResult(answer.stdout, answer.exitCode, answer.stderr)
     }
     const ghDelayMs = e.argv[0] === 'gh' ? options.ghDelayMs?.(e.argv.slice(1)) ?? 0 : 0
     if (ghDelayMs > 0) await clock.sleep(ghDelayMs)
@@ -1199,22 +1620,23 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (options.isLoggedOut && command.startsWith('gh ')) return buildResult('', 4, 'To get started with GitHub CLI, please run:  gh auth login')
     if (command.startsWith('gh ') && options.ghResponse) return buildResult(JSON.stringify(options.ghResponse.body), options.ghResponse.exitCode ?? 0)
     if (command.startsWith('gh api user')) return buildResult('me')
+    const hierarchyReads = answerHierarchy(buildTree(options, nativeParents))(e.argv.slice(1))
+    if (hierarchyReads) return buildResult(hierarchyReads.stdout ?? '', hierarchyReads.exitCode ?? 0, hierarchyReads.stderr ?? '')
     const comments = command.match(/^gh api repos\/\{owner\}\/\{repo\}\/issues\/(\d+)\/comments --paginate --jq /)
     if (comments) {
       const response = options.comments?.[Number(comments[1])] ?? []
       return Array.isArray(response) ? buildResult(response.map(comment => JSON.stringify(comment)).join('\n')) : buildResult('', 1, response.error)
     }
-    const subIssues = command.match(/^gh api repos\/\{owner\}\/\{repo\}\/issues\/(\d+)\/sub_issues --paginate --jq /)
-    if (subIssues) return buildResult((options.subIssues?.[Number(subIssues[1])] ?? [])
-      .map(subIssue => JSON.stringify({ state: subIssue.state, labels: subIssue.labels })).join('\n'))
     // why: gh api --include prints the response head before the body, and on an error the body is GitHub's JSON message.
     const rest = (status: number, body: unknown) => buildResult(`HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(body)}`,
       status < 300 ? 0 : 1, status < 300 ? '' : `gh: HTTP ${status}`)
     const compare = command.match(/^gh api --include repos\/\{owner\}\/\{repo\}\/compare\/(\S+)\.\.\.(\S+)$/)
     if (compare) {
       if (options.failing !== undefined && command.replace('gh api --include ', 'gh api ').startsWith(options.failing)) throw new Error(`${command} failed`)
-      const from = compare[1] ?? ''
-      const to = compare[2] ?? ''
+      // why: GitHub names a commit by its object id, which the world gives a graph commit through commitOid.
+      const toAlias = (sha: string) => graph.commits[sha] ? sha : Object.keys(graph.commits).find(alias => commitOid(alias) === sha) ?? sha
+      const from = toAlias(compare[1] ?? '')
+      const to = toAlias(compare[2] ?? '')
       const known = (sha: string) => !!graph.commits[sha]
       if (!known(from) || !known(to) || options.unpublished?.includes(from) || options.unpublished?.includes(to)) {
         return rest(githubSamples.compare[1].status, githubSamples.compare[1].body)
@@ -1275,6 +1697,14 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       return buildResult(JSON.stringify({ data: { repository: { ...repository, pullRequests: { ...sample, nodes,
         pageInfo: { ...sample.pageInfo, hasNextPage: options.prsHasNextPage ?? sample.pageInfo.hasNextPage } } } } }))
     }
+    const titles = command.startsWith('gh api graphql -F owner={owner} -F name={repo} -f query=') ? [...command.matchAll(/(i\d+):issue\(number:(\d+)\)\{title\}/g)] : []
+    if (titles.length) {
+      if (titles.some(([, , number]) => options.missing?.includes(Number(number)))) return buildResult('', 1)
+      return buildResult(JSON.stringify({ data: { repository: Object.fromEntries(titles.map(([, alias = '', number = '']) => {
+        const held = initial.info[number]
+        return [alias, { title: held && !('error' in held) ? held.title : githubSamples.issue[0].body.data.repository.issue.title }]
+      })) } }))
+    }
     const issue = command.startsWith('gh api graphql -F owner={owner} -F name={repo} -f query=') ? command.match(/issue\(number:(\d+)\)/) : null
     if (issue && command.includes('closedByPullRequestsReferences')) {
       const number = Number(issue[1])
@@ -1297,16 +1727,42 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       const sample = (githubSamples.issue.find(each => each.body.data.repository.issue.state === options.issues?.[number]) ?? githubSamples.issue[0]).body.data.repository.issue
       const labels = (options.issueLabels?.[number] ?? info?.labels ?? []).map(name => ({ name }))
       return buildResult(JSON.stringify({ data: { repository: { issue: { ...sample,
-        state: options.issues?.[number] ?? sample.state, title: info?.title ?? sample.title, url: `https://github.com/o/r/issues/${number}`, labels: { ...sample.labels, nodes: labels },
+        state: options.issues?.[number] ?? sample.state, title: info?.title ?? sample.title, url: `https://github.com/o/r/issues/${number}`, labels: { ...sample.labels, pageInfo: { hasNextPage: false }, nodes: labels },
+        ...options.parents ? { parent: options.parents[number] ? { number: options.parents[number] } : null } : {},
       } } } }))
     }
     return buildResult('')
   }
-  on('process.run', (_$, e) => run(e))
+  /**
+   * Answers an ordinary command as the engine's spawn streams it: what it printed, then its exit code or the signal that ended it; a
+   * command the world fails rejects the first pull, as a child that cannot start does.
+   * @param request - The spawn's request.
+   * @yields Its output, stdout before stderr.
+   * @returns How it ended.
+   */
+  const spawnOrdinary = async function* (request: ProcessSpawnRequest): AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult> {
+    const answered = await run({ argv: request.argv, init: { cwd: request.cwd, stdin: request.input } })
+    // why: a stream failure comes after the child started, so it follows a first chunk, as the engine's spawn delivers one.
+    if (answered.streamError !== undefined) {
+      yield { stream: 'stdout', text: answered.value.stdout || ' ' }
+      throw new Error(answered.streamError)
+    }
+    if (answered.value.stdout) yield { stream: 'stdout', text: answered.value.stdout }
+    if (answered.value.stderr) yield { stream: 'stderr', text: answered.value.stderr }
+    return answered.signal === undefined ? { code: answered.value.exitCode, signal: null } : { code: null, signal: answered.signal }
+  }
   // why: the wrapper prints its start token once its pgid file is written, before the command's own output goes to the log.
   const startChunk = (): ProcessSpawnChunk => {
     if (options.spawnStart === 'fork-fails') throw new Error('fork failed: resource temporarily unavailable')
     return { stream: 'stdout', text: options.spawnStart ?? 'wa-started 4242\n' }
+  }
+  /**
+   * Waits for a gate, or for the stream to be left.
+   * @param gate - The gate.
+   * @param signal - The stream's signal.
+   */
+  const holdUntil = async (gate: Promise<void>, signal: AbortSignal): Promise<void> => {
+    await Promise.race([gate, new Promise<void>(resolve => { if (signal.aborted) resolve(); else signal.addEventListener('abort', () => { resolve() }, { once: true }) })])
   }
   const spawnCommand = async (argv: readonly string[], signal: AbortSignal): Promise<ProcessSpawnResult> => {
     runs.push(JSON.stringify(argv.slice(6)))
@@ -1323,10 +1779,43 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     return { code: typeof options.spawnCode === 'function' ? options.spawnCode() : options.spawnCode === undefined ? 0 : options.spawnCode, signal: options.spawnSignal ?? null }
   }
   on('process.spawn', async function* (_$, e, next) {
-    if (isHostLockArgv(e.argv)) return { value: yield* hostLocks.hold(e.argv, next.signal) }
+    if (isLockHolder(e.argv)) return { value: yield* hostLocks.hold(e.argv, next.signal) }
+    if (!isCommandWrapper(e.argv)) return { value: yield* spawnOrdinary(e) }
+    if (options.holdStart) await holdUntil(options.holdStart, next.signal)
     yield startChunk()
     return { value: await spawnCommand(e.argv, next.signal) }
   })
+  const afterOnClock = (delayMs: number, fire: () => void): { cancel: () => void } => {
+    const timer = { isCancelled: false }
+    void clock.sleep(delayMs).then(() => { if (!timer.isCancelled) fire() })
+    return { cancel: () => { timer.isCancelled = true } }
+  }
+  const spawnDirect = (request: ProcessSpawnRequest): HookStream<ProcessSpawnChunk, ProcessSpawnResult> => {
+    // why: leaving the stream aborts the holder at once, as the engine's signal does, rather than once its next wait ends.
+    const control = new AbortController()
+    const holder = isLockHolder(request.argv) ? hostLocks.hold(request.argv, control.signal) : !isCommandWrapper(request.argv) ? spawnOrdinary(request)
+      : (async function* (): AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult> {
+        if (options.holdStart) await holdUntil(options.holdStart, control.signal)
+        yield startChunk()
+        return await spawnCommand(request.argv, control.signal)
+      })()
+    const stream = {
+      next: () => holder.next(), throw: (error: unknown) => holder.throw(error), result: new Promise<never>(() => {}),
+      return: async (value: ProcessSpawnResult | PromiseLike<ProcessSpawnResult>) => {
+        control.abort()
+        return isLockHolder(request.argv) ? hostLocks.close(holder, await value) : holder.return(value)
+      },
+      [Symbol.asyncIterator]() { return this },
+    }
+    return stream as unknown as HookStream<ProcessSpawnChunk, ProcessSpawnResult>
+  }
+  const ownPid = { value: coordinatorHost.pid }
+  /**
+   * Tells whether a path lies under the engine's own process folder, which an engine that refuses those reads rejects.
+   * @param path - The path.
+   * @returns Whether the engine refuses to read it.
+   */
+  const isOwnProc = (path: string): boolean => !!options.isOwnProcRefused && (path.startsWith('/proc/self/') || path.startsWith(`/proc/${ownPid.value}/`))
   /**
    * Lists the directories the world holds whether or not a file lives under them.
    * @returns The paths.
@@ -1334,10 +1823,13 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   const listKnownDirectories = (): string[] => ['/', '/tmp', root, common, session.cwd, ...Object.keys(checkout.worktrees ?? {}),
     ...Object.keys(options.repositories ?? {}), ...Object.values(options.repositories ?? {}).map(repo => repo.common)]
   const boundaries = {
-    processes: { run: async (argv, init) => (await run({ argv, init })).value },
+    // why: a direct port runs commands through the production collector over the world's spawn, as the entry file's port does.
+    processes: { run: (argv, init) => runSpawned({ spawn: request => spawnDirect(request), after: afterOnClock }, argv, init) },
     files: {
       stat: async path => {
         if (options.statFails?.(path)) throw new Error(`EACCES: permission denied, stat '${path}'`)
+        // why: /proc/self is a link to the engine's own process folder; a world that serves /proc/self/stat as a plain file models an engine that reads it directly.
+        if (path === '/proc/self' && options.isOwnProcRefused) return { kind: 'dir' as const, realPath: `/proc/${ownPid.value}`, size: 0, mtimeMs: clock.now(), isLink: true }
         const link = Object.entries(options.symlinks ?? {}).find(([name]) => path === name || path.startsWith(`${name}/`))
         if (link && link[1] === null) return { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true }
         const realPath = link ? `${link[1]}${path.slice(link[0].length)}` : path
@@ -1351,27 +1843,34 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
         return fault === 'absent' ? false : files.has(path)
       },
       read: async path => {
+        await options.beforeRead?.(path)
         const text = files.get(path)
         if (text === undefined) throw new Error(`no such file: ${path}`)
         if ((options.readFailurePrefix && path.startsWith(options.readFailurePrefix)) || options.failRead?.(path)) throw new Error(`EIO: i/o error, read '${path}'`)
+        if (isOwnProc(path)) throw new Error(`UNHELD: ${path}`)
         return text
       },
       write: async (path, text) => {
+        const refused = options.writeFails?.(path)
+        if (refused !== undefined) throw new Error(refused)
         files.set(path, text)
         options.afterWrite?.(path)
-        if (path.endsWith('.mv')) hostLocks.wake()
+        if (path.endsWith('.mv') || path.endsWith('.ln')) hostLocks.wake()
       },
       list: async directory => {
+        await options.beforeList?.(directory)
         if ((options.listFailurePrefix && directory.startsWith(options.listFailurePrefix)) || options.listFails?.(directory)) throw new Error('listing failed')
         // why: a directory the world knows exists, or that holds a file or a made directory, lists as the engine's listing of an existing directory does.
         if (options.isMissingListFailed && !listKnownDirectories().includes(directory) && !created.has(directory)
           && ![...files.keys(), ...created].some(path => path.startsWith(`${directory}/`))) throw new Error(`no such directory: ${directory}`)
         const names = [...new Set([...files.keys(), ...created].filter(path => path.startsWith(`${directory}/`)).map(path => path.slice(directory.length + 1).split('/')[0]!))]
-        return names.map(name => files.has(`${directory}/${name}`)
+        const entries = names.map(name => files.has(`${directory}/${name}`)
           ? { name, kind: 'file' as const, isLink: false, size: files.get(`${directory}/${name}`)?.length ?? 0,
             mtimeMs: modified.get(`${directory}/${name}`) ?? clock.now() }
           // why: the engine's listing gives no time for a directory; only a stat does.
           : { name, kind: 'dir' as const, isLink: false, size: 0, mtimeMs: 0 })
+        options.afterList?.(directory)
+        return entries
       },
     },
     readHerdrEnv: async () => ({ environment: options.herdrEnv?.HERDR_ENV, paneId: options.herdrEnv?.HERDR_PANE_ID, socketPath: options.herdrEnv?.HERDR_SOCKET_PATH }),
@@ -1389,39 +1888,94 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   on('classic.WorktreeCreate', () => ({}))
   on('classic.WorktreeRemove', () => ({}))
   on('classic.Stop', () => ({}))
+  on('classic.StopFailure', () => ({}))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('command.run', (_$, e) => {
     if (e.command === options.failedCommand) throw new Error(`${e.command} failed`)
     commands.push(e.command)
+    commandArgs.push(e.args ?? '')
     return {}
   })
   on('ui.log', (_$, e, next) => { logs.push({ text: e.text, to: e.to }); return next(e) })
   on('ui.notify', (_$, e) => { notifications.push(e.text); return { value: { isSent: true, channel: 'terminal_bell' } } })
   on('ui.toast', (_$, e) => { toasts.push(e.text); return { value: undefined } })
   on('ui.open', (_$, e) => { opened.push({ id: e.id, title: e.title, closeOnEscape: e.closeOnEscape }); return { value: { isPlaced: true } } })
-  on('tool.call', () => { options.afterTool?.(); return { result: 'written' } })
+  on('tool.call', (_$, e) => {
+    // why: the mod judges a handoff document on disk, so a write tool leaves its file as the real one does.
+    const call = e as unknown as { tool: string; file_path?: unknown; content?: unknown }
+    if (['Write', 'Edit', 'MultiEdit'].includes(call.tool) && typeof call.file_path === 'string') {
+      files.set(call.file_path, typeof call.content === 'string' ? call.content : files.get(call.file_path) ?? '')
+      modified.set(call.file_path, clock.now())
+    }
+    options.afterTool?.()
+    return { result: 'written' }
+  })
   on('skill.prompt', (_$, e) => ({ text: e.text }))
-  on('prompt.submit', (_$, e, next) => {
-    // why: the engine skips the calling hook, so it never runs the mod's prompt.submit for a prompt the mod submits; a test that raises one takes a path the engine never takes, so it enters the prompt through classic.UserPromptSubmit instead.
-    if (next.origin.plugin === 'engine' && e.origin?.kind === 'plugin' && e.origin.name === 'working-agreement') {
+  on('prompt.submit', async (_$, e, next) => {
+    // why: the engine skips the calling hook for a prompt the mod submits while its hook runs, so a test enters such a prompt through classic.UserPromptSubmit; a command the mod queued runs prompt.submit when it is dequeued (probe 2, 2026-12-07), so that one passes.
+    if (next.origin.plugin === 'engine' && e.origin?.kind === 'plugin' && e.origin.name === 'working-agreement' && !e.command) {
       throw new Error('the engine never raises prompt.submit for the mod\'s own prompt: enter it through classic.UserPromptSubmit')
     }
-    options.beforePromptSubmit?.(e.text)
+    // why: a command the mod queued is not a prompt it submitted, so it is neither checked nor kept among the mod's prompts.
+    if (e.command) return { text: e.text, context: e.context }
+    // why: checked before any option answers, so no test's answer lets a prompt of the mod pass unchecked.
+    if (e.origin?.kind === 'plugin' && e.origin.name === 'working-agreement') checkOwnPrompt(e.text)
+    await options.beforePromptSubmit?.(e.text)
     const answer = options.promptAnswer?.(e.text)
     if (answer === 'held') return new Promise<never>(() => {})
     if (answer) return answer
     prompts.push(e.text)
     return { text: e.text, context: e.context }
   })
+  // why: the engine shows no suggestion while a command or a turn holds the session, or the box holds text.
   on('prompt.suggest', (_$, e) => {
     suggestions.push(e.text)
-    return { isShown: options.isSuggestionShown ?? true }
+    const isShown = !busy.commands && !busy.isTurn && !box.text && Boolean(e.text.trim())
+    if (isShown) shownSuggestions.push(e.text)
+    return { isShown }
   })
-  on('turn.complete', () => ({ text: '' }))
-  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('prompt.read', () => ({ value: { ...box } }))
+  // why: the kit strips a cause any test hook gives a refusal, as the engine strips a hook's, so the engine's own causes reach only a direct-dispatch port.
+  on('prompt.fill', (_$, e) => {
+    const { isFilled, refusal } = fillBox({ text: e.text, mode: e.mode })
+    return refusal ? { isFilled, refusal } : { isFilled }
+  })
+  // why: the engine runs a plugin's send through the sender's SendMessage tool path, so the sender's own guards judge it before it leaves.
+  on('session.send', async (_$, e) => {
+    const input = { to: e.to, message: e.text }
+    const call = guards.engine ? await guards.engine.tool.call({ tool: 'SendMessage', ...input }) : { deny: undefined }
+    // why: a check every plugin passes reaches nothing beneath them in the kit, which throws; the engine would ask the user's permission rules there.
+    const check = guards.engine ? await guards.engine.tool.check({ tool: 'SendMessage', input }).catch(() => ({ decision: 'passed', reason: undefined })) : { decision: undefined, reason: undefined }
+    sends.push({ to: e.to, text: e.text, deny: call.deny, decision: check.decision })
+    return call.deny === undefined && check.decision !== 'deny' ? options.sendAnswer?.(e.to, e.text) ?? { isDelivered: true } : { isDelivered: false, reason: call.deny ?? check.reason ?? 'denied' }
+  })
+  on('turn.complete', (_$, e) => {
+    if (e.agentId === undefined) busy.isTurn = false
+    return { text: '' }
+  })
+  on('turn.start', (_$, e) => {
+    if (e.agentId === undefined) busy.isTurn = true
+    return { turnId: e.turnId }
+  })
   on('classic.UserPromptSubmit', () => ({}))
-  return { ready, answeredEntries, herdrActivity, approveConfig, boundaries, directSessionState, processState: { value: undefined }, usage, herdrCalls, registeredCommands, registeredTools,
-    commands, prompts, suggestions, clock, files, modified, runs, chat, sessions, seedChat, views, liveRuns, paneViews, opened, logs, notifications, toasts, hostLocks, spawnCommand, startChunk, loadSeq: { value: 0 }, viewSeq: { value: 0 }, peekSessionState: () => readHeld(chat.id) }
+  return { ready, answeredEntries, herdrActivity, nativeParents, approveConfig, boundaries, directSessionState, processState: { value: undefined }, ownPid, progress: { value: null }, usage, herdrCalls, registeredCommands, registeredTools, toolDescriptions,
+    commands, commandArgs, prompts, sends, guards, suggestions, shownSuggestions, box, fills, fillBox, busy, clock, files, directories: created, modified, runs, chat, sessions, seedChat, views, liveRuns, paneViews, opened, logs, notifications, toasts, hostLocks, spawnDirect, peekSessionState: () => readHeld(chat.id) }
+}
+
+/**
+ * Dispatches a command as the engine does: the session counts as busy from the dispatch until the command answers or throws, so a
+ * command dispatched inside another leaves it busy until the outer one ends.
+ * @param run - The dispatch.
+ * @returns What the command answered.
+ */
+export async function dispatchCommand<T>(run: () => Promise<T>): Promise<T> {
+  const { busy } = current
+  busy.commands += 1
+  try {
+    return await run()
+  } finally {
+    busy.commands -= 1
+  }
 }
 
 /**
@@ -1443,37 +1997,36 @@ export function createTestPort(world: World): EnginePort {
     },
     logDebug: text => { world.logs.push({ text, to: 'debug' }) },
     // why: a direct port waits for a host lock and runs a command as the engine's would, through the world's answers.
-    processes: { ...world.boundaries.processes, spawn: request => {
-      // why: leaving the stream aborts the holder at once, as the engine's signal does, rather than once its next wait ends.
-      const control = new AbortController()
-      const holder = isHostLockArgv(request.argv) ? world.hostLocks.hold(request.argv, control.signal)
-        : (async function* (): AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult> { yield world.startChunk(); return await world.spawnCommand(request.argv, control.signal) })()
-      const stream = {
-        next: () => holder.next(), throw: (error: unknown) => holder.throw(error), result: new Promise<never>(() => {}),
-        return: (value: ProcessSpawnResult | PromiseLike<ProcessSpawnResult>) => { control.abort(); return holder.return(value) },
-        [Symbol.asyncIterator]() { return this },
-      }
-      return stream as unknown as HookStream<ProcessSpawnChunk, ProcessSpawnResult>
-    } },
+    processes: { ...world.boundaries.processes, spawn: request => world.spawnDirect(request) },
     clock: { sleep: delayMs => world.clock.sleep(delayMs) },
-    now: async () => world.clock.now(), repeat: () => {}, defer: work => { work() },
+    now: async () => world.clock.now(), repeat: () => {}, defer: (work, delayMs = 0) => { if (delayMs > 0) void world.clock.sleep(delayMs).then(work); else work() },
     readPluginRoot: async () => '/plugin', readContext: async () => ({ window: 200000 }),
     readSessionStart: async () => {
       if (world.usage.error) throw new Error(world.usage.error)
       return world.usage.startedAt
     },
     readModel: async () => null, readAllowRemoteCommands: async () => false, readView: async () => world.views.at(-1) ?? null,
-    writeView: async (view, seq) => {
-      if (world.viewSeq.value > seq) return false
-      world.viewSeq.value = seq
+    writeView: async view => {
+      checkRows(view)
       world.views.push(view)
-      return true
     },
-    patchView: async change => { const current = world.views.at(-1); if (current) world.views.push(change(current)) },
-    claimLoadSeq: async () => { world.loadSeq.value += 1; return world.loadSeq.value }, readLiveRun: async () => world.liveRuns.at(-1) ?? null,
+    patchView: async change => {
+      const current = world.views.at(-1)
+      if (!current) return
+      const view = change(current)
+      checkRows(view)
+      world.views.push(view)
+    },
+    readLiveRun: async () => world.liveRuns.at(-1) ?? null,
     writeLiveRun: async run => { world.liveRuns.push(run) }, readPaneView: async () => world.paneViews.at(-1) ?? 'flow',
-    writePaneView: async view => { world.paneViews.push(view) }, openPane: async closeOnEscape => { world.opened.push({ id: 'working-agreement', title: 'Flow', closeOnEscape }) }, copy: async () => ({ isCopied: true }),
-    runSlashCommand: async () => {}, submitPrompt: async () => {}, suggestPrompt: async () => false, registerSurface: async () => {},
+    writePaneView: async view => { world.paneViews.push(view) },
+    readProgress: async () => world.progress.value, updateProgress: async change => { world.progress.value = change(world.progress.value) }, openPane: async closeOnEscape => { world.opened.push({ id: 'working-agreement', title: 'Flow', closeOnEscape }) }, copy: async () => ({ isCopied: true }),
+    runSlashCommand: async () => {}, submitPrompt: async text => { checkOwnPrompt(text) }, suggestPrompt: async () => false,
+    readPrompt: async () => world.box.text,
+    fillPrompt: async text => { try { return world.fillBox({ text, mode: 'append' }) } catch (error) { return { thrown: error instanceof Error ? error.message : String(error) } } },
+    registerSurface: async () => {},
     notify: async text => { world.notifications.push(text) }, toast: text => { world.toasts.push(text) },
+    // why: a direct port runs beside the engine, which raises no guard for it.
+    sendToSession: async (sessionId, text) => { world.sends.push({ to: sessionId, text, deny: undefined, decision: undefined }); return { isDelivered: true } },
   }
 }

@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Seeds the image from the scripts repository checkout the Dockerfile fetched with ADD from git:
 # installs the scripts tree, seeds its first installer release at the checkout's commit, puts
-# the bin/ commands on PATH and seeds the project schema marker from the tree's own layout
-# version, so a freshly created project volume already carries it. It lives in the scripts
+# the bin/ commands on PATH, seeds the project schema marker from the tree's own layout
+# version, so a freshly created project volume already carries it, and writes the Docker config
+# at $DOCKER_CONFIG, when the image sets it, naming the tree's own credential helper. It lives in the scripts
 # tree, not the Dockerfile, so a fix reaches every project through the published scripts
 # instead of each project's frozen Dockerfile copy.
 # Usage: image-bootstrap.sh <checkout>   (the checkout keeps its .git, from --keep-git-dir)
@@ -19,7 +20,13 @@ source "$BOOTSTRAP_LIB_DIR/loader.sh"
 
 # ----- FUNCTIONS --------------------------------------------------------------
 
-# main <checkout>: moves the checkout's scripts tree into place, seeds its installer release at the checkout's commit, links the bin/ commands and seeds the project schema marker
+# docker_config_json: prints the Docker config that makes Docker run bin/docker-credential-devcontainer
+# Stdout: the config JSON
+docker_config_json() {
+	printf '{\n\t"credsStore": "devcontainer"\n}\n'
+}
+
+# main <checkout>: moves the checkout's scripts tree into place, seeds its installer release at the checkout's commit, links the bin/ commands, seeds the project schema marker and writes the Docker config
 main() {
 	local checkout="${1:?Usage: image-bootstrap.sh <checkout>}" sha=""
 	local scripts_root="${IMAGE_BOOTSTRAP_SCRIPTS_ROOT:-/opt/devcontainer}"
@@ -40,6 +47,12 @@ main() {
 	mkdir -p -- "$metadata_dir"
 	atomic_write "$metadata_dir/.schema-version" cat -- "$scripts_root/setup/lib/persistent-data/layout-version" \
 		|| log_fatal "Could not seed the project schema marker in $metadata_dir"
+	# why: written here, beside the command it names, so an image whose scripts tree lacks the command gets no config and Docker goes on anonymously instead of failing
+	if [[ -n "${DOCKER_CONFIG:-}" ]]; then
+		mkdir -p -- "$DOCKER_CONFIG"
+		atomic_write "$DOCKER_CONFIG/config.json" docker_config_json \
+			|| log_fatal "Could not write the Docker config in $DOCKER_CONFIG"
+	fi
 	rm -rf -- "$checkout"
 	log_success "Installed the scripts tree at $scripts_root from commit $sha"
 }

@@ -1,8 +1,9 @@
 import { expect } from 'claude-code/testing'
 
+import { unreachable } from '../../hooks/lib/gh-call'
 import { noFlow } from '../support/builders'
 import { callModTool, declareFlow, readFlowStatus } from '../support/helpers'
-import { createIssueGithub, ticket } from '../support/issue-github'
+import { createIssueGithub, ticket, values } from '../support/issue-github'
 import type { IssueGithub } from '../support/issue-github'
 import { test } from '../support/kit'
 import { createWorld } from '../support/world'
@@ -48,7 +49,7 @@ const sentFailures = [
  * @param args - The gh arguments.
  * @returns Whether the call reads the issue itself.
  */
-const isIssueRead = (args: string[]): boolean => args.join(' ').includes('issue(number:') && !args.join(' ').includes('closedByPullRequestsReferences')
+const isIssueRead = (args: string[]): boolean => args.join(' ').includes('issue(number:') && !args.join(' ').includes('closedByPullRequestsReferences') && !args.join(' ').includes('{number parent{')
 
 /**
  * Counts the gh calls of one issue subcommand that reached the fake GitHub.
@@ -60,7 +61,7 @@ const countCalls = (github: IssueGithub, subcommand: string): number => github.c
 
 /**
  * Builds a world whose first call of an issue subcommand fails, after landing on the fake GitHub when told to; the
- * newest-issues listing a read-back makes reads the fake's issues, stamped with the world's time when they landed.
+ * newest-issues listing a read-back makes reads the fake's issues with the bodies they were created with.
  * @param on - The test's hook registration.
  * @param subcommand - The subcommand whose first call fails.
  * @param failure - How it fails, and whether it landed.
@@ -72,21 +73,21 @@ function createFailingWorld(on: Parameters<typeof createWorld>[0], subcommand: s
   answerFirst: (args: string[]) => GhAnswer = () => undefined): { world: World; github: IssueGithub } {
   const github = createIssueGithub()
   const drops = { left: 1 }
-  const created: { url: string; createdAt: string }[] = []
+  const created: { url: string; body: string }[] = []
   const world: World = createWorld(on, { branch: 'feat' }, { gh: args => {
     const first = answerFirst(args)
     if (first) return first
-    if (args[1]?.startsWith('repos/{owner}/{repo}/issues?state=all')) return { stdout: created.map(each => JSON.stringify({ ...each, text: ticket.title, author: 'me' })).join('\n') }
+    if (args[1]?.startsWith('repos/{owner}/{repo}/issues?state=all')) return { stdout: created.map(each => JSON.stringify(each)).join('\n') }
     if (args[0] !== 'issue' || args[1] !== subcommand || drops.left-- <= 0) {
       const answer = github.gh(args)
-      if (args[0] === 'issue' && args[1] === 'create' && answer?.stdout) created.push({ url: answer.stdout.trim(), createdAt: new Date(world.clock.now()).toISOString() })
+      if (args[0] === 'issue' && args[1] === 'create' && answer?.stdout) created.push({ url: answer.stdout.trim(), body: values(args, '--body')[0] ?? '' })
       return answer
     }
     if (!failure.isLanded) return failure.answer
     const answer = github.gh(land(args))
     // why: the failed attempt is not counted, so the count is the resends alone.
     github.calls.pop()
-    if (subcommand === 'create' && answer?.stdout) created.push({ url: answer.stdout.trim(), createdAt: new Date(world.clock.now()).toISOString() })
+    if (subcommand === 'create' && answer?.stdout) created.push({ url: answer.stdout.trim(), body: values(args, '--body')[0] ?? '' })
     github.comments.forEach(comment => { comment.createdAt = new Date(world.clock.now()).toISOString() })
     return failure.answer
   } })
@@ -108,43 +109,47 @@ test('a probe dropped once at connect time is retried before it is cached as unr
   expect((await declareFlow($, 'fix', [3])).deny).toBeUndefined()
 })
 
-// contract: an issue read that keeps failing on the network names GitHub unreachable, never a wrong issue number
+// contract: an issue read that keeps failing on the network names GitHub unreachable and offers another declaration, never a wrong issue number
 test('an issue read that keeps timing out reports GitHub unreachable, not a wrong issue number', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { session: noFlow, gh: args => isIssueRead(args) ? dialTimeout : undefined })
   const deny = (await declareFlow($, 'fix', [3])).deny
-  expect(deny).toContain('GitHub unreachable')
+  expect(deny).toContain(`Cannot read issue #3: ${unreachable} after 3 attempts`)
+  expect(deny).toContain('declare again')
   expect(deny).not.toContain('check the number')
 })
 
 for (const [name, answer, message] of permanentReads) {
-  // contract: a permanent GitHub answer to an issue read fails at once, naming its real cause
+  // contract: a permanent GitHub answer to an issue read fails at once, naming its real cause, never as unreachable nor with another declaration
   test(`${name} fails the issue read at once, naming its cause`, async ($, on) => {
     const reads = { count: 0 }
     createWorld(on, { branch: 'feat' }, { session: noFlow, gh: args => isIssueRead(args) && ++reads.count ? answer : undefined })
-    expect((await declareFlow($, 'fix', [3])).deny).toContain(message)
+    const deny = (await declareFlow($, 'fix', [3])).deny
+    expect(deny).toContain(message)
+    expect(deny).not.toContain(unreachable)
+    expect(deny).not.toContain('declare again')
     expect(reads.count).toBe(1)
   })
 }
 
 for (const [name, failure] of firstFailures) {
-  const outcome = failure.isLanded ? 'is read back and never sent again' : 'is ruled out by its read-back and sent once more'
-  // contract: a one-time write that fails transiently is read back: one that landed is never sent again, one never sent and ruled out is sent once more
-  test(`a comment after ${name} that ${failure.isLanded ? 'landed' : 'did not land'} ${outcome}`, async ($, on) => {
+  // contract: a one-time write that fails transiently and landed is found by its readback and never sent again
+  test(`a comment after ${name} that ${failure.isLanded ? 'landed is read back and never sent again' : 'did not land is refused and never sent again'}`, async ($, on) => {
     const { github } = createFailingWorld(on, 'comment', failure)
-    expect((await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })).text).toContain('Commented https://github.com/o/r/issues/7#issuecomment-1')
-    expect(github.comments).toHaveLength(1)
-    expect(countCalls(github, 'comment')).toBe(failure.isLanded ? 0 : 1)
+    const text = (await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })).text
+    expect(text).toContain(failure.isLanded ? 'Commented https://github.com/o/r/issues/7#issuecomment-1' : 'refused')
+    expect(github.comments).toHaveLength(failure.isLanded ? 1 : 0)
+    expect(countCalls(github, 'comment')).toBe(0)
   })
 
-  // contract: a one-time write that fails transiently is read back: one that landed is never sent again, and is done when every requested field reads back, one never sent and ruled out is sent once more
-  test(`an issue after ${name} that ${failure.isLanded ? 'landed' : 'did not land'} ${outcome}`, async ($, on) => {
+  // contract: a create that fails transiently is never sent again: one that landed is found by its readback and done when every requested field reads back, one not found may have been written
+  test(`an issue after ${name} that ${failure.isLanded ? 'landed is read back and never sent again' : 'did not land may have been written and is never sent again'}`, async ($, on) => {
     const { github } = createFailingWorld(on, 'create', failure)
     const outcome = (await callModTool($, 'issue_create', ticket)).text
-    expect(outcome).toContain('Created https://github.com/o/r/issues/101')
     expect(outcome).not.toContain('stopped')
-    if (failure.isLanded) expect(outcome).toContain('its labels, assignees, parent and blockers read back, its body is not read back, and gh issue create failed: ')
+    if (failure.isLanded) expect(outcome).toContain('Created https://github.com/o/r/issues/101; native type Feature skipped: the repository does not offer it; its labels, assignees, parent, blockers, milestone and native type read back, its body is not read back, and gh issue create failed: ')
+    else expect(outcome).toContain('may have been written')
     expect(github.issues.has(102)).toBe(false)
-    expect(countCalls(github, 'create')).toBe(failure.isLanded ? 0 : 1)
+    expect(countCalls(github, 'create')).toBe(0)
   })
 }
 
@@ -161,7 +166,7 @@ test('an issue whose create fails for good after it landed is read back, and sto
   const failure = { exitCode: 1, stderr: 'GraphQL: Something went wrong while executing your query. (addBlockedBy)' }
   const { github } = createFailingWorld(on, 'create', { answer: failure, isLanded: true })
   const done = await callModTool($, 'issue_create', ticket)
-  expect(done.text).toContain('Created https://github.com/o/r/issues/101; its labels, assignees, parent and blockers read back, its body is not read back')
+  expect(done.text).toContain('Created https://github.com/o/r/issues/101; native type Feature skipped: the repository does not offer it; its labels, assignees, parent, blockers, milestone and native type read back, its body is not read back')
   expect(done.text).toContain('(addBlockedBy)')
   expect(done.text).not.toContain('stopped')
   expect(countCalls(github, 'create')).toBe(0)
@@ -181,31 +186,31 @@ test('an issue found after gh failed is done when its assignee reads back in ano
   const land = (args: string[]): string[] => args.map(arg => arg === 'Alice' ? 'alice' : arg)
   createFailingWorld(on, 'create', { answer: connectionReset, isLanded: true }, land)
   const outcome = (await callModTool($, 'issue_create', { ...ticket, assignees: ['Alice'] })).text
-  expect(outcome).toContain('Created https://github.com/o/r/issues/101; its labels, assignees, parent and blockers read back')
+  expect(outcome).toContain('Created https://github.com/o/r/issues/101; native type Feature skipped: the repository does not offer it; its labels, assignees, parent, blockers, milestone and native type read back')
   expect(outcome).not.toContain('not applied')
 })
 
 // contract: a create found after gh failed whose @me cannot be resolved because the login read fails answers stopped, naming @me as not read back
 test('an issue found after gh failed answers stopped when its @me cannot be read back', async ($, on) => {
-  // why: the read-back finds the issue by the login's first read after the create landed, so only a later read fails.
+  // why: the read-back finds the issue by its write marker, so every login read after the create landed is the assignee check's.
   const logins = { isLanded: false, reads: 0 }
   const land = (args: string[]): string[] => {
     logins.isLanded = true
     return args
   }
-  const answerFirst = (args: string[]): GhAnswer => logins.isLanded && args.join(' ').startsWith('api user') && ++logins.reads > 1
+  const answerFirst = (args: string[]): GhAnswer => logins.isLanded && args.join(' ').startsWith('api user') && ++logins.reads > 0
     ? { exitCode: 1, stderr: 'HTTP 401: Bad credentials (https://api.github.com/user)' } : undefined
   createFailingWorld(on, 'create', { answer: connectionReset, isLanded: true }, land, answerFirst)
   const outcome = (await callModTool($, 'issue_create', ticket)).text
   expect(outcome).toContain('issue_create stopped: Created https://github.com/o/r/issues/101; assignee @me not read back; ')
 })
 
-// contract: a create whose gh command fails for good and whose read-back finds nothing is refused with gh's error
-test('an issue whose create fails for good and did not land is refused with the error gh gave', async ($, on) => {
+// contract: a create whose gh command fails for good and whose read-back finds nothing may still have made the issue, so it may have been written, naming gh's error
+test('an issue whose create fails for good and did not land may have been written, naming the error gh gave', async ($, on) => {
   const failure = { exitCode: 1, stderr: 'GraphQL: Something went wrong while executing your query. (createIssue)' }
   createFailingWorld(on, 'create', { answer: failure, isLanded: false })
   const outcome = await callModTool($, 'issue_create', ticket)
-  expect(outcome.text).toContain('issue_create refused: ')
+  expect(outcome.text).toContain('may have been written')
   expect(outcome.text).toContain('(createIssue)')
 })
 
@@ -225,13 +230,13 @@ for (const [name, answer] of sentFailures) {
   })
 }
 
-// contract: a one-time write whose request never leaves is sent at most twice and reported as possibly written
-test('a comment whose request never leaves is sent at most twice and reported as possibly written', async ($, on) => {
+// contract: a comment whose request never leaves and whose read-back finds nothing is refused, sent once
+test('a comment whose request never leaves is refused and sent once', async ($, on) => {
   const github = createIssueGithub()
   const posts = { count: 0 }
   createWorld(on, { branch: 'feat' }, { gh: args => args[0] === 'issue' && args[1] === 'comment' && ++posts.count ? dialTimeout : github.gh(args) })
-  expect((await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })).text).toContain('may have been written')
-  expect(posts.count).toBe(2)
+  expect((await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })).text).toContain('refused')
+  expect(posts.count).toBe(1)
 })
 
 // contract: a one-time write whose read-back fails is reported as possibly written and never sent again
@@ -246,11 +251,13 @@ test('a comment whose read-back fails is reported as possibly written and not se
   expect(posts.count).toBe(1)
 })
 
-// contract: a close that posts a comment is never sent again after a transient failure, and is reported as possibly written
-test('a close with a comment that times out is reported as possibly written and not sent again', async ($, on) => {
+// contract: a close with a comment posts its comment once; the plain close that then keeps dropping is retried as an idempotent write and named as possibly applied
+test('a close with a comment whose close keeps dropping posts the comment once and leaves the close unknown', async ($, on) => {
   const github = createIssueGithub()
   const closes = { count: 0 }
   createWorld(on, { branch: 'feat' }, { gh: args => args[0] === 'issue' && args[1] === 'close' && ++closes.count ? connectionReset : github.gh(args) })
-  expect((await callModTool($, 'issue_close', { number: 7, reason: 'completed', comment: 'Done.' })).text).toContain('may have been written')
-  expect(closes.count).toBe(1)
+  const text = (await callModTool($, 'issue_close', { number: 7, reason: 'completed', comment: 'Done.' })).text
+  expect(text).toContain('Posted https://github.com/o/r/issues/7#issuecomment-1; gh issue close may have been applied')
+  expect(github.comments).toHaveLength(1)
+  expect(closes.count).toBe(3)
 })

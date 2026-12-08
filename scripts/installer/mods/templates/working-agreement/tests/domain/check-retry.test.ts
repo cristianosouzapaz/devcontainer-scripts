@@ -4,9 +4,10 @@ import type { EventResult, On } from 'claude-code'
 
 import { describeGuardChecks, guardCatch } from '../../hooks/core/check-retry'
 import { stopDroppedCall } from '../../hooks/core/command-calls'
+import { classifyDoubt } from '../../hooks/domain/doubt'
 import type { CaughtNext } from '../../hooks/core/check-retry'
 import { test } from '../support/kit'
-import { readFlowStatus, slowClockReads, waitReal as waitFor } from '../support/helpers'
+import { readFlowStatus } from '../support/helpers'
 import { common, createWorld } from '../support/world'
 
 // why: the engine types leave out the timer globals, yet only a real-time wait outlasts a hook's budget and its catch grace.
@@ -35,6 +36,38 @@ function waitReal(delayMs: number, signal?: AbortSignal): Promise<void> {
     const timer = setTimeout(resolve, delayMs)
     signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')) }, { once: true })
   })
+}
+
+/**
+ * Waits in real time until the release, ending at once on it; an unslowed or released read leaves no timer pending.
+ * @param delayMs - How long.
+ * @param released - Ends the wait early, resolving, once it aborts.
+ * @returns Once the time passed or the release came.
+ */
+function waitUntilReleased(delayMs: number, released: AbortSignal): Promise<void> {
+  if (delayMs <= 0 || released.aborted) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    const finish = (): void => { clearTimeout(timer); released.removeEventListener('abort', finish); resolve() }
+    const timer = setTimeout(finish, delayMs)
+    released.addEventListener('abort', finish, { once: true })
+  })
+}
+
+/**
+ * A sibling of slowClockReads whose slowed reads the test can release: each clock read takes delayMs() of real time
+ * until released aborts, which answers every read in flight at once and stops slowing new ones.
+ * @param on - The test's on.
+ * @param delayMs - How long each read takes, read at each read.
+ * @param released - Aborts to release.
+ * @returns The on to build the world with.
+ */
+function slowClockReadsUntil(on: On, delayMs: () => number, released: AbortSignal): On {
+  return ((...args: unknown[]) => {
+    const handler = args.at(-1)
+    if (args[0] !== 'clock.now' || typeof handler !== 'function') return (on as (...rest: unknown[]) => unknown)(...args)
+    const slow = async (...call: unknown[]): Promise<unknown> => { await waitUntilReleased(delayMs(), released); return (handler as (...rest: unknown[]) => unknown)(...call) }
+    return (on as (...rest: unknown[]) => unknown)(...args.slice(0, -1), slow)
+  }) as On
 }
 
 /**
@@ -111,6 +144,41 @@ test('a guard check that times out twice denies the call naming the guard and th
   expect(probe.ran).toBe(0)
 })
 
+// contract: a call whose check timed out on both tries and that the doubt classification refuses is denied, and its refusal is heard once, never as a pass
+test('a guard check that times out twice refuses a call the doubt classification refuses, and reports the refusal', { timeoutMs: slowTestMs }, async ($, on) => {
+  const probe: Probe = { checks: 0, ran: 0 }
+  const heard: string[] = []
+  const check = guardCatchCheck(probe, pastBudgetMs)
+  const runTool = (): Promise<ToolAnswer> => { probe.ran += 1; return Promise.resolve({ result: 'ran' }) }
+  on('tool.call', { tool }, (_$, e, next) => check(e, runTool, next.signal))
+    .catch((_$, e, next) => guardCatch<typeof e, ToolAnswer>({ guard: 'probe', label: 'pre-probe', check: proceed => check(e, proceed),
+      deny: reason => ({ deny: reason }), sleep: waitReal, passesOnDoubt: () => false,
+      onDoubtPass: () => { heard.push('pass') }, onDoubtRefuse: () => { heard.push('refuse') } })(e, standInFor(next, runTool)))
+  createWorld(on, { branch: 'feature' })
+  const answer = await callProbe($)
+  expect(answer.deny).toContain("The mod's pre-probe check timed out")
+  expect(heard).toEqual(['refuse'])
+  expect(probe.ran).toBe(0)
+})
+
+// contract: a user-step Skill whose check timed out on both tries is refused by the mod's own doubt classification, and the status counts the timeout as not recovered
+test('a guard check that times out twice refuses a user-step Skill, counting the timeout', { timeoutMs: slowTestMs }, async ($, on) => {
+  const probe: Probe = { checks: 0, ran: 0 }
+  const check = guardCatchCheck(probe, pastBudgetMs)
+  const runTool = (): Promise<ToolAnswer> => { probe.ran += 1; return Promise.resolve({ result: 'ran' }) }
+  on('tool.call', { tool }, (_$, e, next) => check(e, runTool, next.signal))
+    .catch((_$, e, next) => guardCatch<typeof e, ToolAnswer>({ guard: 'probe', label: 'pre-probe', check: proceed => check(e, proceed),
+      deny: reason => ({ deny: reason }), sleep: waitReal, passesOnDoubt: () => classifyDoubt('Skill', { skill: 'to-spec' }, 'other') === 'pass' })(e, standInFor(next, runTool)))
+  createWorld(on, { branch: 'feature' })
+  // why: the stats are the load's own, so earlier tests' timeouts are counted too, and only the change is this call's.
+  const count = (): number[] => (/probe .*?(\d+) timed out \((\d+) recovered/.exec(describeGuardChecks()) ?? ['', '0', '0']).slice(1).map(Number)
+  const [timedOut = 0, recovered = 0] = count()
+  const answer = await callProbe($)
+  expect(answer.deny).toContain("The mod's pre-probe check timed out")
+  expect(probe.ran).toBe(0)
+  expect(count()).toEqual([timedOut + 1, recovered])
+})
+
 test('a retry that finishes inside the margin before the grace ends is still denied', { timeoutMs: slowTestMs }, async ($, on) => {
   const probe = registerSlowGuard(on, 700)
   const answer = await callProbe($)
@@ -141,27 +209,31 @@ test('a guard check that throws denies the call at once, naming its error', asyn
   expect(probe).toEqual({ checks: 1, ran: 0 })
 })
 
-// contract: a mod tool's call the engine drops after the guard passed it on is answered with the state the mod observed, never core's missing-hook text nor the pre-call deny, and each claim holds
+// contract: a mod tool's call the engine drops after the guard passed it on is answered with the state the mod observed, never core's missing-hook text nor the pre-call deny; the dropped call writes no record, and the next call runs fresh
 test('a run dropped past its hook budget after the guard passed it on is told what is left of it', { timeoutMs: 90_000 }, async ($, on) => {
   const delay = { ms: 0, isSlowed: false }
+  const release = new AbortController()
   const run = { tool: 'mcp__working-agreement__run', argv: ['./check'] } as never
-  // why: the first run's first process call comes after the guard passed the call on, so from there each clock read charges three seconds to both hooks; the retries run unslowed.
-  const world = createWorld(slowClockReads(on, () => delay.ms), { branch: 'fix', isDirty: true, tree: 'red' },
+  // why: the first run's first process call comes after the guard passed the call on, so from there each clock read charges three seconds to both hooks, until the test releases them.
+  // why: the 3 s per read is a margin, not a guarantee: the drop answer needs the dispatch still in flight within the catch's real 1 s grace; a breach before the guard passed the call on fails the pre-call assertion; the fresh call runs under its own real hook budgets. No claim of independence from load.
+  const world = createWorld(slowClockReadsUntil(on, () => delay.ms, release.signal), { branch: 'fix', isDirty: true, tree: 'red' },
     { session: { flow: 'fix' }, spawnCode: 7, beforeRun: argv => { if (argv[0] === 'uname' && !delay.isSlowed) Object.assign(delay, { ms: 3_000, isSlowed: true }) } })
-  const answer = JSON.stringify(await $.tool.call(run))
-  delay.ms = 0
-  expect(answer).toContain("Run stopped: the engine dropped this call after the mod's hooks ran past their time budget, while ")
-  expect(answer).toContain('stop requested, still withdrawing')
-  expect(answer).not.toContain('nothing of it')
-  expect(answer).not.toContain('no tool.call hook answered')
-  expect(answer).not.toContain('pre-call check timed out')
-  expect((await $.tool.call(run)).result).toMatch(/^the previous run call was stopped (at least )?\d+ s ago and is still withdrawing; call it again in a few seconds$/)
-  const retry = async (left: number): Promise<string> => {
-    await waitFor(500)
-    const result = String((await $.tool.call(run)).result)
-    return result.includes('still withdrawing') && left > 0 ? retry(left - 1) : result
+  try {
+    const answer = JSON.stringify(await $.tool.call(run))
+    expect(answer).toContain("Run stopped: the engine dropped this call after the mod's hooks ran past their time budget, while ")
+    expect(answer).toContain('stop requested, still withdrawing')
+    expect(answer).not.toContain('nothing of it')
+    expect(answer).not.toContain('no tool.call hook answered')
+    expect(answer).not.toContain('pre-call check timed out')
+    expect(answer).not.toContain('whether its record was written is unknown')
+  } finally {
+    release.abort()
   }
-  expect(await retry(40)).toContain('red recorded')
+  await world.clock.settle()
+  // why: tests/features/run-answers.test.ts owns, on the mock clock, the exact withdrawing answer and its bound ("a call withdrawing past the bound…"), cancellation without a record ("the hook failure answer names a running command…") and pruning ("the session's next call prunes a settled entry"); here a withdrawal still open would answer "still withdrawing" and fail.
+  const fresh = String((await $.tool.call(run)).result)
+  expect(fresh).toMatch(/^Run fail: exit 7\./)
+  expect(fresh).toContain('red recorded on tree red')
   expect(world.sessions.get('sid')?.units[0]?.runs).toHaveLength(1)
   expect(world.hostLocks.queues.get(`${common}/working-agreement/locks/verify`) ?? []).toEqual([])
 })

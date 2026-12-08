@@ -2,10 +2,10 @@ import type { On } from 'claude-code'
 import { expect } from 'claude-code/testing'
 
 import { buildParentGraph } from '../support/builders'
-import { mountPane, readFlowStatus, textOf } from '../support/helpers'
+import { mountPane, readFlowStatus, seedEarlierLoadView, textOf } from '../support/helpers'
 import { test } from '../support/kit'
 import { parChild } from '../support/parallel-worktrees'
-import { createWorld } from '../support/world'
+import { createGate, createWorld } from '../support/world'
 import type { Checkout } from '../support/world'
 
 /**
@@ -80,5 +80,42 @@ test('the buttons the pane shows together never share a hotkey', async ($, on) =
   const hotkeys = (await ui.findAll({ type: 'Button' })).map(button => button.props['hotkey']).filter(Boolean)
   expect(hotkeys).toEqual(expect.arrayContaining(['m', 'c']))
   expect(new Set(hotkeys).size).toBe(hotkeys.length)
+  await ui.unmount()
+})
+
+// contract: the Merge copy action records its outcome on the view current when the copy answers, and only while that view's Merge command is the one copied, so a paint that landed meanwhile stands and a newer command is never marked copied
+test('a Merge copy that answers after a newer paint keeps that paint and marks no newer command copied', async ($, on) => {
+  const checkout: Checkout = { branch: 'a', graph: buildParentGraph(), worktrees: { '/repo': { branch: 'a' }, '/par': { branch: 'par' } } }
+  const world = createWorld(on, checkout, parChild())
+  const copying = { ...createGate(), isAsked: false }
+  on('ui.copy', async () => { copying.isAsked = true; await copying.promise; return { value: { isCopied: true } } })
+  await readFlowStatus($)
+  const ui = await mountPane($, { columns: 60 })
+  const pressed = ui.press({ key: 'copy' })
+  await world.clock.settle()
+  const isAskedFirst = copying.isAsked
+  checkout.worktrees = { '/repo': { branch: 'a' } }
+  await readFlowStatus($)
+  copying.open()
+  await pressed
+  await ui.unmount()
+  const last = world.views.at(-1)
+  expect({ isAskedFirst, merge: last?.notes.find(note => note.key === 'Merge')?.value, mergeCopy: last?.mergeCopy })
+    .toEqual({ isAskedFirst: true, merge: 'git switch par && git merge --no-ff a', mergeCopy: undefined })
+})
+
+// contract: after a reload, while the store still holds the view an earlier load published, the pane draws this load's reread, and its open-issue and copy-merge actions still act
+test('after a reload the pane draws the new load\'s state and its open and copy actions still work', async ($, on) => {
+  const opened: string[][] = []
+  createWorld(on, childCheckout(), { ...parChild(), gh: args => { if (args.join(' ') === 'issue view 1 --web') { opened.push(args); return { exitCode: 0 } } return undefined } })
+  seedEarlierLoadView(on)
+  const copies = answerCopies(on, { isCopied: true })
+  await readFlowStatus($)
+  const ui = await mountPane($, { columns: 60 })
+  expect(await ui.find({ key: 'copy' })).toBeDefined()
+  await ui.press({ key: 'open-1' })
+  await ui.press({ key: 'copy' })
+  expect({ opened: opened.length, copies, text: textOf(await ui.drawn()) })
+    .toEqual({ opened: 1, copies: [{ text: 'git -C /par merge --no-ff a', surface: 'terminal' }], text: expect.stringContaining('copied') })
   await ui.unmount()
 })

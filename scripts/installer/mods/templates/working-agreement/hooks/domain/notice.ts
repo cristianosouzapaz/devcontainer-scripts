@@ -1,3 +1,4 @@
+import type { HandoffNotice } from '../../types'
 import { isNonEmptyString, isRecord, isStringArray } from '../lib/guards'
 import { formatIssueReferences } from './messages'
 
@@ -38,6 +39,51 @@ export function composeTurnNotice(turn: UnitTurn): Notice | null {
 }
 
 /**
+ * Composes the notice that the mod's tools failed to register in a delegated unit's session, which its agent can then not report, keyed
+ * on the failure so one failure is told once.
+ * @param issues - The unit's issues.
+ * @param cause - Why the registration failed.
+ * @returns The notice.
+ */
+export function composeToolsNotice(issues: number[], cause: string): Notice {
+  return { key: `tools:${hashText(cause)}`, to: 'coordinator', text: `${formatIssueReferences(issues, ' ')}'s mod tools did not register in its session (${cause}), so it can neither send nor run Verify; `
+    + 'a restart of its session retries the registration: ask the user to restart it.' }
+}
+
+/**
+ * Composes the text of a handoff notice owed to the coordinator.
+ * @param issues - The unit's issues.
+ * @param notice - The owed notice; a pending one owes nothing yet.
+ * @returns The text, or null for a pending notice.
+ */
+export function composeHandoffNotice(issues: number[], notice: HandoffNotice): string | null {
+  const unit = formatIssueReferences(issues, ' ')
+  if (notice.kind === 'continued') return `${unit} continued in a new session from ${notice.document}`
+  if (notice.kind === 'failed') return `${unit} handoff failed: ${notice.reason}${notice.isOutcomeWorded ? '' : '; automatic handoffs stop in this session until /flow handoff'}`
+  return null
+}
+
+/**
+ * Composes the late correction of a first attempt's handoff failure, once its API error proved transient.
+ * @param issues - The unit's issues.
+ * @param kind - The API error's kind.
+ * @returns The text.
+ */
+export const composeHandoffCorrection = (issues: number[], kind: string): string =>
+  `${formatIssueReferences(issues, ' ')} handoff failure: the API error was ${kind}; automatic handoff retries at the next quiet turn that answers`
+
+/**
+ * Adds a sent handoff notice to the record's sent messages, leaving the turn notice it tracks as it was.
+ * @param record - The last record, or null before the first notice.
+ * @param key - The handoff notice's key, which keys a record that had none.
+ * @param text - The notice sent.
+ * @returns The new record.
+ */
+export function recordHandoffNotice(record: NoticeRecord | null, key: string, text: string): NoticeRecord {
+  return record ? { ...record, sent: [...record.sent, text].slice(-keptNotices) } : { v: 1, key, text, isSent: true, sent: [text] }
+}
+
+/**
  * Composes the notice of a permission dialog the unit's session raised.
  * @param issues - The unit's issues.
  * @param message - The dialog's notification text.
@@ -45,6 +91,20 @@ export function composeTurnNotice(turn: UnitTurn): Notice | null {
  */
 export function composePermissionNotice(issues: number[], message: string): Notice {
   return { key: `blocked:permission:${hashText(message)}`, text: `${formatIssueReferences(issues, ' ')} is blocked on a permission dialog: read its pane.`, to: 'coordinator' }
+}
+
+/**
+ * Composes the notice of a delegable step's skill the unit was refused because an earlier step is not done, naming the unit and the step.
+ * @param issues - The unit's issues.
+ * @param branch - The unit's branch, which names a unit with no issue yet.
+ * @param skill - The refused skill.
+ * @param step - The earlier step that is not done: its id, label and skill.
+ * @returns The notice.
+ */
+export function composeStepOrderNotice(issues: number[], branch: string, skill: string, step: { id: string; label: string; skill?: string }): Notice {
+  const unit = issues.length ? formatIssueReferences(issues, ' ') : branch
+  const forward = `${step.skill ? `/${step.skill}` : `finishing ${step.label}`} or /flow skip ${step.id} <reason>`
+  return { key: `step-order:${skill}:${step.id}`, text: `${unit} asked for /${skill}, but it lacks ${step.label}, which is not done: it needs ${forward}.`, to: 'coordinator' }
 }
 
 /**

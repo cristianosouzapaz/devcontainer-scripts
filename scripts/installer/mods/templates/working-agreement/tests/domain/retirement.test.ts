@@ -1,13 +1,14 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
+import { pruneRecords } from '../../hooks/core/pruning'
 import type { Identity, SessionRecord, UnitEntry } from '../../hooks/domain/records'
 import { temporaryExpiryMs } from '../../hooks/core/timing'
 import { test } from '../support/kit'
 import { buildPullRequest, diagnoseRuns, noFlow } from '../support/builders'
 import { conformanceGraph } from '../support/graph-fixture'
-import { declareFlow, readFlowStatus } from '../support/helpers'
-import { common, createWorld, hashIdentity, root } from '../support/world'
+import { declareFlow, failRootRead, readFlowStatus, rootUnreadable } from '../support/helpers'
+import { common, createTestPort, createWorld, hashIdentity, root } from '../support/world'
 import type { Checkout, Options, World } from '../support/world'
 
 /** The record files that make up one unit on disk. */
@@ -93,7 +94,7 @@ for (const trigger of ['startup', 'declaration']) {
     await world.ready
     const [retired] = seedMirror(world, 'dead', [buildEntry('gone', [2])])
     await seedDeclaration(world, { branch: 'gone', issues: [2] }, 'fix')
-    const violation = { kind: 'unchecked', fact: { toolUseId: 't1' }, factId: 'a'.repeat(40), toolUseIds: ['t1'], start: 1, end: 1, sessionId: 'flowless', count: 1 }
+    const violation = { kind: 'unchecked', fact: { toolUseId: 'turn t1', reasons: ['trees read failed after: index locked'] }, factId: 'a'.repeat(40), toolUseIds: ['turn t1'], start: 1, end: 1, sessionId: 'flowless', count: 1 }
     const path = `${directory}/s/flowless.json`
     const text = JSON.stringify({ ...world.sessions.get('sid')!, sessionId: 'flowless', unit: null, units: [], violations: [violation] })
     world.files.set(path, text)
@@ -211,6 +212,19 @@ test('an unreadable declaration retires nothing, so a Follow-up it holds is neve
   for (const path of [followUp.log, unit.declaration, unit.log]) expect(world.files.has(path)).toBe(true)
 })
 
+for (const [name, text] of [['that is not JSON', '{"sessionId":'], ['that holds no valid record', '{"sessionId":"dead"}']] as const) {
+  test(`a mirror ${name} prunes nothing, so a declaration only it holds stays on disk`, async ($, on) => {
+    const world = createWorld(on, checkout(), { issues: { 2: 'CLOSED' } })
+    await world.ready
+    const [mirror] = seedMirror(world, 'dead', [buildEntry('gone', [2])])
+    world.files.set(mirror, text)
+    const unit = await seedDeclaration(world, { branch: 'gone', issues: [2] }, 'fix')
+    await prune($, 'startup')
+    expect(world.files.get(mirror)).toBe(text)
+    for (const path of [unit.declaration, unit.log, unit.end]) expect(world.files.has(path)).toBe(true)
+  })
+}
+
 test('a repository with no declaration yet still prunes concluded units', async ($, on) => {
   const prs = [buildPullRequest({ state: 'MERGED', headRefOid: 'f1', headRefName: 'feat' })]
   const world = createWorld(on, checkout(), { session: noFlow, unit: { base: 'm1' }, prs, isMissingListFailed: true })
@@ -220,3 +234,22 @@ test('a repository with no declaration yet still prunes concluded units', async 
   await prune($, 'startup')
   expect(world.sessions.get('sid')?.units).toEqual([])
 })
+
+// contract: preservation: with the repository root unreadable, pruning keeps every root-dependent record and still cleans a settled gate claim whose gate is gone; new contract: it logs the read once
+test('pruning with the repository root unreadable keeps every retirable record, still cleans an orphaned gate claim, and logs the read', async (_$, on) => {
+  const fault = { isOn: false }
+  const world = createWorld(on, checkout(), { issues: { 2: 'CLOSED', 3: 'CLOSED' }, failRun: argv => fault.isOn ? failRootRead(argv) : undefined })
+  await world.ready
+  const [mirror] = seedMirror(world, 'dead', [buildEntry('gone', [2, 3])])
+  const unit = await seedDeclaration(world, { branch: 'gone', issues: [2, 3] }, 'fix')
+  const run = `${directory}/runs/1-1-gone.json`
+  world.files.set(run, 'run file')
+  const claim = `${directory}/merge-gates/gone.g-old.settled`
+  world.files.set(claim, 'g-old')
+  fault.isOn = true
+  await pruneRecords(createTestPort(world))
+  expect(world.files.has(claim)).toBe(false)
+  for (const path of [mirror, unit.declaration, unit.log, unit.end, run]) expect(world.files.has(path)).toBe(true)
+  expect(world.logs.filter(log => log.to === 'debug' && log.text.startsWith(`working-agreement: record pruning failed: ${rootUnreadable}`))).toHaveLength(1)
+})
+

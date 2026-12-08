@@ -12,7 +12,7 @@ interface WriteCall { tool: 'Write'; file_path: string; content: string }
 export const noFlow = { flow: null, issues: [], info: {} }
 
 /** Every tool the mod registers, in registration order. */
-export const modToolNames = ['run', 'verify', 'declare_flow', 'suggest_coordinate', 'suggest_delegate', 'merge_child', 'commit', 'merge_parent', 'issue_create', 'issue_edit', 'issue_close', 'issue_comment', 'spawn', 'escalate_unit', 'dismiss_dialog', 'plan', 'unit_prompt', 'send', 'unit_read', 'approve_unit', 'skip_unit', 'follow_up_unit', 'retire_unit'] as const
+export const modToolNames = ['run', 'verify', 'declare_flow', 'suggest_coordinate', 'suggest_delegate', 'merge_child', 'commit', 'merge_parent', 'issue_create', 'issue_edit', 'issue_close', 'issue_comment', 'milestone', 'spawn', 'escalate_unit', 'dismiss_dialog', 'plan', 'unit_prompt', 'send', 'unit_read', 'approve_unit', 'skip_unit', 'follow_up_unit', 'retire_unit'] as const
 
 /** A coordinator session with no flow. */
 export const coordinator = { ...noFlow, role: 'coordinator' }
@@ -106,7 +106,7 @@ export function buildParentGraph(): Graph {
  * @returns The run record.
  */
 export const buildVerifyRun = (changes: Partial<VerifyRecord> = {}): VerifyRecord => ({
-  tree: 'one', base: 'c0', configBlob: configBlob(verifyFile), commands: [['./scripts/check.sh']], outcome: { kind: 'pass' }, runId: 'r', at: 1, ...changes,
+  tree: 'one', base: 'c0', configBlob: configBlob(verifyFile), commands: [['./scripts/check.sh']], outcome: { kind: 'pass' }, runId: 'r', at: 1, stage: 'unit', ...changes,
 })
 
 /**

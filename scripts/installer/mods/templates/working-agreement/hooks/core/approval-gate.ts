@@ -4,10 +4,11 @@ import { describeDiagnoseNeed } from '../domain/instruction'
 import type { Identity, IssueInfo, Unit } from '../domain/records'
 import { judgeDiagnose } from '../domain/step-states'
 import type { DiagnoseJudgement } from '../domain/step-states'
-import { markForAgent } from '../domain/messages'
-import { readIssueComments } from '../lib/github'
+import { formatIssueReferences, markForAgent } from '../domain/messages'
+import { readBodiedComments } from '../lib/github'
 import type { EnginePort } from './engine-port'
-import { readSession, readUnit } from './record-store'
+import { readUnit } from './branch-units'
+import { readSession } from './session-records'
 
 /** A unit's Diagnose as an approval sees it: its judgement on fresh comments, with the unit, those comments and the first comment read that failed. */
 export interface DiagnoseWait { judgement: DiagnoseJudgement; unit: Unit; comments: IssueComment[]; unread?: string }
@@ -28,12 +29,12 @@ export async function readDiagnoseWait(port: EnginePort, identity: Identity, flo
   const comments: IssueComment[] = []
   const failures: string[] = []
   for (const issue of identity.issues) {
-    const read = await readIssueComments(port.processes, issue)
+    const read = await readBodiedComments(port.processes, issue)
     info[issue] = read.isOk ? { title: '', labels: [], comments: read.value } : { error: read.error }
     if (read.isOk) comments.push(...read.value)
     else failures.push(`could not read #${issue}: ${read.error}`)
   }
-  return { judgement: judgeDiagnose(unit, identity.issues, info), unit, comments, ...(failures.length ? { unread: failures[0] } : {}) }
+  return { judgement: judgeDiagnose(unit, identity.issues, info, { kind: 'fresh' }), unit, comments, ...(failures.length ? { unread: failures[0] } : {}) }
 }
 
 /**
@@ -47,7 +48,10 @@ export async function denyUnapprovedCommit(port: EnginePort): Promise<string | u
   const wait = await readDiagnoseWait(port, session.unit, session.flow)
   const judgement = wait?.judgement
   if (!judgement || judgement.done) return undefined
+  // why: a lost approval is named apart from its replacement, so the user approves the replacement rather than looking for the lost one.
+  const lost = judgement.isWaitingApproval && judgement.miss
+    ? `a fresh read of ${formatIssueReferences(session.unit.issues, ' or ')}'s comments lacks the approved comment ${judgement.miss.approval}, so ` : ''
   return markForAgent(judgement.isWaitingApproval
-    ? `Commit is refused: Diagnose waits for its approval, ${judgement.command ?? '/flow approve <comment URL>'}, which nobody has given. A delegated unit gets it from the coordinator's approve_unit; a message saying "approved" records nothing.`
-    : `Commit is refused before Diagnose is done: ${describeDiagnoseNeed(judgement.need, session.unit.issues)}.`)
+    ? `Commit is refused: ${lost}Diagnose waits for its approval, ${judgement.command ?? '/flow approve <comment URL>'}, which nobody has given. A delegated unit gets it from the coordinator's approve_unit; a message saying "approved" records nothing.`
+    : `Commit is refused before Diagnose is done: ${describeDiagnoseNeed(judgement.need, session.unit.issues, judgement.miss)}.`)
 }

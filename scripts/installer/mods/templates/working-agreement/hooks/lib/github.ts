@@ -1,8 +1,8 @@
-import type { IssueComment, PrFields, SubIssueInfo } from '../../types'
+import type { IssueComment } from '../../types'
 import { filterRecords, parseJson, toStringOrEmpty } from './json'
 import { isNonEmptyString, isRecord } from './guards'
 import { parseClosingIssues } from './closing-keywords'
-import { isPrFields, isActiveRule, isCheckRun, isClosingPullRequest, isComparison, isCompleteConnection, isCrossReference, isPullRequestCandidate, isReferencingPullRequest, isRequiredCheckRule, isRuleset, isStatus, isWorkflowRun } from './github-rows'
+import { isActiveRule, isCheckRun, isClosingPullRequest, isComparison, isCompleteConnection, isCrossReference, isPullRequestCandidate, isReferencingPullRequest, isRequiredCheckRule, isRuleset, isStatus, isWorkflowRun } from './github-rows'
 import type { PullRequestRow } from './github-rows'
 import { callGh, isOutcomeUnknown, notFound, readGhOutput } from './gh-call'
 import type { GhEffect } from './gh-call'
@@ -11,12 +11,24 @@ import { fail, firstLineOf, succeed } from './result'
 import type { Result } from './result'
 
 /** A gh failure, marked when a write it made may have landed, and when its failed request never left. */
-interface GhRunFailure { isOk: false; error: string; isOutcomeUnknown?: true; isNeverSent?: true }
+export interface GhRunFailure { isOk: false; error: string; isOutcomeUnknown?: true; isNeverSent?: true }
 /** What gh printed, or why it failed. */
 type GhRunResult = Exclude<Result<string>, { isOk: false }> | GhRunFailure
 
-/** An issue comment with its body, as the delegated-decision markers are read from it. */
-export interface MarkedComment { url: string; body: string }
+/** An issue comment with its body as composed, and the id of the write that made it when the mod wrote it once. */
+export interface MarkedComment { url: string; body: string; writeId: string | null }
+
+/** A row a write made once may have made, as its readback identifies it. */
+export interface WrittenRow { url: string; writeId: string | null }
+
+/** A text split from the hidden marker a write made once appends. */
+interface MarkedText { text: string; writeId: string | null }
+
+/** A repository label as the labels endpoint reads it. */
+export interface RepositoryLabel { name: string; color: string; description: string }
+
+/** An issue comment with its body, as a fresh read for an approval reads it. */
+export interface BodiedComment extends IssueComment { body: string }
 
 /** A comment with who wrote it and when, as a delegated decision's check reads it. */
 export interface AuthoredComment extends MarkedComment { createdAt: string; author: string }
@@ -28,8 +40,8 @@ export type GithubProbe = GithubConnected | GithubUnavailable
 interface GithubConnected { status: 'connected'; error: null }
 interface GithubUnavailable { status: Exclude<GithubAccess, 'connected'>; error: string }
 
-/** An issue as GitHub reports it: its state, title, web address and label names. */
-export interface IssueSnapshot { state: string; title: string; url: string; labels: string[] }
+/** An issue's facts as one read answered them; `parent` is null for no native parent, and absent when the answer did not carry it. */
+export interface IssueSnapshot { state: string; title: string; url: string; labels: string[]; parent?: number | null }
 
 /** A same-repository PR from a unit's head branch, into the base it names, with the issues it closes there. */
 export interface PullRequestCandidate { number: number; state: string; url: string; headRefOid: string; baseRefName: string; closingIssuesReferences: number[] }
@@ -58,6 +70,12 @@ interface RepositoryIdentity { nameWithOwner: string; defaultBranch: string | nu
 const probeTimeoutMs = 8000
 // why: gh writes and reads several GitHub objects per call; the default 15 s is too tight on a slow API.
 const writeTimeoutMs = 60000
+
+/** How every write marker starts, so a body that already holds one is refused before it is sent. */
+export const writeMarkerStart = '<!-- wa-write:'
+
+// why: only the exact suffix a write appends is a marker; the same text anywhere else stays part of the body.
+const writeMarkerSuffix = /\n<!-- wa-write:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) -->$/
 
 /**
  * Reads one REST endpoint with its response head and selected failure policy.
@@ -119,25 +137,42 @@ export async function probeGithub(processes: ProcessPort): Promise<GithubProbe> 
  * @returns Its state, title, web address and labels, or a failure with gh's first error line.
  */
 export async function readIssue(processes: ProcessPort, issue: number): Promise<Result<IssueSnapshot>> {
-  const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issue(number:${issue}){state title url labels(first:100){nodes{name}}}}}`
+  const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issue(number:${issue}){state title url labels(first:100){nodes{name}} parent{number}}}}`
   const repository = await readGraphql(processes, query, [], { fallback: notFound })
   if (!repository.isOk) return repository
   const fields = isRecord(repository.value.issue) ? repository.value.issue : null
   if (!fields) return fail('unreadable gh output')
-  return succeed({ state: toStringOrEmpty(fields.state), title: toStringOrEmpty(fields.title), url: toStringOrEmpty(fields.url), labels: filterRecords(isRecord(fields.labels) ? fields.labels.nodes : null).map(label => toStringOrEmpty(label.name)) })
+  // why: only a parent GitHub answered as null is no parent; an answer without the field says nothing about it.
+  const parent = isRecord(fields.parent) && typeof fields.parent.number === 'number' ? fields.parent.number : fields.parent === null ? null : undefined
+  return succeed({ state: toStringOrEmpty(fields.state), title: toStringOrEmpty(fields.title), url: toStringOrEmpty(fields.url),
+    labels: filterRecords(isRecord(fields.labels) ? fields.labels.nodes : null).map(label => toStringOrEmpty(label.name)), ...parent === undefined ? {} : { parent } })
 }
 
 /**
- * Reads an issue's sub-issues through REST: `gh issue view` does not include their labels.
- *
+ * Reads the write id each sub-issue's body carries, which tells a sub-issue this session created apart from one made elsewhere.
+ * @param processes - The engine's process runner.
+ * @param issue - The parent.
+ * @returns Each sub-issue's write id by number, null for none, or gh's first error line.
+ */
+export async function readSubIssueWriteIds(processes: ProcessPort, issue: number): Promise<Result<Map<number, string | null>>> {
+  const read = await readGraphql(processes, `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){i${issue}:issue(number:${issue}){subIssues(first:100){nodes{number body}}}}}`)
+  if (!read.isOk) return read
+  const fields = read.value[`i${issue}`]
+  const connection = isRecord(fields) ? fields.subIssues : null
+  const nodes = filterRecords(isRecord(connection) ? connection.nodes : null)
+  if (!isRecord(connection) || !nodes.every(node => typeof node.number === 'number')) return fail('unreadable gh output')
+  return succeed(new Map(nodes.map(node => [Number(node.number), readMarkedBody(node.body).writeId])))
+}
+
+/**
+ * Reads the write id an issue's body carries, the marker a write made once appends.
  * @param processes - The engine's process runner.
  * @param issue - The issue number.
- * @returns Their state and label names, or a failure with gh's first error line.
+ * @returns The write id, null when the body carries none, or the read failure.
  */
-export async function readSubIssues(processes: ProcessPort, issue: number): Promise<Result<SubIssueInfo[]>> {
-  const rows = await readRows(processes, ['gh', 'api', `repos/{owner}/{repo}/issues/${issue}/sub_issues`, '--paginate', '--jq', '.[] | {state, labels: [.labels[].name]}'])
-  return rows.isOk ? succeed(rows.value.map(value => ({ state: toStringOrEmpty(value.state),
-    labels: Array.isArray(value.labels) ? value.labels.filter((label): label is string => typeof label === 'string') : [] }))) : rows
+export async function readIssueWriteId(processes: ProcessPort, issue: number): Promise<Result<string | null>> {
+  const read = readGhOutput(await callGh(processes, ['api', `repos/{owner}/{repo}/issues/${issue}`, '--jq', '.body']))
+  return read.isOk ? succeed(splitWriteMarker(read.value.stdout.replace(/\n$/, '')).writeId) : fail(`cannot read the body of #${issue}: ${read.error}`)
 }
 
 /**
@@ -158,6 +193,24 @@ export async function readIssueComments(processes: ProcessPort, issue: number): 
 }
 
 /**
+ * Reads an issue's comments fresh with their bodies, across every page, so a reader can tell a delegated record from a diagnosis.
+ * @param processes - The engine's process runner.
+ * @param issue - The issue number.
+ * @returns The comments, or the read failure, worded as the comments read without bodies words it.
+ */
+export async function readBodiedComments(processes: ProcessPort, issue: number): Promise<Result<BodiedComment[]>> {
+  const rows = await readRows(processes, ['gh', 'api', `repos/{owner}/{repo}/issues/${issue}/comments`, '--paginate', '--jq', '.[] | {url: .html_url, createdAt: .created_at, body}'],
+    'unreadable issue comments')
+  if (!rows.isOk) return rows
+  const comments: BodiedComment[] = []
+  for (const row of rows.value) {
+    if (!isNonEmptyString(row.url) || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt))) return fail('unreadable issue comments')
+    comments.push({ url: row.url, createdAt: row.createdAt, body: toStringOrEmpty(row.body) })
+  }
+  return succeed(comments)
+}
+
+/**
  * Reads an issue's comments with their bodies, across every page.
  * @param processes - The engine's process runner.
  * @param issue - The issue number.
@@ -165,7 +218,7 @@ export async function readIssueComments(processes: ProcessPort, issue: number): 
  */
 export async function readMarkedComments(processes: ProcessPort, issue: number): Promise<Result<MarkedComment[]>> {
   const rows = await readRows(processes, ['gh', 'api', `repos/{owner}/{repo}/issues/${issue}/comments`, '--paginate', '--jq', '.[] | {url: .html_url, body}'])
-  return rows.isOk ? succeed(rows.value.map(row => ({ url: toStringOrEmpty(row.url), body: toStringOrEmpty(row.body) })))
+  return rows.isOk ? succeed(rows.value.map(row => ({ url: toStringOrEmpty(row.url), ...readMarkedBody(row.body) })))
     : fail(`cannot read the comments of #${issue}: ${rows.error}`)
 }
 
@@ -175,10 +228,11 @@ export async function readMarkedComments(processes: ProcessPort, issue: number):
  * @param issue - The issue number.
  * @returns The comments, or the read failure.
  */
-export async function readAuthoredComments(processes: ProcessPort, issue: number): Promise<Result<AuthoredComment[]>> {
+async function readAuthoredComments(processes: ProcessPort, issue: number): Promise<Result<AuthoredComment[]>> {
   const rows = await readRows(processes, ['gh', 'api', `repos/{owner}/{repo}/issues/${issue}/comments`, '--paginate', '--jq',
     '.[] | {url: .html_url, body, createdAt: .created_at, author: .user.login}'])
-  return rows.isOk ? succeed(rows.value.map(row => ({ url: toStringOrEmpty(row.url), body: toStringOrEmpty(row.body), createdAt: toStringOrEmpty(row.createdAt), author: toStringOrEmpty(row.author) })))
+  return rows.isOk ? succeed(rows.value.map(row => ({ url: toStringOrEmpty(row.url), ...readMarkedBody(row.body), createdAt: toStringOrEmpty(row.createdAt),
+    author: toStringOrEmpty(row.author) })))
     : fail(`cannot read the comments of #${issue}: ${rows.error}`)
 }
 
@@ -196,6 +250,57 @@ export async function readAuthoredComment(processes: ProcessPort, issue: number,
   if (!comment) return fail(`${url} is not a comment of #${issue}`)
   if (!Number.isFinite(Date.parse(comment.createdAt))) return fail(`${url} has no readable creation time`)
   return succeed(comment)
+}
+
+/**
+ * Lists the repository's newest issues, as a readback of an issue create looks for its write.
+ * @param processes - The engine's process runner.
+ * @returns Each issue's URL and the id of the write that made it, or the read failure.
+ */
+export async function readCreatedIssues(processes: ProcessPort): Promise<Result<WrittenRow[]>> {
+  const rows = await readRows(processes, ['gh', 'api', 'repos/{owner}/{repo}/issues?state=all&sort=created&direction=desc&per_page=30', '--jq', '.[] | {url: .html_url, body}'])
+  return rows.isOk ? succeed(rows.value.map(row => ({ url: toStringOrEmpty(row.url), writeId: readMarkedBody(row.body).writeId }))) : rows
+}
+
+/**
+ * Reads one repository label by name; a description the API gives as null reads as empty, and a missing or wrongly typed field fails the
+ * read, so it is never compared as an empty value.
+ * @param processes - The engine's process runner.
+ * @param name - The label's name.
+ * @returns The label, null when GitHub has none by that name, or the read failure.
+ */
+export async function readLabel(processes: ProcessPort, name: string): Promise<Result<RepositoryLabel | null>> {
+  return readRest(processes, `repos/{owner}/{repo}/labels/${encodeURIComponent(name)}`, body => isRecord(body) && typeof body.name === 'string'
+    && typeof body.color === 'string' && (typeof body.description === 'string' || body.description === null)
+    ? succeed({ name: body.name, color: body.color, description: body.description ?? '' }) : fail('unreadable gh output'), true)
+}
+
+/**
+ * Appends the hidden marker of a write made once to its body, as the exact inverse of {@link splitWriteMarker}.
+ * @param text - The body as composed.
+ * @param writeId - The write's id, a lowercase uuid.
+ * @returns The body as sent.
+ */
+export const appendWriteMarker = (text: string, writeId: string): string => `${text}\n${writeMarkerStart}${writeId} -->`
+
+/**
+ * Splits the hidden marker of a write made once from a body: only the exact suffix a write appends is removed.
+ * @param text - The body as GitHub stores it.
+ * @returns The body as composed, and the write's id, or null when the body carries no marker.
+ */
+function splitWriteMarker(text: string): MarkedText {
+  const marker = writeMarkerSuffix.exec(text)
+  return marker ? { text: text.slice(0, marker.index), writeId: marker[1] ?? null } : { text, writeId: null }
+}
+
+/**
+ * Reads a body field of a gh row, splitting its write marker.
+ * @param body - The row's body field.
+ * @returns The body as composed and the write's id.
+ */
+function readMarkedBody(body: unknown): Omit<MarkedComment, 'url'> {
+  const split = splitWriteMarker(toStringOrEmpty(body))
+  return { body: split.text, writeId: split.writeId }
 }
 
 /**
@@ -248,7 +353,7 @@ export async function openIssueInBrowser(processes: ProcessPort, issue: number):
  * @returns Same-repository candidates, or an unreadable-list failure.
  */
 export async function listPullRequests(processes: ProcessPort, branch: string): Promise<Result<PullRequestCandidate[]>> {
-  const query = 'query($owner:String!,$name:String!,$head:String!){repository(owner:$owner,name:$name){nameWithOwner defaultBranchRef{name} pullRequests(headRefName:$head,states:[OPEN,MERGED,CLOSED],first:100){nodes{number state url headRefOid baseRefName body isCrossRepository closingIssuesReferences(first:100){nodes{number} pageInfo{hasNextPage}}} pageInfo{hasNextPage}}}}'
+  const query = 'query($owner:String!,$name:String!,$head:String!){repository(owner:$owner,name:$name){nameWithOwner defaultBranchRef{name} pullRequests(headRefName:$head,states:[OPEN,MERGED,CLOSED],first:100){nodes{number state url headRefOid baseRefName body isCrossRepository closingIssuesReferences(first:100){nodes{number} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage}}}}'
   const repository = await readGraphql(processes, query, [`head=${branch}`], {
     unreadable: 'PR candidate list incomplete or unreadable', errors: 'unreadable gh output',
   })
@@ -258,12 +363,17 @@ export async function listPullRequests(processes: ProcessPort, branch: string): 
   const connection = repository.value.pullRequests
   if (!isCompleteConnection(connection) || !Array.isArray(connection.nodes)) return fail('PR candidate list incomplete or unreadable')
   const rows: unknown[] = connection.nodes
-  if (rows.some(row => isRecord(row) && !isCompleteConnection(row.closingIssuesReferences))) return fail('PR candidate list incomplete or unreadable')
   const candidates: PullRequestRow[] = []
   for (const row of rows) {
     const candidate = isRecord(row) && typeof row.number === 'number' && Number.isSafeInteger(row.number) && row.number > 0 ? { ...row, state: String(row.state) } : row
     if (!isPullRequestCandidate(candidate)) return fail('unreadable gh output')
-    candidates.push(candidate)
+    // why: a PR may close more than a hundred issues, as a milestone's does, so its references are paged until complete rather than refused.
+    const references = candidate.closingIssuesReferences
+    const page: unknown = references.pageInfo
+    if (!isRecord(page) || typeof page.hasNextPage !== 'boolean') return fail('PR candidate list incomplete or unreadable')
+    const rest = page.hasNextPage ? await readClosingPages(processes, candidate.number, page.endCursor, []) : succeed([])
+    if (!rest.isOk) return rest
+    candidates.push({ ...candidate, closingIssuesReferences: { ...references, nodes: [...references.nodes, ...rest.value.map(number => ({ number }))] } })
   }
   return succeed(candidates.filter(row => row.isCrossRepository === false).map(row => {
     const linked = row.closingIssuesReferences.nodes.map(issue => issue.number)
@@ -271,6 +381,28 @@ export async function listPullRequests(processes: ProcessPort, branch: string): 
       closingIssuesReferences: row.baseRefName === identity.defaultBranch ? linked
         : [...new Set([...linked, ...parseClosingIssues(row.body, identity.nameWithOwner)])] }
   }))
+}
+
+/**
+ * Reads the closing issue references of a PR from a cursor on, one page after another until GitHub has no next page.
+ * @param processes - The process runner.
+ * @param pullRequest - The PR's number.
+ * @param cursor - Where this page starts.
+ * @param earlier - The issue numbers the earlier pages held.
+ * @returns Every issue number past the first page, or an unreadable-list failure.
+ */
+async function readClosingPages(processes: ProcessPort, pullRequest: number, cursor: unknown, earlier: number[]): Promise<Result<number[]>> {
+  if (typeof cursor !== 'string' || !cursor) return fail('PR candidate list incomplete or unreadable')
+  const read = await readGraphql(processes, `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:${pullRequest}){`
+    + 'closingIssuesReferences(first:100,after:$cursor){nodes{number} pageInfo{hasNextPage endCursor}}}}}', [`cursor=${cursor}`], { unreadable: 'PR candidate list incomplete or unreadable' })
+  if (!read.isOk) return read
+  const references = isRecord(read.value.pullRequest) ? read.value.pullRequest.closingIssuesReferences : null
+  const nodes = isRecord(references) && Array.isArray(references.nodes) ? references.nodes : null
+  const page = isRecord(references) && isRecord(references.pageInfo) ? references.pageInfo : null
+  const numbers = nodes?.map(node => isRecord(node) && typeof node.number === 'number' ? node.number : null)
+  if (!numbers || !numbers.every((number): number is number => number !== null) || typeof page?.hasNextPage !== 'boolean') return fail('PR candidate list incomplete or unreadable')
+  const all = [...earlier, ...numbers]
+  return page.hasNextPage ? readClosingPages(processes, pullRequest, page.endCursor, all) : succeed(all)
 }
 
 /**
@@ -419,7 +551,7 @@ export async function readClosingPullRequests(processes: ProcessPort, issue: num
  * @param repository - The repository payload.
  * @returns Its name and default branch, or null when the name is unreadable.
  */
-export function readRepositoryIdentity(repository: Record<string, unknown>): RepositoryIdentity | null {
+function readRepositoryIdentity(repository: Record<string, unknown>): RepositoryIdentity | null {
   if (typeof repository.nameWithOwner !== 'string') return null
   const ref = repository.defaultBranchRef
   return { nameWithOwner: repository.nameWithOwner, defaultBranch: isRecord(ref) && typeof ref.name === 'string' ? ref.name : null }
@@ -438,27 +570,6 @@ async function readRows(processes: ProcessPort, args: string[], unreadable = 'un
   const rows = run.value.stdout.trim() ? run.value.stdout.trim().split('\n').map(parseJson) : []
   if (!rows.every(row => row.isOk && isRecord(row.value))) return fail(unreadable)
   return succeed(rows.flatMap(row => row.isOk && isRecord(row.value) ? [row.value] : []))
-}
-
-/**
- * Reads the protected PR fields fresh, without a candidate-list cache.
- * @param processes - The process runner.
- * @param number - The unit's PR number.
- * @returns The complete field set, or a read failure.
- */
-export async function readPrFields(processes: ProcessPort, number: number): Promise<Result<PrFields>> {
-  const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequest(number:${number}){state closedAt autoMergeRequest{authorEmail commitBody commitHeadline enabledAt enabledBy{login} mergeMethod} isInMergeQueue reviews{totalCount}}}}`
-  const repository = await readGraphql(processes, query, [], { unreadable: 'unreadable PR fields' })
-  if (!repository.isOk) return repository
-  const fields = repository.value.pullRequest
-  // why: rebuilt in a fixed order, since GraphQL object key order must not change a fact's identity.
-  return isPrFields(fields) ? succeed({ state: fields.state, closedAt: fields.closedAt,
-    autoMergeRequest: fields.autoMergeRequest ? {
-      authorEmail: fields.autoMergeRequest.authorEmail, commitBody: fields.autoMergeRequest.commitBody, commitHeadline: fields.autoMergeRequest.commitHeadline,
-      enabledAt: fields.autoMergeRequest.enabledAt, enabledBy: fields.autoMergeRequest.enabledBy ? { login: fields.autoMergeRequest.enabledBy.login } : null,
-      mergeMethod: fields.autoMergeRequest.mergeMethod,
-    } : null,
-    isInMergeQueue: fields.isInMergeQueue, reviews: { totalCount: fields.reviews.totalCount } }) : fail('unreadable PR fields')
 }
 
 /**

@@ -1,17 +1,20 @@
-import type { ApprovedRed, FlowStepState, IssueComment, IssueRead, RunRecord } from '../../types'
+import type { ApprovedRed, FlowStepState, IssueComment, IssueRead, RunRecord, SubIssueInfo } from '../../types'
 import type { GitState } from '../lib/git'
 import type { CiState } from './ci-blocker'
-import { describeAuditBlocker } from './issue-audit'
-import type { AuditBlocker } from './issue-audit'
 import { hasDiagnoseStep, isDeliveryStep } from './flow-definitions'
 import type { FlowDefinition, Step } from './flow-definitions'
 import { findEarliestRed } from './records'
 import type { Identity, IssueInfo, PullRequest, Session, Unit } from './records'
+import { readRecordKind } from './delegated-decision'
 import { facts } from './facts'
+import { formatIssueReferences } from './messages'
+import { describeReadFailure } from './read-direction'
+import type { Read, ReadFailure } from '../lib/read'
+import { unreachable } from '../lib/gh-call'
 
 /** Selects an action independently of the displayed fact's wording. */
-type FactCode = 'verify-config-missing' | 'verify-not-run' | 'github-unreachable' | 'ci-unreadable' | 'push-required' | 'pr-ambiguous' | 'base-mismatch'
-  | 'child-end-unknown' | 'child-unmerged' | AuditBlocker['factCode']
+type FactCode = 'verify-config-missing' | 'verify-not-run' | 'github-unreachable' | 'read-failed' | 'git-unreadable' | 'push-required' | 'pr-ambiguous' | 'base-mismatch'
+  | 'child-end-unknown' | 'child-unmerged'
 
 /** Holds a step of the declared flow and where it stands. */
 interface StepStateFields {
@@ -22,6 +25,8 @@ interface StepStateFields {
   detail?: string
   factCode?: FactCode
   need?: DiagnoseNeed
+  /** The approved comment Diagnose's comments lack, and the session whose cache lacks it, for the need's sentence. */
+  miss?: DiagnoseMiss
   /** The user-only `/flow` command the current step waits on, offered as the prompt suggestion. */
   command?: string
   isError: boolean
@@ -33,8 +38,11 @@ interface ActiveStepState extends StepStateFields { state: Exclude<FlowStepState
 /** Holds a step and the facts permitted by its resolved state. */
 export type StepState = SkippedStepState | ActiveStepState
 
-/** A session's place in the Verify queue, worded once for the pane's `Queue` row and once for the sidebar's step suffix. */
-export interface QueueLine { pane: string; sidebar: string }
+/**
+ * A session's place in the Verify queue, worded once for the pane's `Queue` row and once for the sidebar's step suffix: a wait, or a failed
+ * read of the queue list or its CI marker, which an ordinary wait never stands for.
+ */
+export type QueueLine = { kind: 'waiting'; pane: string; sidebar: string } | { kind: 'unreadable'; pane: string; sidebar: string }
 
 /** Holds the Verify fact and whether selected commands passed on the current slice. */
 interface VerifyState {
@@ -45,13 +53,13 @@ interface VerifyState {
   isError?: boolean
   isWaitingApproval?: boolean
   isVerified: boolean
-  /** Whether the change has reached Verify, which ends Code: a run of any outcome exists on the current tree and base, this session's Verify run is live on them, or the config keeps Verify from running. */
+  /** Whether the change has reached Verify, which ends Code: a run of any outcome exists on the current tree and base, this session's Verify call holds or waits for its queue turn on them, or the config keeps Verify from running. */
   isReached: boolean
   /** The terminal command that approves the config, while it is unapproved; the user runs it in their own terminal. */
   approval?: string
   /** The unapproved config's blob id, alongside its approval command. */
   approvalBlob?: string
-  /** Whether this session's Verify run holds the slice's tree and base, which no older record then decides. */
+  /** Whether this session's Verify call holds or waits for its queue turn on the slice's tree and base, which no older record then decides. */
   isRunning?: boolean
   /** This session's place in the repository's Verify queue while it waits there or holds it for CI, worded for the pane and the sidebar. */
   queued?: QueueLine
@@ -59,6 +67,8 @@ interface VerifyState {
   run?: string
   /** Whether the mod sets Verify aside: the clean slice end is a commit the commit tool did not record, made after a Verify of the unit on another tree. */
   isSetAside?: boolean
+  /** The read that left a commit after Verify unjudged, so Verify was not set aside, named to the reader whatever Verify's state. */
+  unread?: ReadFailure
 }
 
 /** Holds whether a GitHub-judged step is done and the first fact that prevents it. */
@@ -70,10 +80,20 @@ interface IssuePending extends IssueJudgementFlags { done: false; fact?: string;
 interface DiagnosePending extends IssuePending {
   need: DiagnoseNeed
   command?: string
+  miss?: DiagnoseMiss
 }
 
-/** Names the first unmet Diagnose requirement independently of its wording. */
-export type DiagnoseNeed = 'red' | 'issue' | 'comments' | 'comment' | 'approval'
+/**
+ * Names the first unmet Diagnose requirement independently of its wording: `refresh` when a session's cached comments lack the approved
+ * comment, which proves no absence, and `reapprove` when a fresh read lacks it and holds no replacement after the red.
+ */
+export type DiagnoseNeed = 'red' | 'issue' | 'comments' | 'comment' | 'approval' | 'refresh' | 'reapprove'
+
+/** Whose comments Diagnose is judged on: a session's cached list, or a fresh read, whose bodies tell a delegated record from a diagnosis. */
+export type DiagnoseSource = { kind: 'cache'; sessionId: string } | { kind: 'fresh' }
+
+/** The approved comment Diagnose's comments lack, with the session whose cache lacks it; a fresh read names none. */
+export interface DiagnoseMiss { approval: string; sessionId?: string }
 
 /** Holds a done Diagnose with the creation time of its approved comment; a concluded unit has none. */
 interface DiagnoseDone extends IssueDone { approvedAt?: number }
@@ -81,8 +101,14 @@ interface DiagnoseDone extends IssueDone { approvedAt?: number }
 /** Keeps agent requirements separate from the pane's short facts. */
 export type DiagnoseJudgement = DiagnoseDone | DiagnosePending
 
-/** Names the steps whose state comes entirely from declared issue facts. */
-type IssueStepId = 'grill' | 'spec' | 'triage' | 'map' | 'tickets'
+/** Names the steps whose state comes from declared issue facts and the unit's provenance. */
+export type IssueStepId = 'grill' | 'spec' | 'triage' | 'map' | 'tickets'
+
+/** A declared issue's number with its facts as last read from GitHub, absent when none were read. */
+type DeclaredIssue = [number, IssueInfo | undefined]
+
+/** What an issue step is judged on beyond the labels: the skills the unit started, the numbers of the issues it created, and the write ids of its creates whose number it never learnt. */
+interface Provenance { skills: string[]; created: Set<number>; unknown: Set<string> }
 interface IssueStepIdentity { id: IssueStepId }
 type IssueStep = Step & IssueStepIdentity
 
@@ -103,6 +129,21 @@ export interface UnitSlice {
 }
 
 interface CodeSlice extends UnitSlice { tree: string }
+
+/** The git reads a unit's slice is built from, each named when it fails. */
+export type SliceReadName = 'tip' | 'worktrees' | 'merge-base' | 'fork-point' | 'count' | 'status' | 'tree' | 'baseTree' | 'ancestry' | 'remap'
+
+/** A slice that was read: null on the default branch or for a branch that does not exist. */
+interface SliceFound { isOk: true; value: UnitSlice | null }
+
+/** A slice read that failed: the read, its failure worded in full as `error`, and for an ancestry the base and tip it compared. */
+export interface SliceFailure { isOk: false; read: SliceReadName; error: string; failure: ReadFailure; base?: string; tip?: string }
+
+/** What a slice read established: the slice or its proven absence, or the read that failed, which never passes for either. */
+export type SliceRead = SliceFound | SliceFailure
+
+/** The fact a step shows for a slice read that failed. */
+interface SliceFact { fact: string; detail: string; factCode: FactCode }
 
 /** Holds whether Integrate is done and the fact it shows off the normal path. */
 interface IntegrateJudgement { done: boolean; fact?: string; detail?: string }
@@ -131,7 +172,7 @@ interface NotIntegrated extends Pending {
 }
 
 /** Holds a child whose local branch is gone with no single observed slice end, so it is never integrated, stranded or concluded. */
-interface EndUnknown extends IntegrationParent { state: 'unknown-end'; branch: string; end: UnknownEndKind }
+interface EndUnknown extends IntegrationParent { state: 'unknown-end'; branch: string; end: UnknownEndCause }
 
 /** Holds a child whose local branch is gone at an observed slice end the parent does not reach: no merge can name the branch until it is restored. */
 interface DeletedUnmerged extends IntegrationParent {
@@ -165,14 +206,14 @@ export type ChildIntegration = Integrated | Pending | EndUnknown | DeletedUnmerg
 /** Holds where a child unit stands with its parent branch: its Integrate state, or concluded. */
 type ChildState = Exclude<ChildIntegration['state'], 'delivered'> | 'concluded'
 
-/** Holds why a child's slice end is unknown: no session observed it, or the observations diverge. */
-export type UnknownEndKind = 'never-observed' | 'ambiguous'
+/** Holds why a child's slice end is unknown: no session observed it, the observations diverge, or an ancestry read failed. */
+export type UnknownEndCause = { kind: 'never-observed' } | { kind: 'ambiguous' } | { kind: 'unreadable'; failure: ReadFailure }
 
 /** Holds a child unit of the unit's branch whose slice end is known, and where it stands. */
 interface KnownEndChild { identity: Identity; state: Exclude<ChildState, 'unknown-end' | 'deleted-unmerged'> }
 
 /** Holds a child unit of the unit's branch whose slice end is unknown, with its issues still open. */
-interface UnknownEndChild { identity: Identity; state: 'unknown-end'; end: UnknownEndKind; openIssues: number[] }
+interface UnknownEndChild { identity: Identity; state: 'unknown-end'; end: UnknownEndCause; openIssues: number[] }
 
 /** Holds a child unit of the unit's branch deleted at an observed end the branch does not reach, with its issues still open. */
 interface DeletedUnmergedChild { identity: Identity; state: 'deleted-unmerged'; command: string; openIssues: number[] }
@@ -182,10 +223,12 @@ export type ChildUnit = KnownEndChild | UnknownEndChild | DeletedUnmergedChild
 
 /** Holds what the step states are judged on, beyond the unit's record: observed evidence, read afresh at each judgement. */
 export interface Evidence {
-  /** The checkout, or null outside a repository. */
-  git: GitState | null
+  /** The checkout read: found, absent outside a repository, or unreadable with the failure the Code, Commit and PR steps name. */
+  git: Read<GitState>
   /** The declared unit's slice, independent of the checkout. */
   slice: UnitSlice | null
+  /** The read that failed when the slice could not be read, which the Code, Commit, Verify and PR steps name. */
+  sliceFailure?: SliceFailure
   /** The Verify fact and result recomputed for the current slice. */
   verify: VerifyState
   /** The CI state read on the slice end SHA. */
@@ -202,6 +245,8 @@ export interface Evidence {
    * other than a Close out reads them only up to the first integrated one.
    */
   children?: ChildUnit[]
+  /** What holds the unit's Close out by the issue hierarchy: a base it no longer allows, or a descendant not settled in the unit's branch. */
+  hierarchyHold?: string
   isConcluded: boolean
 }
 
@@ -213,6 +258,8 @@ export interface Position extends Evidence {
   current: StepState | null
   /** Whether the unit's turn ran when the position was observed; a surface that omits it reads the unit as idle. */
   isWorking?: boolean
+  /** Whether the create of the unit's open claim still runs in this load, which only that create's own call may settle. */
+  isClaimInFlight?: boolean
 }
 
 /** Holds a PR step fact and the code that selects its action. */
@@ -230,6 +277,21 @@ interface StepMark {
   isRewritten: boolean
 }
 
+/** The fact a user step shows once its skill started and before it is done. */
+const startedFacts: Record<string, string> = { spec: facts.specStarted, tickets: facts.ticketsStarted, triage: facts.triageStarted, map: facts.mapStarted }
+
+/**
+ * Words a failed GitHub read on the PR step: GitHub unreachable, for a retry, only when its error says so; any other failure keeps
+ * the read's own fact, for the agent to stop and quote.
+ * @param what - The read, named as the detail starts.
+ * @param error - The read's error.
+ * @param fact - The fact naming what could not be read.
+ * @returns The fact, the detail naming the read with its error, and the code that selects the advice.
+ */
+export const describeFailedRead = (what: string, error: string, fact: string): DeliveryFact => error.startsWith(unreachable)
+  ? { prFact: facts.githubUnreachable, prDetail: `${what}: ${error}`, prFactCode: 'github-unreachable' }
+  : { prFact: fact, prDetail: `${what}: ${error}`, prFactCode: 'read-failed' }
+
 /**
  * Tells whether the checkout is on its default branch.
  *
@@ -237,6 +299,21 @@ interface StepMark {
  * @returns True on the default branch.
  */
 export const isOnBase = (git: GitState | null): boolean => !!git && git.branch === git.base
+
+/**
+ * Gives the checkout the evidence read, when git found one.
+ * @param evidence - The evidence, with its git read.
+ * @returns The checkout, or null outside a repository or with git unreadable.
+ */
+export const checkoutOf = (evidence: Pick<Evidence, 'git'>): GitState | null => evidence.git.kind === 'found' ? evidence.git.value : null
+
+/**
+ * Words a slice read that failed as the fact a step shows: an ancestry git could not answer leaves the history unknown, any other read the slice.
+ * @param failure - The failed slice read.
+ * @returns The fact, the detail naming the read and its check, and the code that selects the retry.
+ */
+export const describeSliceFailure = (failure: SliceFailure): SliceFact =>
+  ({ fact: failure.read === 'ancestry' ? facts.historyUnreadable : facts.sliceUnreadable, detail: failure.error, factCode: 'git-unreadable' })
 
 /**
  * Tells whether the declared unit belongs to the default branch, regardless of the checkout.
@@ -259,11 +336,12 @@ export const isChildUnit = (unit: Pick<Unit, 'baseBranch'>, defaultBranch: strin
 
 /**
  * Names why a child's own Integrate cannot be judged: no retry changes a never-observed end, while an ambiguous one is
- * decided once the parent branch reaches one of the observed ends.
+ * decided once the parent branch reaches one of the observed ends, and an unreadable one once git answers the ancestry it could not.
  * @param end - Why the slice end is unknown.
  * @returns The fact.
  */
-export const describeUnknownEnd = (end: UnknownEndKind): string => end === 'ambiguous' ? facts.endAmbiguous : facts.endNeverObserved
+export const describeUnknownEnd = (end: UnknownEndCause): string =>
+  end.kind === 'ambiguous' ? facts.endAmbiguous : end.kind === 'unreadable' ? `${facts.endUnreadable}: ${describeReadFailure(end.failure)}` : facts.endNeverObserved
 
 /**
  * Judges a child unit's Integrate step: done once the unit is integrated into its parent branch, by SHA ancestry, and not stranded.
@@ -277,7 +355,10 @@ function judgeIntegrate(integration: Integration | undefined): IntegrateJudgemen
     return integration.parentPullRequest ? { done: true, fact: facts.inParentPr(integration.parentPullRequest) } : { done: true, fact: facts.awaitingParentPr, detail: `awaiting ${parent}'s PR` }
   }
   if (integration.state === 'delivered') return { done: true, fact: facts.mergedPr(integration.pullRequest) }
-  if (integration.state === 'unknown-end') return { done: false, fact: describeUnknownEnd(integration.end) }
+  if (integration.state === 'unknown-end') {
+    return integration.end.kind === 'unreadable' ? { done: false, fact: facts.endUnreadable, detail: describeUnknownEnd(integration.end) }
+      : { done: false, fact: describeUnknownEnd(integration.end) }
+  }
   if (integration.state === 'deleted-unmerged') {
     return { done: false, fact: facts.restoreBranch, detail: `branch ${integration.branch} deleted unmerged at ${integration.end} — restore it with ${integration.command}` }
   }
@@ -311,13 +392,14 @@ export function formatStepLabel(step: Step, pullRequest: PullRequest | undefined
 }
 
 /**
- * Tells whether the unit's current step is its PR step, held back only by a PR whose CI has not passed.
+ * Tells whether the unit's current step is its PR step, held back only by a PR whose CI has not passed; a CI read that failed for
+ * good is no wait, since no retry ends it.
  *
  * @param position - The unit's position.
  * @returns True while the PR step waits on CI.
  */
 export const isCiWait = (position: Position): boolean =>
-  position.current?.step.observe === 'pr.created' && position.checks !== 'off' && position.checks !== 'passing'
+  position.current?.step.observe === 'pr.created' && position.checks !== 'off' && position.checks !== 'passing' && position.prFactCode !== 'read-failed'
 
 /**
  * Tells whether the unit concluded, or has no current step and either an open PR or, for a child unit, an integrated slice that is not stranded.
@@ -327,6 +409,16 @@ export const isCiWait = (position: Position): boolean =>
  */
 export const isUnitFinished = (position: Position | null): boolean =>
   !!position && (position.isConcluded || (!position.current && (position.pullRequest?.state === 'OPEN' || isIntegrateDone(position.integration))))
+
+/**
+ * Tells whether a unit stands at its delivery: its current step is the PR step or Integrate, its slice not rewritten and its Verify not
+ * set aside, so the work it delivers is finished and waits on its PR, its CI or its merge; the rule that calls a unit finished, the
+ * coordinator's idle exemption, and a ready child's merge share it.
+ * @param position - The unit's position, or null with no flow declared.
+ * @returns Whether it does.
+ */
+export const isDeliveryPosition = (position: Position | null): boolean =>
+  !!position?.current && isDeliveryStep(position.current.step) && !position.slice?.isRewritten && !position.verify.isSetAside
 
 /**
  * Tells whether a step's error is a failure: only a Verify run or a delivery fails, while any other step's error is
@@ -410,20 +502,50 @@ export const listDeclaredLabels = (session: Session): string[] => {
 
 /**
  * Judges every declared issue, stopping at its first unmet condition.
- * @param declared - The declared issues as last read from GitHub.
- * @param judge - The condition each readable issue must satisfy.
+ * @param declared - The declared issues, each with its number, as last read from GitHub.
+ * @param judge - The condition each readable issue must satisfy, given its number.
  * @returns Completion or the first missing fact or unmet condition.
  */
-const judgeIssues = (declared: (IssueInfo | undefined)[], judge: (info: IssueRead) => IssueProblem | undefined): IssueJudgement => {
+const judgeIssues = (declared: DeclaredIssue[], judge: (info: IssueRead, number: number) => IssueProblem | undefined): IssueJudgement => {
   if (!declared.length) return { done: false }
-  for (const info of declared) {
+  for (const [number, info] of declared) {
     if (!info) return { done: false, fact: facts.issueFactsUnavailable, isError: true }
     if ('error' in info) return { done: false, fact: facts.issueUnreadable, detail: info.error, isError: true }
-    const problem = judge(info)
+    const problem = judge(info, number)
     if (problem) return { done: false, ...problem }
   }
   return { done: true }
 }
+
+/**
+ * Reads what a unit's issue steps are judged on beyond the labels: the skills it started and the issues it created.
+ * @param unit - The unit's record.
+ * @returns Its provenance.
+ */
+const readProvenance = (unit: Pick<Unit, 'skills' | 'created'>): Provenance =>
+  ({ skills: unit.skills, created: new Set((unit.created ?? []).flatMap(entry => entry.number === undefined ? [] : [entry.number])),
+    unknown: new Set((unit.created ?? []).flatMap(entry => entry.number === undefined ? [entry.writeId] : [])) })
+
+/**
+ * Tells whether an issue fact proves a step's skill ran: an issue this unit did not create was specified elsewhere, while one it created
+ * needs the step's own skill recorded, whoever labelled it.
+ * @param provenance - The unit's skills and created issues.
+ * @param skill - The step's skill.
+ * @param number - The issue.
+ * @returns Whether the issue counts.
+ */
+const isCredited = (provenance: Provenance, skill: string, number: number): boolean => provenance.skills.includes(skill) || !provenance.created.has(number)
+
+/**
+ * Tells whether a child proves a step's skill ran, as {@link isCredited} does, while the unit waits on creates whose number it never
+ * learnt: a child is then made elsewhere only once its body was read and carries none of their write ids.
+ * @param provenance - The unit's skills, created issues and unnumbered write ids.
+ * @param skill - The step's skill.
+ * @param child - The child, with the write id its body carries.
+ * @returns Whether the child counts.
+ */
+const isChildCredited = (provenance: Provenance, skill: string, child: SubIssueInfo): boolean => isCredited(provenance, skill, child.number)
+  && (provenance.skills.includes(skill) || !provenance.unknown.size || (child.writeId !== undefined && (child.writeId === null || !provenance.unknown.has(child.writeId))))
 
 /**
  * Tells whether a step's id is judged from declared issue facts.
@@ -433,33 +555,46 @@ const judgeIssues = (declared: (IssueInfo | undefined)[], judge: (info: IssueRea
 const isIssueStep = (step: Step): step is IssueStep => ['grill', 'spec', 'triage', 'map', 'tickets'].includes(step.id)
 
 /**
- * Judges an issue-driven step from the facts already read from GitHub.
+ * Judges an issue-driven step from the facts already read from GitHub and the unit's provenance.
  * @param id - The issue-driven step to judge.
- * @param declared - The declared issues as last read from GitHub.
+ * @param declared - The declared issues, with their numbers, as last read from GitHub.
+ * @param provenance - The skills the unit started and the issues it created.
  * @returns Completion or the first fact preventing the step from completing.
  */
-const judgeIssueStep = (id: IssueStepId, declared: (IssueInfo | undefined)[]): IssueJudgement => {
-  const spec = (): IssueJudgement => judgeIssues(declared, info => info.labels.includes('ready-for-agent') ? undefined : {})
-  if (id === 'grill' || id === 'spec') return spec()
-  if (id === 'triage') return judgeIssues(declared, info => {
-    if (info.labels.includes('ready-for-agent') || info.labels.includes('ready-for-human')) return undefined
+const judgeIssueStep = (id: IssueStepId, declared: DeclaredIssue[], provenance: Provenance): IssueJudgement => {
+  const spec = (): IssueJudgement => judgeIssues(declared, (info, number) => info.labels.includes('ready-for-agent') && isCredited(provenance, 'to-spec', number) ? undefined : {})
+  if (id === 'grill') return provenance.skills.includes('grilling') ? { done: true } : spec()
+  if (id === 'spec') return spec()
+  if (id === 'triage') return judgeIssues(declared, (info, number) => {
+    if ((info.labels.includes('ready-for-agent') || info.labels.includes('ready-for-human')) && isCredited(provenance, 'triage', number)) return undefined
     return info.labels.includes('needs-info') ? { fact: facts.needsInfo } : info.labels.includes('wontfix') ? { fact: facts.wontfix } : {}
   })
-  if (id === 'map') return judgeIssues(declared, info => {
-    if (!info.labels.includes('wayfinder:map')) return {}
+  if (id === 'map') return judgeIssues(declared, (info, number) => {
+    if (!info.labels.includes('wayfinder:map') || !isCredited(provenance, 'wayfinder', number)) return {}
     if (info.subIssues && !Array.isArray(info.subIssues)) return { fact: facts.subIssuesUnreadable, detail: info.subIssues.error, isError: true }
     const mapped = (info.subIssues ?? []).filter(subIssue => subIssue.labels.some(label => label.startsWith('wayfinder:')))
     return mapped.length && mapped.every(subIssue => subIssue.state === 'closed') ? undefined : {}
   })
   return judgeIssues(declared, info => {
     if (info.subIssues && !Array.isArray(info.subIssues)) return { fact: facts.subIssuesUnreadable, detail: info.subIssues.error, isError: true }
-    return info.subIssues?.some(subIssue => subIssue.labels.includes('ready-for-agent')) ? undefined : {}
+    return info.subIssues?.some(subIssue => subIssue.labels.includes('ready-for-agent') && isChildCredited(provenance, 'to-tickets', subIssue)) ? undefined : {}
   })
 }
 
 /**
+ * Judges whether an issue-driven step is done for a unit from its session's issue facts alone, as a write guard needs it before the write.
+ * @param id - The step.
+ * @param session - The session, which holds the declared issues as last read from GitHub.
+ * @param unit - The unit's skills and created issues.
+ * @returns Whether the step is done.
+ */
+export function isIssueStepDone(id: IssueStepId, session: Pick<Session, 'issues' | 'info'>, unit: Pick<Unit, 'skills' | 'created'>): boolean {
+  return judgeIssueStep(id, session.issues.map((number): DeclaredIssue => [number, session.info[number]]), readProvenance(unit)).done
+}
+
+/**
  * Decides where each step stands from its stored evidence, issue labels and the live checkout.
- * Done wins over explicit skips; optional steps are skipped whenever they are not done.
+ * Done wins over explicit skips; an optional step not done is skipped until its skill starts.
  *
  * @param flow - The declared flow.
  * @param session - The session, which holds the declared issues as last read from GitHub.
@@ -468,25 +603,31 @@ const judgeIssueStep = (id: IssueStepId, declared: (IssueInfo | undefined)[]): I
  * @returns The flow's steps with their states; Verify is always present.
  */
 export function resolveStepStates(flow: FlowDefinition, session: Session, unit: Unit, evidence: Evidence): StepState[] {
-  const { git, slice, verify, checks } = evidence
+  const { slice, verify, checks } = evidence
+  const git = checkoutOf(evidence)
+  // why: with git unreadable no slice was read, so a re-declare would not help: the steps that read the checkout name the git failure instead.
+  const gitFact = evidence.git.kind === 'unreadable'
+    ? { fact: facts.gitUnreadable, detail: describeReadFailure(evidence.git.failure), factCode: 'git-unreadable' as const }
+    : evidence.sliceFailure ? describeSliceFailure(evidence.sliceFailure) : undefined
   const steps = flow.steps
   const hasSlice = !!slice && !slice.isRewritten
   const isOnDefault = isUnitOnBase(session.unit, git)
   const isCodeChanged = hasCodeChange(slice)
   const isCommitDone = hasSlice && slice.commits > 0 && slice.isClean
   const isCiGreen = checks === 'passing'
-  const diagnose: DiagnoseJudgement = evidence.isConcluded ? { done: true } : judgeDiagnose(unit, session.issues, session.info)
+  const diagnose: DiagnoseJudgement = evidence.isConcluded ? { done: true } : judgeDiagnose(unit, session.issues, session.info, { kind: 'cache', sessionId: session.sessionId })
   const isFixJudged = isCodeJudgedByFix(flow, unit)
   const hasFixGreen = diagnose.done && diagnose.approvedAt !== undefined && !!findFixGreen(unit.runs, diagnose.approvedAt, unit.approvedRed)
   const isCodeWritten = isCodeChanged && (!isFixJudged || hasFixGreen)
-  const declared = session.issues.map(number => session.info[number])
-  const issueJudgements: Map<Step, IssueJudgement> = new Map(steps.filter(isIssueStep).map(step => [step, judgeIssueStep(step.id, declared)]))
+  const declared = session.issues.map((number): DeclaredIssue => [number, session.info[number]])
+  const provenance = readProvenance(unit)
+  const issueJudgements: Map<Step, IssueJudgement> = new Map(steps.filter(isIssueStep).map(step => [step, judgeIssueStep(step.id, declared, provenance)]))
+  // why: an optional step is set aside until its skill starts, which makes it current until it is done or the user skips it.
+  const isStarted = (step: Step): boolean => !!step.skill && unit.skills.includes(step.skill)
   const integrate = judgeIntegrate(evidence.integration)
   // why: Integrate facts with no slice come from a deleted child branch: an observed end stands for the work before Integrate, while an unknown end proves none of it, so those steps are set aside rather than done.
   const isBranchGone = !slice && !!evidence.integration
   const isEndUnknown = isBranchGone && evidence.integration?.state === 'unknown-end'
-  // why: a session's non-compliant issues hold its delivery back, since nothing else catches a write that bypassed the issue tools.
-  const auditBlocker = describeAuditBlocker(session.audit?.result, session.auditNote)
 
   const isDone = (step: Step): boolean => {
     if (evidence.isConcluded) return true
@@ -497,14 +638,14 @@ export function resolveStepStates(flow: FlowDefinition, session: Session, unit: 
     if (step.observe === 'verify.passed') return isCodeChanged && verify.isVerified
     if (step.observe === 'commit') return isCommitDone
     if (step.observe === 'pr.created') {
-      return evidence.pullRequest?.state === 'OPEN' && isCiGreen && !auditBlocker
+      return !evidence.hierarchyHold && evidence.pullRequest?.state === 'OPEN' && isCiGreen
     }
-    if (step.observe === 'integrated') return integrate.done
+    if (step.observe === 'integrated') return !evidence.hierarchyHold && integrate.done
     return false
   }
   const settled = steps.map((step): FlowStepState | null => {
     if (isDone(step)) return 'done'
-    if (unit.skips?.some(skip => skip.step === step.id) || step.isOptional || (isEndUnknown && step.observe !== 'integrated')) return 'skipped'
+    if (unit.skips?.some(skip => skip.step === step.id) || (step.isOptional && !isStarted(step)) || (isEndUnknown && step.observe !== 'integrated')) return 'skipped'
     if (step.observe === 'verify.passed' && verify.isSetAside) return 'skipped'
     return null
   })
@@ -516,10 +657,10 @@ export function resolveStepStates(flow: FlowDefinition, session: Session, unit: 
     const shared = {
       step,
       isError: !!(isIssueStep(step) ? judgement?.isError : step.isInWorktree ? diagnose.isError
-        : step.observe === 'verify.passed' ? verify.isError : step.observe === 'pr.created' ? checks === 'failing' || !!auditBlocker : step.observe === 'integrated' && evidence.integration?.state === 'stranded'),
+        : step.observe === 'verify.passed' ? verify.isError : step.observe === 'pr.created' ? checks === 'failing' : step.observe === 'integrated' && evidence.integration?.state === 'stranded'),
       isWaitingApproval: step.observe === 'verify.passed' ? verify.isWaitingApproval === true : !!step.isInWorktree && diagnose.isWaitingApproval === true,
-      ...(state === 'current' && isIssueStep(step) ? { fact: judgement?.fact, detail: judgement?.detail } : {}),
-      ...((step.isUnlocking || step.observe === 'commit') && !isBranchGone ? { fact: isOnDefault ? facts.redeclareOnBranch
+      ...(state === 'current' && isIssueStep(step) ? { fact: judgement?.fact ?? (step.isHuman && isStarted(step) ? startedFacts[step.id] : undefined), detail: judgement?.detail } : {}),
+      ...((step.isUnlocking || step.observe === 'commit') && !isBranchGone ? gitFact ?? { fact: isOnDefault ? facts.redeclareOnBranch
         : !slice ? facts.redeclareSliceUnavailable
         : step.isUnlocking ? (isCodeWritten ? describeMissingVerify(unit, slice) : undefined)
         : slice.commits === 0 ? undefined : facts.uncommitted } : {}),
@@ -529,9 +670,11 @@ export function resolveStepStates(flow: FlowDefinition, session: Session, unit: 
       ...(step.observe === 'verify.passed' ? { fact: verify.fact, detail: verify.detail, factCode: verify.factCode } : {}),
       ...(state === 'current' && step.observe === 'verify.passed' && verify.command ? { command: verify.command } : {}),
       ...(step.observe === 'pr.created' ? evidence.isConcluded ? { fact: mergedFact, factCode: evidence.prFactCode }
-        : auditBlocker ?? { fact: evidence.prFact, detail: evidence.prDetail, factCode: evidence.prFactCode } : {}),
-      ...(step.observe === 'integrated' ? evidence.isConcluded ? { fact: mergedFact } : { fact: integrate.fact, detail: integrate.detail } : {}),
-      ...(step.isInWorktree ? { fact: diagnose.fact, detail: diagnose.detail, ...(!diagnose.done ? { need: diagnose.need } : {}) } : {}),
+        : gitFact ?? (evidence.hierarchyHold ? { fact: facts.hierarchyHeld, detail: evidence.hierarchyHold }
+          : { fact: evidence.prFact, detail: evidence.prDetail, factCode: evidence.prFactCode }) : {}),
+      ...(step.observe === 'integrated' ? evidence.isConcluded ? { fact: mergedFact }
+        : evidence.hierarchyHold ? { fact: facts.hierarchyHeld, detail: evidence.hierarchyHold } : { fact: integrate.fact, detail: integrate.detail } : {}),
+      ...(step.isInWorktree ? { fact: diagnose.fact, detail: diagnose.detail, ...(!diagnose.done ? { need: diagnose.need, ...diagnose.miss ? { miss: diagnose.miss } : {} } : {}) } : {}),
       ...(state === 'current' && step.isInWorktree && !diagnose.done && diagnose.command ? { command: diagnose.command } : {}),
     }
     if (state === 'skipped') {
@@ -570,13 +713,15 @@ export function findFixGreen(runs: RunRecord[], after: number, pinned?: Approved
 }
 
 /**
- * Judges Diagnose from the approval's pinned red, or else the command history, against live issue comments and the user's approval.
+ * Judges Diagnose from the approval's pinned red, or else the command history, against issue comments and the user's approval.
  * @param unit - The unit's runs, approval and pinned red.
  * @param issues - The declared issues.
- * @param info - Their current GitHub facts.
- * @returns Completion, with the approved comment's creation time, or the first unmet condition; a wait for approval carries the command that approves the newest comment.
+ * @param info - Their GitHub facts, as the source read them.
+ * @param source - Whose comments these are: a session's cache, whose lack of the approved comment proves no absence, or a fresh read.
+ * @returns Completion, with the approved comment's creation time, or the first unmet condition; a wait for approval carries the command that
+ * approves the newest comment, and a fresh read that lacks the approved comment waits for the approval of a replacement after the red.
  */
-export function judgeDiagnose(unit: Pick<Unit, 'runs' | 'approval' | 'approvedRed'>, issues: number[], info: Record<string, IssueInfo>): DiagnoseJudgement {
+export function judgeDiagnose(unit: Pick<Unit, 'runs' | 'approval' | 'approvedRed'>, issues: number[], info: Record<string, IssueInfo>, source: DiagnoseSource): DiagnoseJudgement {
   const red = (unit.approval && unit.approvedRed) || findEarliestRed(unit.runs)
   if (!red) return { done: false, need: 'red' }
   if (!issues.length) return { done: false, need: 'issue' }
@@ -587,15 +732,31 @@ export function judgeDiagnose(unit: Pick<Unit, 'runs' | 'approval' | 'approvedRe
     if (!issue.comments || !Array.isArray(issue.comments)) return { done: false, need: 'comments', fact: facts.issueCommentsUnavailable, ...(issue.comments ? { detail: issue.comments.error } : {}) }
     comments.push(...issue.comments)
   }
-  if (unit.approval && !comments.some(comment => comment.url === unit.approval)) return { done: false, need: 'comment', fact: facts.approvedCommentDeleted }
   const after = comments.filter(comment => Date.parse(comment.createdAt) > red.at)
+  if (unit.approval && !comments.some(comment => comment.url === unit.approval)) {
+    if (source.kind === 'cache') {
+      return { done: false, need: 'refresh', fact: facts.approvalNotCached, miss: { approval: unit.approval, sessionId: source.sessionId },
+        detail: `${facts.approvalNotCached}: the approved comment ${unit.approval} is not among the comments session ${source.sessionId} caches for ${formatIssueReferences(issues, ' or ')}; /flow status refreshes them` }
+    }
+    // why: a delegated record the coordinator or the mod posted after the red is no diagnosis, so it never stands in for the lost one.
+    const replacements = after.filter(comment => readRecordKind(comment.body ?? '') === undefined)
+    const miss = { approval: unit.approval }
+    if (!replacements.length) return { done: false, need: 'reapprove', miss }
+    return { done: false, need: 'approval', fact: facts.waitingForReplacement, isWaitingApproval: true, command: `/flow approve ${findNewest(replacements).url}`, miss }
+  }
   if (!after.length) return { done: false, need: 'comment' }
   const approved = after.find(comment => comment.url === unit.approval)
-  if (!approved) {
-    const newest = after.reduce((latest, comment) => Date.parse(comment.createdAt) >= Date.parse(latest.createdAt) ? comment : latest)
-    return { done: false, need: 'approval', fact: facts.waitingForApproval, isWaitingApproval: true, command: `/flow approve ${newest.url}` }
-  }
+  if (!approved) return { done: false, need: 'approval', fact: facts.waitingForApproval, isWaitingApproval: true, command: `/flow approve ${findNewest(after).url}` }
   return { done: true, approvedAt: Date.parse(approved.createdAt) }
+}
+
+/**
+ * Finds the newest of some comments, the later one on a tie.
+ * @param comments - The comments, at least one.
+ * @returns The newest.
+ */
+function findNewest(comments: IssueComment[]): IssueComment {
+  return comments.reduce((latest, comment) => Date.parse(comment.createdAt) >= Date.parse(latest.createdAt) ? comment : latest)
 }
 
 /**

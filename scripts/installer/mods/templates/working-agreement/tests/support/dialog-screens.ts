@@ -28,6 +28,7 @@ export const dialogScreens: Record<string, string[]> = {
     '   optionally your shell history.', '', '   ❯ 1. Yes', '     2. Not now', '     3. Don\'t show again'],
   'usage-limit': ['   You\'ve hit your limit · resets 6pm', '', '   ❯ 1. Stop and wait for limit to reset', '     2. Upgrade your plan'],
   'effort-nudge': ['   Switch your default effort to medium?', '', '   ❯ 1. Yes, use medium effort by default', '     2. No, keep high'],
+  'permission-prompt': ['   Bash command', '   gh run watch 123', '', '   Do you want to proceed?', '   ❯ 1. Yes', '     2. No', '', '   Esc to cancel · Tab to amend'],
 }
 
 /** A selection dialog the catalogue does not know. */
@@ -35,6 +36,51 @@ export const unknownDialog = ['   Pick a colour for the session', '', '   ❯ 1.
 
 /** A unit at its prompt with no dialog: the prompt box and status rows, across the whole screen. */
 export const noDialog = ['─'.repeat(leftWidth + 40), '❯ ', '─'.repeat(leftWidth + 40), '  ⏵⏵ auto mode on (shift+tab to cycle)']
+
+/** The permission prompt a unit's pane showed live, its rows verbatim as the dialog identification received them. */
+export const permissionPrompt = [
+  ' Bash command',
+  ' Build tip and base scratch copies with the new tests',
+  '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+  ' │ S=/tmp/claude-0/-workspace--worktrees-devcontainer-git-starter-fix-86',
+  ' │ 0-tell-a-failed-git-common-dir-read-from-a/716a8009-f1cd-4e54-9392-39',
+  ' │ a665e573bf/scratchpad',
+  ' │ T=public/scripts/installer/mods/templates/working-agreement/tests',
+  ' │ for n in tip:19b2fba1 base:ac843d8e; do d=$S/${n%%:*}; rm -rf $d;',
+  ' │ mkdir -p $d; git archive ${n##*:} | tar -x -C $d; ln -s',
+  ' │ $PWD/public/scripts/installer/node_modules',
+  ' │ $d/public/scripts/installer/node_modules; done',
+  ' │ for f in features/root-read-grants.test.ts ui/unreadable-rows.test.ts',
+  ' │ ui/run-log.test.ts features/delegated-step.test.ts',
+  ' │ domain/tool-call.test.ts domain/records.test.ts; do cp $T/$f',
+  ' │ $S/tip/$T/$f; cp $T/$f $S/base/$T/$f; done',
+  ' │ ls $S/base/$T/support | head -3; git diff --stat ac843d8e --',
+  ' │ $T/support | tail -1',
+  '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+  ' │ Dangerous rm operation on possibly-empty variable path: $d in `rm -rf',
+  ' │ $d` (use a literal path: $d is set in this command from $S/${n%%:*},',
+  ' │ which is the filesystem root when the variable in it is empty)',
+  ' ⚠ Claude Code will automatically block this request in 0:22, to avoid',
+  ' holding up an unattended session',
+  ' Do you want to proceed?',
+  ' ❯ 1. Yes',
+  '   2. No',
+  ' ↑ 1 more line',
+  ' Esc to cancel · Tab to amend',
+]
+
+/** A permission prompt whose long title wraps onto a second row. */
+export const wrappedPermissionPrompt = [
+  ' Edit file',
+  ' public/scripts/installer/mods/templates/working-agreement/hooks/core/liveness.ts',
+  ' Do you want to make this edit to',
+  ' public/scripts/installer/mods/templates/working-agreement/hooks/core/liveness.ts?',
+  ' ❯ 1. Yes',
+  '   2. Yes, allow all edits during this session (shift+tab)',
+  '   3. No, and tell Claude what to do differently (esc)',
+  '',
+  ' Esc to cancel',
+]
 
 /**
  * Draws a screen as the fullscreen renderer shows it with the Flow pane docked: the transcript rows padded to the left column's width, the

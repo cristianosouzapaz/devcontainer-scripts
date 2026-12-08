@@ -1,4 +1,4 @@
-import type { Next } from 'claude-code'
+import type { HookStream, Next, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
 
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { handleSessionStart } from '../../hooks/handlers/session'
@@ -6,6 +6,7 @@ import { renewModuleState, replaceModuleState } from '../../hooks/lib/module-sta
 import type { ModuleSnapshot } from '../../hooks/lib/module-state'
 import { buildStat, createTestPort, root } from './world'
 import type { World } from './world'
+import { checkOwnPrompt } from './prompt-invariant'
 
 /**
  * The mod's modules as this test file loaded them, driven by direct dispatch: the engine kit can neither reload a plugin nor reach the
@@ -19,8 +20,7 @@ import type { World } from './world'
  * One module instance stands for both loads, and the plugin test runtime offers no async context to tell their continuations apart, so a
  * continuation the replaced load started before a reload reads the new load's memory when it resumes; `asOldModule` models only work
  * the replaced load starts after it. The mod's code therefore names its load before its first await and changes load memory only while
- * that load still runs, which the engine makes true anyway; what a replaced load may still change in the process state, its receipts,
- * the schedule explorer checks on the state itself.
+ * that load still runs, which the engine makes true anyway.
  */
 export interface ModuleHarness {
   port: EnginePort
@@ -36,20 +36,8 @@ export interface ModuleHarness {
   pid: number
   /** How many turns the harness started and the last one's id, as the engine gives each turn an id of its own. */
   turns: { count: number; last: string }
-}
-
-/** The faults a harness host injects: which reads and writes fail, whether a write first runs on a stale value, and a wait before it. */
-export interface FaultPlan {
-  /** Fails a process-state write, before it lands, when it would write this state over that one. */
-  failWrite?: (next: unknown, current: unknown) => boolean
-  /** Lets a process-state write land and then answers it with a failure, as an answer lost on the way, when it would write this state over that one. */
-  loseWrite?: (next: unknown, current: unknown) => boolean
-  /** Fails a file read of this path. */
-  failRead?: (path: string) => boolean
-  /** Runs each change first on the value as it stood before the dispatch's last write, as a missed compare-and-set does, then on the current one. */
-  staleRuns?: boolean
-  /** Waits before a process-state write lands, given the state it would write. */
-  beforeWrite?: (next: unknown, current: unknown) => Promise<void>
+  /** Ends each process the loaded module spawned and has not left, as the engine kills a module's children when it unloads it. */
+  spawns: Set<() => void>
 }
 
 /** The first pid the harness's process runs as. */
@@ -63,16 +51,22 @@ const firstPid = 300
  */
 export function createModuleHarness(world: World, overrides: Partial<EnginePort> = {}): ModuleHarness {
   const held: { tick: () => Promise<void> } = { tick: async () => {} }
+  const spawns = new Set<() => void>()
+  const direct = createTestPort(world)
   const port: EnginePort = {
-    ...createTestPort(world),
+    ...direct,
+    processes: { ...direct.processes, spawn: request => killable(direct.processes.spawn(request), spawns) },
     // why: a reload cancels the old module's timers, so each session start's tick replaces the one before.
     repeat: (_delayMs, work) => { held.tick = work },
-    submitPrompt: async text => { world.prompts.push(text) },
+    submitPrompt: async text => {
+      checkOwnPrompt(text)
+      world.prompts.push(text)
+    },
     runSlashCommand: async command => { world.commands.push(command) },
     ...overrides,
   }
   const harness: ModuleHarness = {
-    port, world, pid: firstPid, oldState: [], turns: { count: 0, last: 't1' },
+    port, world, pid: firstPid, oldState: [], turns: { count: 0, last: 't1' }, spawns,
     tick: async () => { await held.tick(); await world.clock.settle() },
     asOldModule: async work => {
       if (!harness.oldState.length) throw new Error('no module was replaced: reload it first')
@@ -111,6 +105,36 @@ export async function reloadModule(harness: ModuleHarness): Promise<void> {
 }
 
 /**
+ * Unloads the mod and loads it again, as a change to a plugin file does: every process the old module spawned ends by SIGTERM, then the
+ * module reloads as reloadModule does. The old module's continuations still resume, on the new module's memory, as reloadModule says.
+ * @param harness - The direct-dispatch harness.
+ * @returns Once the new module's start settled.
+ */
+export async function unloadModule(harness: ModuleHarness): Promise<void> {
+  for (const end of harness.spawns) end()
+  harness.spawns.clear()
+  await reloadModule(harness)
+}
+
+/**
+ * Wraps a spawned stream so an unload can end it: its next pull then answers that the process ended by SIGTERM.
+ * @param stream - The spawned stream.
+ * @param spawns - The harness's live spawns, which the wrapper joins.
+ * @returns The stream as the module reads it.
+ */
+function killable(stream: HookStream<ProcessSpawnChunk, ProcessSpawnResult>, spawns: Set<() => void>): HookStream<ProcessSpawnChunk, ProcessSpawnResult> {
+  const killed: { resolve: (result: IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>) => void } = { resolve: () => {} }
+  const kill = new Promise<IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>>(resolve => { killed.resolve = resolve })
+  const ended: ProcessSpawnResult = { code: null, signal: 'SIGTERM' }
+  const end = (): void => {
+    killed.resolve({ done: true, value: ended })
+    void stream.return(ended)
+  }
+  spawns.add(end)
+  return { ...stream, next: () => Promise.race([stream.next(), kill]), [Symbol.asyncIterator]() { return this } } as unknown as HookStream<ProcessSpawnChunk, ProcessSpawnResult>
+}
+
+/**
  * Starts the mod in a new process, as a crash, a resume or a first start does: a new pid and start time, module memory empty, and none
  * of the process state the host held. The session record the host held is kept: a new process reloads it from its disk mirror
  * (initializeSession), which this world does not keep in step with its held store, so emptying it would lose the unit's record rather
@@ -127,10 +151,11 @@ export async function newProcess(harness: ModuleHarness): Promise<void> {
 }
 
 /**
- * Serves this process's /proc stat line, whose pid and start time name the process.
+ * Makes the engine run as this process and serves its /proc/self stat line, whose pid and start time name the process.
  * @param harness - The direct-dispatch harness.
  */
 function seedOwnStat(harness: ModuleHarness): void {
+  harness.world.ownPid.value = harness.pid
   harness.world.files.set('/proc/self/stat', buildStat(harness.pid, String(harness.pid * 10)))
 }
 
@@ -141,64 +166,4 @@ function seedOwnStat(harness: ModuleHarness): void {
  */
 async function answerStart(event: { cwd: string }): Promise<{ cwd: string }> {
   return { cwd: event.cwd }
-}
-
-/**
- * Builds the port of one engine dispatch over the harness's: every process-state read gives the moment the dispatch first saw, moved
- * only by its own writes, as `$.state.get` reads one moment per dispatch; a compare-and-set runs its change first on that moment and,
- * when the host moved on meanwhile, misses and runs it again on the current value, as `update` retries a missed `ifVersion` write.
- * @param harness - The direct-dispatch harness.
- * @returns The dispatch's port.
- */
-export function createDispatchPort(harness: ModuleHarness): EnginePort {
-  const base = harness.port
-  const moment: { held?: { value: unknown } } = {}
-  return {
-    ...base,
-    readProcessState: async () => {
-      moment.held ??= { value: await base.readProcessState() }
-      return moment.held.value
-    },
-    updateProcessState: async change => {
-      const seen = moment.held ? moment.held.value : await base.readProcessState()
-      // why: a change run on a moment the host moved past is a missed write, whose outcome the retry on the current value replaces.
-      if (JSON.stringify(seen) !== JSON.stringify(await base.readProcessState())) change(seen)
-      const written = await base.updateProcessState(change)
-      moment.held = { value: written }
-      return written
-    },
-  }
-}
-
-/**
- * Builds a harness over a host that injects a fault plan into its process-state writes and file reads, so a race or a fault is stated
- * once in the test rather than written as an override of its own.
- * @param world - The test world.
- * @param plan - The faults.
- * @param overrides - Engine calls the test replaces besides.
- * @returns The harness.
- */
-export function faultyHost(world: World, plan: FaultPlan, overrides: Partial<EnginePort> = {}): ModuleHarness {
-  const base = createModuleHarness(world).port
-  const previous: { value: unknown } = { value: undefined }
-  return createModuleHarness(world, {
-    updateProcessState: async change => {
-      const current = world.processState.value
-      // why: a change run on a value the host moved past is a missed write, whose outcome the retry on the current value replaces.
-      if (plan.staleRuns && previous.value !== undefined) change(JSON.parse(JSON.stringify(previous.value)) as never)
-      const next = change((current === undefined ? undefined : JSON.parse(JSON.stringify(current))) as never)
-      await plan.beforeWrite?.(next, current)
-      if (plan.failWrite?.(next, world.processState.value)) throw new Error('host busy')
-      previous.value = world.processState.value
-      const isLost = plan.loseWrite?.(next, world.processState.value) ?? false
-      const written = await base.updateProcessState(change)
-      if (isLost) throw new Error('no answer')
-      return written
-    },
-    files: { ...world.boundaries.files, read: async path => {
-      if (plan.failRead?.(path)) throw new Error(`EIO: i/o error, read '${path}'`)
-      return world.boundaries.files.read(path)
-    } },
-    ...overrides,
-  })
 }

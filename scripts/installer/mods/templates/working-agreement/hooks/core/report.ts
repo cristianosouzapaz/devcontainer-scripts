@@ -1,7 +1,7 @@
 import { listDecisions } from '../domain/delegated-decision'
 import { describeSigning } from '../domain/delegated-commits'
 import { describeEmptyScope } from '../domain/delegation'
-import type { DelegatedCommit } from '../domain/delegated-commits'
+import { formatIdentity } from '../domain/records'
 import { facts } from '../domain/facts'
 import { isUnitFinished } from '../domain/step-states'
 import { readGitOutput, runGit } from '../lib/git'
@@ -9,16 +9,18 @@ import type { ProcessPort } from '../lib/process'
 import { keyedLine } from '../ui/status-text'
 import type { KeyLabel } from '../ui/theme'
 import { bestEffort } from './best-effort'
-import { readNotices } from './coordinator-notice'
-import { composeSigningReturn, readDelegatedCommits } from './delegated-commits'
+import { readNotices, readSentToolsNotice } from './coordinator-notice'
+import { readDelegatedCommits, readSigning } from './delegated-commits'
+import type { DelegatedRecords } from './delegated-commits'
 import { readOwnScope } from './delegation'
 import type { EnginePort } from './engine-port'
 import { readMarkedComments } from '../lib/github'
 import { locatePosition } from './position'
-import { readDeclaration, readSessionMirrors } from './record-store'
-import { readArchives } from './retire'
-import { describeLevel, readSpawnStart } from './spawn'
-import type { SessionMirror } from './record-store'
+import { readDeclaration } from './record-declarations'
+import { readArchives } from './retire-archives'
+import { describeLevel, readSpawnOrigin } from './unit-level'
+import { readUnitSession } from './spawn-record'
+import { matchRead } from '../lib/read'
 
 const unknown = 'unknown'
 
@@ -27,34 +29,42 @@ const unknown = 'unknown'
  * and each retired unit with its restore command.
  * @param port - The engine calls.
  * @param issue - The issue.
- * @param commits - Every delegated-commit record, or null when they are unreadable.
- * @param mirrors - Every session mirror, or null when they are unreadable.
+ * @param commits - The delegated-commit records with the unreadable files, or null when they could not be listed.
  * @returns The issue's lines; a fact that cannot be read shows as unknown.
  */
-async function reportIssue(port: EnginePort, issue: number, commits: DelegatedCommit[] | null, mirrors: SessionMirror[] | null): Promise<string[]> {
-  const record = mirrors?.filter(mirror => mirror.session.unit?.issues.includes(issue))
-    .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0]?.session
+async function reportIssue(port: EnginePort, issue: number, commits: DelegatedRecords | null): Promise<string[]> {
+  // why: a finished unit still reports, so the spawned session is read whatever its liveness, and whatever unit it declares, so a broken binding is named.
+  const read = await bestEffort(port, 'report unit', () => readUnitSession(port, issue, { isAnyUnit: true }), null)
+  const record = read?.isOk && read.value.unit.issues.includes(issue) ? read.value : undefined
+  const broken = read?.isOk && !record
+    ? `${unknown} (#${issue}'s spawned unit session ${read.value.sessionId} declares ${formatIdentity(read.value.unit)}: does not include requested issue #${issue})` : null
+  // why: only a session read as no unit at all reports none; a broken binding's facts are unknown.
+  const resolved = read && !broken
   const unit = record?.unit
   const declaration = unit ? await bestEffort(port, 'report declaration', () => readDeclaration(port, unit), null) : null
   const position = record && unit && declaration
     ? await bestEffort(port, 'report position', () => locatePosition(port, { ...record, flow: declaration.flow, issues: unit.issues }, true), null) : null
-  const step = !mirrors ? unknown : !unit ? 'no unit' : !position ? unknown : position.current?.step.label ?? (isUnitFinished(position) ? 'finished' : unknown)
-  const shas = unit && commits ? commits.filter(entry => entry.branch === unit.branch).map(entry => entry.sha.slice(0, 7)) : null
+  const step = broken ?? (!resolved ? unknown : !unit ? 'no unit' : !position ? unknown : position.current?.step.label ?? (isUnitFinished(position) ? 'finished' : unknown))
+  const shas = unit && commits ? commits.records.filter(entry => entry.branch === unit.branch).map(entry => entry.sha.slice(0, 7)) : null
   const parent = position?.unit.baseBranch
-  const merge = !unit ? 'none' : !position ? unknown : !parent ? 'none' : await describeMerge(port.processes, unit.branch, parent)
+  const merge = !unit ? resolved ? 'none' : unknown : !position ? unknown : !parent ? 'none' : await describeMerge(port.processes, unit.branch, parent)
   const comments = await readMarkedComments(port.processes, issue)
   const decisions = comments.isOk ? listDecisions(comments.value) : null
-  const notices = unit ? await bestEffort(port, 'report notices', async () => (await readNotices(port, unit.branch))?.sent ?? [], null) : []
+  // why: a unit's tools notice is kept by its mail address, which a unit has before it declares a branch, so it is listed with or without one.
+  const notices = unit || read ? await bestEffort(port, 'report notices', async () => [...unit ? (await readNotices(port, unit.branch))?.sent ?? [] : [],
+    ...await readSentToolsNotice(port, issue)], null) : null
   const archives = await bestEffort(port, 'report retirements', () => readArchives(port, issue), null)
-  const level = await bestEffort(port, 'report level', async () => (await readSpawnStart(port, [issue]))?.level, null)
+  // read site: report.reportIssue
+  const level = await bestEffort(port, 'report level', async () => matchRead(await readSpawnOrigin(port, [issue]), { found: start => describeLevel(start.level),
+    absent: () => undefined, unreadable: failure => `${unknown} (${failure.check})` }), unknown)
   return [
     `#${issue}${unit ? ` · ${unit.branch}` : ''}`,
     keyedLine('Step', step),
-    ...level === undefined ? [] : [keyedLine('Level', level ? describeLevel(level) : unknown)],
-    keyedLine('Verify', position ? position.verify.fact || facts.verifyNotRun : !unit && mirrors ? 'none' : unknown),
-    keyedLine('Commits', !unit ? 'none' : !shas ? unknown : shas.join(' ') || 'none'),
+    ...level === undefined ? [] : [keyedLine('Level', level)],
+    keyedLine('Verify', position ? position.verify.fact || facts.verifyNotRun : !unit && resolved ? 'none' : unknown),
+    keyedLine('Commits', !unit ? resolved ? 'none' : unknown : !shas ? unknown : `${shas.join(' ') || 'none'}${commits?.unreadable.length ? ` · ${commits.unreadable.length} record(s) unreadable, see Signing` : ''}`),
     keyedLine('Merge', merge),
-    ...listRows('Decision', decisions, entry => `${entry.cost} · ${entry.question} · ${entry.url}`),
+    ...listRows('Decision', decisions, entry => `${entry.cost} · ${entry.isRoutine ? 'routine' : entry.isOpen ? 'required, open' : 'required'} · ${entry.question} · ${entry.url}`),
     ...listRows('Notice', notices, text => text),
     ...archives ? archives.map(archive => keyedLine('Retired', `${archive.ref} · resume: ${archive.restore}${archive.reclaim ? ` · reclaim: ${archive.reclaim}` : ''}`)) : [keyedLine('Retired', unknown)],
   ]
@@ -101,12 +111,12 @@ function listRows<T>(key: KeyLabel, values: T[] | null, render: (value: T) => st
  */
 export async function composeReport(port: EnginePort): Promise<string> {
   const scope = await bestEffort(port, 'report scope', () => readOwnScope(port), undefined)
-  const commits = await bestEffort(port, 'report commits', () => readDelegatedCommits(port), null)
-  const mirrors = await bestEffort(port, 'report mirrors', () => readSessionMirrors(port), null)
+  // read site: report.composeReport
+  const read = await bestEffort(port, 'report commits', () => readDelegatedCommits(port), null)
+  const commits = read?.kind === 'found' ? read.value : null
   const issues = scope === undefined ? null : [...scope?.issues ?? []].sort((a, b) => a - b)
   const sections = issues === null ? [`Delegated issues: ${unknown}`] : issues.length
-    ? await Promise.all(issues.map(async issue => (await reportIssue(port, issue, commits, mirrors)).join('\n')))
+    ? await Promise.all(issues.map(async issue => (await reportIssue(port, issue, commits)).join('\n')))
     : [describeEmptyScope(scope)]
-  const signing = await bestEffort(port, 'signing plan', () => composeSigningReturn(port), undefined)
-  return `${sections.join('\n\n')}${signing === undefined ? `\n\nSigning: ${unknown}` : describeSigning(signing)}`
+  return `${sections.join('\n\n')}${describeSigning(await readSigning(port))}`
 }

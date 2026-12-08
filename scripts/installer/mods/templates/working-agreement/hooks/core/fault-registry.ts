@@ -1,14 +1,19 @@
+import type { FlowRow } from '../../types'
+import { toFlowRow } from '../domain/rows'
 import { sessionMemory } from './session-memory'
 
-/** The row a fault is shown on, on the pane and in `/flow status`. */
-export type FaultRow = 'Mail' | 'Process' | 'Tools'
-
-/** A fault this load holds: the row it is shown on, its words, and the cause its callers read. */
-export interface FaultEntry { row: FaultRow; text: string; cause: string }
+/** The row kinds a fault is shown as, on the pane and in `/flow status`. */
+type FaultKind = 'tools-failed' | 'tools-late' | 'process-read' | 'process-write' | 'process-unknown' | 'publish-fault' | 'mail-fault' | 'wake-off' | 'wake-unknown' | 'delegation-fault' | 'name-fault' | 'host-fault'
 
 /**
- * Holds a fault of this load under its key until it resolves: a newer fault of the same key replaces it. Unlike a start notice, which
- * stays until a render of the Flow view showed it, a fault clears as soon as the operation it is about succeeds again, since it then no longer holds.
+ * A fault this load holds: the row kind it is shown as, recorded where it is raised since one fault key can mean two severities, its
+ * words, and the cause its callers read.
+ */
+export interface FaultEntry { kind: FaultKind; text: string; cause: string }
+
+/**
+ * Holds a fault of this load under its key until it resolves: a newer fault of the same key replaces it. A fault clears as soon as the
+ * operation it is about succeeds again, since it then no longer holds.
  * @param key - The fault, such as `process-write` or `publish:<file>`.
  * @param entry - Its row, words and cause.
  */
@@ -34,19 +39,28 @@ export function readFault(key: string): string | null {
 }
 
 /**
- * Lists the keys of the faults this load holds under a prefix.
- * @param prefix - The prefix, such as `publish:`.
- * @returns The keys, oldest first.
+ * Reads the row kind of a fault this load holds, which tells a failure from a wait for its outcome.
+ * @param key - The fault.
+ * @returns Its kind, or null while none holds.
  */
-export function listFaults(prefix: string): string[] {
-  return [...sessionMemory.faults.keys()].filter(key => key.startsWith(prefix))
+export function readFaultKind(key: string): FaultEntry['kind'] | null {
+  return sessionMemory.faults.get(key)?.kind ?? null
 }
 
 /**
  * Words the faults this load holds as the pane and `/flow status` show them, in the order of the prefixes given.
  * @param prefixes - The keys or key prefixes to show, in order.
- * @returns Each fault's row and words.
+ * @returns Each fault's row.
  */
-export function describeFaultRows(prefixes: readonly string[]): { row: FaultRow; text: string }[] {
-  return prefixes.flatMap(prefix => [...sessionMemory.faults].filter(([key]) => key.startsWith(prefix)).map(([, entry]) => ({ row: entry.row, text: entry.text })))
+export function describeFaultRows(prefixes: readonly string[]): FlowRow[] {
+  return prefixes.flatMap(prefix => [...sessionMemory.faults].filter(([key]) => key.startsWith(prefix)).map(([, entry]) => toFaultRow(entry)))
+}
+
+/**
+ * Publishes a fault as its kind's row.
+ * @param entry - The fault.
+ * @returns The row.
+ */
+function toFaultRow(entry: FaultEntry): FlowRow {
+  return toFlowRow({ kind: entry.kind, value: entry.text })
 }

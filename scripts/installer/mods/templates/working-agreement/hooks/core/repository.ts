@@ -1,28 +1,32 @@
-import { captureContentTree, readGitState, readRoot } from '../lib/git'
+import { captureContentTree, readGitState, readRoot, rootFailure } from '../lib/git'
 import type { GitState } from '../lib/git'
+import type { Read } from '../lib/read'
 import { fail, unwrapOr } from '../lib/result'
+import { describeReadFailure } from '../domain/read-direction'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { readCommonDir, temporaryPath, recordsPath } from './record-store'
+import { originalPort } from './read-port'
+import { temporaryPath } from './record-store'
+import { readCommonDir, recordsPath } from './record-paths'
 
 /**
  * Reads the repository root.
- *
  * @param port - The engine calls.
- * @returns The root, or null outside a repository.
+ * @returns The root; absent outside a repository; unreadable when git and the discovery walk cannot tell.
  */
-export async function readRepositoryRoot(port: EnginePort): Promise<string | null> {
-  const root = await readRoot(port.processes)
-  return unwrapOr(root, null)
+export async function readRepositoryRoot(port: EnginePort): Promise<Read<string>> {
+  const root = await readRoot(port.processes, await port.readPluginRoot())
+  return !root.isOk ? { kind: 'unreadable', failure: rootFailure(root.error) } : root.value === null ? { kind: 'absent' } : { kind: 'found', value: root.value }
 }
 
 /**
  * Reads the working tree's git state.
- *
  * @param port - The engine calls.
- * @returns The state, or null outside a repository or when git cannot tell.
+ * @returns The state; absent outside a repository; unreadable with the first field read that failed and its check.
  */
-export const readGit = async (port: EnginePort): Promise<GitState | null> => unwrapOr(await readGitState(port.processes), null)
+export async function readGit(port: EnginePort): Promise<Read<GitState>> {
+  return readGitState(port.processes, await port.readPluginRoot())
+}
 
 /**
  * Reads the key that identifies the working tree's content.
@@ -38,12 +42,17 @@ export async function readWorkingTreeKey(port: EnginePort, root?: string): Promi
 /**
  * Reads the key that identifies the working tree's content, naming why it could not be read.
  *
- * @param port - The engine calls.
+ * @param shared - The engine calls; a sharing port is read through its unshared port.
  * @param root - The worktree root; the chat checkout when omitted.
  * @returns The key, or the error of the step that failed.
  */
-export async function readWorkingTree(port: EnginePort, root?: string): Promise<Result<string>> {
-  const common = await readCommonDir(port)
-  if (!common) return fail('the repository metadata cannot be located')
+export async function readWorkingTree(shared: EnginePort, root?: string): Promise<Result<string>> {
+  // why: a capture writes a temporary index, so it never runs through a port that reuses reads.
+  const port = originalPort(shared)
+  const read = await readCommonDir(port)
+  // read site: repository.readWorkingTree
+  if (read.kind === 'unreadable') return fail(describeReadFailure(read.failure))
+  if (read.kind === 'absent') return fail('the repository metadata cannot be located')
+  const common = read.value
   return captureContentTree(port.processes, root ?? await port.readCwd(), await temporaryPath(port, recordsPath(common, 's')))
 }

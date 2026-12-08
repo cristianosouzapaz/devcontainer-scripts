@@ -6,6 +6,7 @@ import { drawFooter, drawHeader, drawIssueList, drawLabelRows, drawMetaRows, dra
 import type { PaneElements } from './pane-sections'
 import { keyWidth, panePadding, sectionGap } from './theme'
 import { drawLiveRun } from './run-log'
+import { isReviewable } from '../domain/rows'
 
 /** What the pane's buttons do. */
 interface PaneActions {
@@ -15,6 +16,7 @@ interface PaneActions {
   dismissViolations: () => void
   copyMerge: (surface: RenderSurface) => void
   openRunLog: () => void
+  openProgress: () => void
 }
 
 /** The body's width and height, in characters. */
@@ -38,7 +40,7 @@ export function renderFlowPane(elements: PaneElements, view: FlowView | null, ru
   const fill = { width: layout.columns, minHeight: layout.rows, paddingX: panePadding.x, paddingTop: panePadding.top }
   if (!view) return <Box {...fill}><Text color="inactive">No flow declared.</Text></Box>
   const labelRows = layoutLabelRows(view.labels, measureLabelWidth(layout.columns))
-  const notes = [...view.notes, ...(view.violations ?? []).map(note => ({ key: note.tone === 'warn' ? 'Unchecked' : 'Violation', value: note.text, tone: note.tone }))]
+  const notes = [...view.notes, ...view.violations ?? []]
   const sections = [
     drawHeader(elements, { flow: view.flow, progress: view.progress, columns: layout.columns }),
     (view.pending || view.issues.length > 0) && drawIssueList(elements, { pending: view.pending, issues: view.issues, openFailure: view.openFailure, openIssue: actions.openIssue }),
@@ -48,9 +50,10 @@ export function renderFlowPane(elements: PaneElements, view: FlowView | null, ru
     run && drawLiveRun(elements, run),
     notes.length > 0 && <Box flexDirection="column">
       {drawNotes(elements, { rows: notes, columns: layout.columns, mergeCopy: view.mergeCopy, copyMerge: actions.copyMerge })}
-      {(view.violations?.length ?? 0) > 0 && <Box marginTop={1} paddingLeft={keyWidth}><Box flexShrink={0}><Button key="dismiss" label="dismiss" hotkey="d" onPress={actions.dismissViolations} /></Box></Box>}
+      {notes.some(note => isReviewable(note.kind)) && <Box marginTop={1} paddingLeft={keyWidth}><Box flexShrink={0}><Button key="dismiss" label="dismiss" hotkey="d" onPress={actions.dismissViolations} /></Box></Box>}
     </Box>,
-    (view.footer || view.hasRunLog) && drawFooter(elements, { footer: view.footer, hasRunLog: view.hasRunLog, openRunLog: actions.openRunLog, columns: layout.columns, startHandoff: actions.startHandoff, startNewSession: actions.startNewSession }),
+    (view.footer || view.hasRunLog || view.hasProgress) && drawFooter(elements, { footer: view.footer, hasRunLog: view.hasRunLog, openRunLog: actions.openRunLog,
+      hasProgress: view.hasProgress, openProgress: actions.openProgress, columns: layout.columns, startHandoff: actions.startHandoff, startNewSession: actions.startNewSession }),
   ].filter(section => !!section)
   return <Box flexDirection="column" gap={sectionGap} {...fill}>{sections}</Box>
 }

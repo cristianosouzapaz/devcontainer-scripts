@@ -95,6 +95,22 @@ for (const [failure, text, options] of [
   })
 }
 
+// contract: a startup mirror whose cached issue info no longer validates seeds the rest of the record, and that info is read again from GitHub and stored valid
+test('a startup mirror with invalid cached sub-issue rows seeds, and the rows are read again from GitHub', async ($, on) => {
+  const identity = { branch: 'feat', issues: [1] }
+  const world = createWorld(on, { branch: 'feat' }, { isStateAbsent: true, issueLabels: { 1: ['ready-for-agent'] },
+    subIssues: { 1: [{ number: 9, state: 'open', labels: ['ready-for-agent'] }] } })
+  await world.ready
+  const stale = { title: 'feat', labels: ['ready-for-agent'], subIssues: [{ state: 'open', labels: ['ready-for-agent'] }] }
+  world.files.set(`${records}/s/sid.json`, JSON.stringify({ ...buildSavedSession(), gh: 'connected', blocked: { edits: 4 }, unit: identity,
+    units: [{ identity, skills: ['to-spec'], verifyRuns: [], runs: [] }], info: { 1: stale } }))
+  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  await world.clock.advance(tickMs)
+  expect(await readCurrentStep($)).toBe('Code')
+  expect(world.sessions.get('sid')?.blocked.edits).toBe(4)
+  expect(world.sessions.get('sid')?.info[1]).toEqual(expect.objectContaining({ subIssues: [expect.objectContaining({ number: 9, state: 'open', labels: ['ready-for-agent'] })] }))
+})
+
 test('a config approval whose read rejects is unreadable, never a wait for the approval', async ($, on) => {
   const options = verified()
   createWorld(on, { ...checkout }, options)

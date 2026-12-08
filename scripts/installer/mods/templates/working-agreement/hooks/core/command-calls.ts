@@ -1,9 +1,12 @@
 import type { HookFailure } from 'claude-code'
 import type { EnginePort } from './engine-port'
-import type { RunRequest } from './run-command'
+import type { RunRequest, StartFact } from './run-command'
+import { maxStartFact } from './run-command'
 import type { RecordOutcome, ToolRunResult } from './tool-run'
 import { abortCall, callKey, describeMirrorFailure, findRecordedRun } from './tool-run'
 import { describeUnfinished } from './run-view'
+import { RetainedHoldError, describeRetainedHold } from './host-lock'
+import { describeReadFailure } from '../domain/read-direction'
 import { describeHookError, markForAgent } from '../domain/messages'
 import { formatErrorLine } from '../lib/result'
 import { moduleState } from '../lib/module-state'
@@ -16,11 +19,11 @@ export interface CallRef { key: string; isOwnerKnown: boolean }
 
 /** What a call's dispatch tells its ledger entry, each as it observes it. */
 export interface CallFacts {
-  /** The call asked for a Verify-queue turn. */
+  /** The call joined the Verify queue: its lock holder printed its first queue line. */
   queued: () => void
-  /** A command of the call is starting: the listeners it runs with record its start, an unconfirmed start and a failed group kill. */
-  command: (log: string) => Pick<RunRequest, 'onStarted' | 'onStartUnconfirmed' | 'onKillFailed'>
-  /** The command the call asked to start has ended, after its spawn or with none, as a request already stopped has. */
+  /** A command of the call, the index-th of count, is starting: the listeners it runs with record its start, an unconfirmed start and a failed group kill. */
+  command: (log: string, index: number, count: number) => Pick<RunRequest, 'onStarted' | 'onStartUnconfirmed' | 'onKillFailed'>
+  /** The command the call asked to start has ended: spawned, or not, as a request already stopped, a spawn that could not start and an ended stream with no start token have not. */
   commandEnded: (isSpawned: boolean) => void
   /** The call's record write started under this run id. */
   recording: (runId: string) => void
@@ -34,9 +37,12 @@ export interface CallFailure { kind: 'timeout' | 'dropped' | 'throw'; cause: str
 /** What a call's record write is known to have done: not started, started and not resolved, or resolved. */
 type RecordFact = { kind: 'none' } | { kind: 'pending'; runId: string } | { kind: 'resolved'; outcome: RecordOutcome }
 /** How a call's dispatch settled: with its own answer, or by a throw. */
-type Settled = { kind: 'answer'; text: string } | { kind: 'thrown'; error: string }
-/** Where a call's command stands: none started yet, starting, running once its wrapper said so, or ended. */
-type CommandStage = 'none' | 'starting' | 'running' | 'ended'
+type Settled = { kind: 'answer'; text: string } | { kind: 'thrown'; error: string; retained?: string }
+/** Where a call's command stands: none requested yet, starting, running once its wrapper said so, ended, or the requested one did not start. */
+type CommandStage = 'none' | 'starting' | 'running' | 'ended' | 'not started'
+
+/** A command of a call: the log it writes, its zero-based index and the call's command count. */
+interface CommandPlace { log: string; index: number; count: number }
 
 /** A stop requested of a call: when, once the clock read came back, and when a retry first saw it withdrawing without that time. */
 interface StopFact { at?: number; firstSeen?: number }
@@ -52,6 +58,14 @@ interface CallEntry {
   command: CommandStage
   /** The log of a command whose wrapper said it started, cited only from then on. */
   spawnedLog?: string
+  /** Whether a command started: the highest over the call's commands, raised to unknown while one is requested. */
+  start: StartFact
+  /** The start fact from before the command now requested, restored when that command did not start. */
+  startBefore: StartFact
+  /** The command requested last: its log, its place and the call's command count. */
+  current?: CommandPlace
+  /** The last command that ended after its spawn. */
+  ended?: CommandPlace
   startUnconfirmed?: string
   record: RecordFact
   stop?: StopFact
@@ -60,6 +74,11 @@ interface CallEntry {
   /** Whether a timeout or drop answer already answered the call while it was in flight, so its own answer reaches no one. */
   isAnswered: boolean
 }
+
+/** The fields of a tool call that name it. */
+interface CalledTool { tool: string; tool_use_id?: string }
+/** A command hook's answer, always an error. */
+interface HookAnswer { result: string; isError: true }
 
 /** How long a stopped call may withdraw before its retry is told that whether any of it still runs is unknown. */
 export const withdrawBoundMs = 30_000
@@ -74,7 +93,7 @@ const ledger = moduleState(() => ({ calls: new Map<string, CallEntry>() }))
  * @param event - The call.
  * @returns Its key, the tool use id or the tool's name when the engine gave none, and whether the key names this call alone.
  */
-export function callRef(event: { tool: string; tool_use_id?: string }): CallRef {
+export function callRef(event: CalledTool): CallRef {
   return { key: callKey(event), isOwnerKnown: Boolean(event.tool_use_id) }
 }
 
@@ -109,7 +128,7 @@ export async function withToolRun(port: EnginePort, tool: CommandTool, call: Cal
     return { result: describeBusy(tool, live, now) }
   }
   const key = entryKey(sid, call.key)
-  const entry: CallEntry = { tool, sid, call, task: Promise.resolve(), isQueued: false, command: 'none', record: { kind: 'none' }, isAnswered: false }
+  const entry: CallEntry = { tool, sid, call, task: Promise.resolve(), isQueued: false, command: 'none', start: 'none', startBefore: 'none', record: { kind: 'none' }, isAnswered: false }
   ledger.calls.set(key, entry)
   // why: the clock reads are not awaited, since a dropped hook's port may answer them late or never.
   void port.now().then(now => { entry.startedAt = now }, () => undefined)
@@ -123,25 +142,38 @@ export async function withToolRun(port: EnginePort, tool: CommandTool, call: Cal
   if (signal?.aborted) onAbort()
   const facts: CallFacts = {
     queued: () => { entry.isQueued = true },
-    command: log => {
+    command: (log, index, count) => {
       entry.command = 'starting'
+      entry.current = { log, index, count }
+      entry.startBefore = entry.start
+      entry.start = maxStartFact(entry.start, 'unknown')
       return {
-        onStarted: () => { entry.command = 'running'; entry.spawnedLog = log },
+        onStarted: () => { entry.command = 'running'; entry.spawnedLog = log; entry.start = 'started' },
         onStartUnconfirmed: detail => { entry.startUnconfirmed = detail },
         onKillFailed: error => { entry.killError = error },
       }
     },
-    commandEnded: isSpawned => { entry.command = isSpawned ? 'ended' : 'none' },
+    commandEnded: isSpawned => {
+      if (isSpawned) {
+        entry.ended = entry.current
+        entry.command = 'ended'
+        return
+      }
+      entry.start = entry.startBefore
+      // why: a command that did not start never lowers the stage of one that ended, nor sends the call back to the queue wait.
+      entry.command = entry.ended ? 'ended' : 'not started'
+    },
     recording: runId => { entry.record = { kind: 'pending', runId } },
     recorded: outcome => { entry.record = { kind: 'resolved', outcome } },
   }
   try {
-    const task = work(sid, facts).then((text): Settled => ({ kind: 'answer', text }), (error: unknown): Settled => ({ kind: 'thrown', error: formatErrorLine(error) }))
+    const task = work(sid, facts).then((text): Settled => ({ kind: 'answer', text }), (error: unknown): Settled => ({ kind: 'thrown', error: formatErrorLine(error),
+      ...error instanceof RetainedHoldError ? { retained: describeRetainedHold(error.retained) } : {} }))
     entry.task = task
     const settled = await task
-    // why: a write the throw left unresolved is read back by its run id, so the answer says what reached the session state.
-    if (entry.record.kind === 'pending') entry.record = { kind: 'resolved', outcome: await readWriteBack(port, entry.record.runId) }
-    entry.settled = settled
+    // why: a write the throw left unresolved is read back by its run id, so the answer says what reached the session state; the entry settles whatever the read-back does.
+    try { if (entry.record.kind === 'pending') entry.record = { kind: 'resolved', outcome: await readWriteBack(port, entry.record.runId) } }
+    finally { entry.settled = settled }
     for (const [other, held] of ledger.calls) {
       if (held.sid === sid && held.settled && (held !== entry || entry.isAnswered)) ledger.calls.delete(other)
     }
@@ -155,12 +187,12 @@ export async function withToolRun(port: EnginePort, tool: CommandTool, call: Cal
  * Reads back, by its run id, what a record write the dispatch's throw left unresolved reached.
  * @param port - The engine calls.
  * @param runId - The run's id.
- * @returns Written, not written, or unknown when the session state cannot be read.
+ * @returns Written, not written, or unknown, with its cause, when the session state cannot be read.
  */
 async function readWriteBack(port: EnginePort, runId: string): Promise<RecordOutcome> {
-  const isWritten = await findRecordedRun(port, runId)
-  if (isWritten === null) return { kind: 'unknown', error: 'its write did not finish, and the session state could not be read back' }
-  return isWritten ? { kind: 'written' } : { kind: 'failed', error: 'its write did not finish' }
+  const found = await findRecordedRun(port, runId)
+  if (found.kind === 'unreadable') return { kind: 'unknown', error: `its write did not finish, and ${describeReadFailure(found.failure)}` }
+  return found.kind === 'yes' ? { kind: 'written' } : { kind: 'failed', error: 'its write did not finish' }
 }
 
 /**
@@ -171,7 +203,7 @@ async function readWriteBack(port: EnginePort, runId: string): Promise<RecordOut
  * @param error - The hook's failure.
  * @returns The error result the agent reads.
  */
-export async function answerCommandHook(tool: 'run' | 'verify', readSid: () => Promise<string>, call: CallRef, error: HookFailure): Promise<{ result: string; isError: true }> {
+export async function answerCommandHook(tool: 'run' | 'verify', readSid: () => Promise<string>, call: CallRef, error: HookFailure): Promise<HookAnswer> {
   const sid = await readSid().then(value => value, () => null)
   const failure: CallFailure = error.kind === 'timeout'
     ? { kind: 'timeout', cause: `its hook ran past its time budget${error.message ? ` (${error.message})` : ''}` } : { kind: 'throw', cause: describeHookError(error) }
@@ -275,8 +307,19 @@ function describeStage(entry: CallEntry): string {
   if (entry.record.kind === 'resolved') return `finishing, ${describeRecord(entry.record)}`
   if (entry.command === 'running') return `running its command${log}`
   if (entry.command === 'starting') return entry.startUnconfirmed ? `starting its command, whose start could not be confirmed: ${entry.startUnconfirmed}` : 'starting its command'
-  if (entry.command === 'ended') return `checking its command's result${log}`
+  if (entry.command === 'ended') return describeEnded(entry)
+  if (entry.command === 'not started') return 'its command did not start'
   return entry.isQueued ? 'waiting in the Verify queue or for CI' : 'preparing'
+}
+
+/**
+ * Names what ended while a call's command stage is `ended`, with its log; of a multi-command call, which command it was.
+ * @param entry - The call.
+ * @returns The stage, such as `command 1 of 2 ended; checking its result (log: <log>)`.
+ */
+function describeEnded(entry: CallEntry): string {
+  const log = entry.spawnedLog ? ` (log: ${entry.spawnedLog})` : entry.ended ? ` (log, if it exists: ${entry.ended.log})` : ''
+  return entry.ended && entry.ended.count > 1 ? `command ${entry.ended.index + 1} of ${entry.ended.count} ended; checking its result${log}` : `checking its command's result${log}`
 }
 
 /**
@@ -286,7 +329,8 @@ function describeStage(entry: CallEntry): string {
  * @returns The answer.
  */
 function describeSettled(entry: CallEntry, settled: Settled): string {
-  return `${settled.kind === 'answer' ? settled.text : describeThrown(entry, settled.error)}${describeKill(entry)}`
+  const retained = settled.kind === 'thrown' && settled.retained ? `\n${settled.retained}` : ''
+  return `${settled.kind === 'answer' ? settled.text : describeThrown(entry, settled.error)}${describeKill(entry)}${retained}`
 }
 
 /**
@@ -298,12 +342,14 @@ function describeSettled(entry: CallEntry, settled: Settled): string {
  */
 function describeThrown(entry: CallEntry, error: string): string {
   const { tool } = entry
-  if (entry.startUnconfirmed && !entry.spawnedLog) return describeUnknown(tool, `the command's start could not be confirmed (${entry.startUnconfirmed}), and then ${error}`)
-  if (!entry.spawnedLog && entry.record.kind === 'none') {
+  if (entry.startUnconfirmed && entry.start !== 'started') return describeUnknown(tool, `the command's start could not be confirmed (${entry.startUnconfirmed}), and then ${error}`)
+  if (entry.start === 'none' && entry.record.kind === 'none') {
     return `${tool} could not run: ${error}; nothing of it ran${entry.isQueued ? '; it left the Verify queue' : ''}; no record written.`
   }
-  const after = entry.spawnedLog ? `after ${tool === 'Run' ? 'the command' : 'the commands'} started` : 'after it ran no command'
-  return `${tool} stopped: its dispatch failed, ${after}; ${describeRecord(entry.record)}. ${describeUnfinished(error, entry.spawnedLog)}`
+  const isUnknown = entry.start === 'unknown'
+  const after = entry.start === 'started' ? `after ${tool === 'Run' ? 'the command' : 'the commands'} started` : isUnknown ? 'whether it started is unknown' : 'after it ran no command'
+  const unfinished = isUnknown && entry.current ? `did not finish: ${error}. Log, if it exists: ${entry.current.log}` : describeUnfinished(error, entry.spawnedLog)
+  return `${tool} stopped: its dispatch failed, ${after}; ${describeRecord(entry.record)}. ${unfinished}`
 }
 
 /**

@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { coordinator } from '../support/builders'
-import { callModTool, endTurn, readFlowStatus, runFlowCommand } from '../support/helpers'
+import { callModTool, readFlowStatus, runFlowCommand } from '../support/helpers'
 import { createIssueGithub, defaultIssueLabels, ticket, triageLabels, values } from '../support/issue-github'
 import type { IssueGithub } from '../support/issue-github'
 import { test } from '../support/kit'
@@ -177,16 +177,6 @@ test('issue_edit reopens a closed issue when no other field changes', async ($, 
   expect(writes(github)).toEqual(['issue reopen'])
 })
 
-test('issues created or edited through the tools are re-read by the audit at turn end', async ($, on) => {
-  const github = createIssueGithub()
-  createIssueWorld(on, github)
-  await callModTool($, 'issue_create', ticket)
-  await callModTool($, 'issue_edit', { number: 7, triage: 'ready-for-human', type: 'fix', priority: 'high' })
-  await callModTool($, 'issue_close', { number: 7, reason: 'completed' })
-  await endTurn($)
-  expect(github.calls.flatMap(args => /^repos\/\{owner\}\/\{repo\}\/issues\/(\d+)$/.exec(args[1] ?? '')?.[1] ?? []).sort()).toEqual(['101', '7'])
-})
-
 test('issue_close records the state reason and issue_comment returns the comment URL', async ($, on) => {
   const github = createIssueGithub()
   createIssueWorld(on, github)
@@ -195,12 +185,13 @@ test('issue_close records the state reason and issue_comment returns the comment
   expect((await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })).text).toContain('#issuecomment-1')
 })
 
+// contract: a close with a comment on an issue that never had an assignee posts the comment and reads the issue closed
 test('issue_close reports an issue that never had an assignee as closed', async ($, on) => {
   const github = createIssueGithub({ issues: { 7: { labels: ['needs-triage'], assignees: [] } } })
   createIssueWorld(on, github)
   const outcome = await callModTool($, 'issue_close', { number: 7, reason: 'not planned', comment: 'Obsolete.' })
   expect(outcome.isError).toBe(false)
-  expect(outcome.text).toContain('Closed #7 as not planned')
+  expect(outcome.text).toContain('Posted https://github.com/o/r/issues/7#issuecomment-1; #7 reads closed as not planned')
 })
 
 test('a coordinator comments through issue_comment',async ($, on) => {
@@ -224,12 +215,9 @@ for (const command of [
   })
 }
 
-test('a raw issue write quoted inside an argument is denied naming the matched words and a file for the text', async ($, on) => {
+test('issue-write words quoted inside an argument are text, which the issue guard lets run', async ($, on) => {
   createIssueWorld(on, createIssueGithub())
-  const deny = await readBashDeny($, 'herdr agent prompt manager "the unit ran gh label edit x --color 000000"')
-  expect(deny).toContain('`gh label edit`')
-  expect(deny).toContain('from a file')
-  expect(deny).not.toContain('writes are denied')
+  expect(await readBashDeny($, 'herdr agent prompt manager "the unit ran gh label edit x --color 000000"')).toBeUndefined()
 })
 
 for (const command of ['gh issue view 3 --comments','gh api repos/{owner}/{repo}/issues/3/comments --paginate', 'gh api graphql -f query=\'query{viewer{login}}\'', 'gh api -X GET repos/{owner}/{repo}/labels -f per_page=100']) {

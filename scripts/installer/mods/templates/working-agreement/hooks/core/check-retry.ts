@@ -35,9 +35,6 @@ export type GuardCatch<E, R> = (event: E, next: CaughtNext<E, R>) => Promise<R>
 /** A check that ran past the hook budget, and whether its retry recovered it. */
 export interface GuardTimeout { guard: string; isRecovered: boolean }
 
-/** A check that used most of its hook budget. */
-export interface GuardUsage { guard: string; usedMs: number; budgetMs: number }
-
 /** What a guard's `.catch` is built from. */
 export interface GuardCatchSpec<E, R> {
   /** Names the guard in its measurements. */
@@ -56,6 +53,12 @@ export interface GuardCatchSpec<E, R> {
    * than by core: replayed, it would reach core, which answers that no hook did. Undefined replays the call.
    */
   answerDropped?: (event: E) => Promise<R | undefined>
+  /** Tells whether a call whose check could not answer passes on doubt; undefined, or false, denies it. */
+  passesOnDoubt?: (event: E) => boolean
+  /** Hears each call passed on doubt, before it runs; it must not wait. */
+  onDoubtPass?: (event: E) => void
+  /** Hears each call the doubt classification refused, once its check could not answer; it must not wait. */
+  onDoubtRefuse?: (event: E) => void
 }
 
 /** The race between a retried check and its deadline: neither has won yet, the check passed the call on, or the deadline expired. */
@@ -99,10 +102,9 @@ function readStat(guard: string): GuardStat {
  * Wraps a guard's check so each run records how much of the hook budget the check used before it passed the call on or answered.
  * @param guard - The guard's name.
  * @param check - The guard's check.
- * @param onUsage - Hears each run's usage; it must not wait.
  * @returns The guard hook.
  */
-export function measureGuard<E, R>(guard: string, check: GuardCheck<E, R>, onUsage?: (usage: GuardUsage) => void): GuardHook<E, R> {
+export function measureGuard<E, R>(guard: string, check: GuardCheck<E, R>): GuardHook<E, R> {
   return async (_event, next) => {
     const run = { isMeasured: false }
     const measure = (): void => {
@@ -112,7 +114,6 @@ export function measureGuard<E, R>(guard: string, check: GuardCheck<E, R>, onUsa
       const usedMs = next.budget.ms - next.budget.remainingMs
       stat.runs += 1
       stat.maxUsedMs = Math.max(stat.maxUsedMs, usedMs)
-      onUsage?.({ guard, usedMs, budgetMs: next.budget.ms })
     }
     const answer = await check(passed => { measure(); markPassed(_event); markPassed(passed); return next(passed) })
     measure()
@@ -162,10 +163,10 @@ function wasPassed(event: unknown): boolean {
 
 /**
  * Builds a guard's `.catch` handler. A call already passed on is answered by answerDropped when it knows the tool, and replayed
- * otherwise; a failure other than a timeout is denied. A timeout
+ * otherwise; a failure other than a timeout is denied, unless the call passes on doubt, which then runs. A timeout
  * runs the check once more against a deadline of half the grace left: the deny lands before the engine drops the handler,
- * which would let the call run unchecked. A retry that passed the call on before the deadline stands; anything else is denied,
- * and a pass arriving after the deadline gets the deny instead of the chain, so the call never runs unchecked.
+ * which would let the call run unchecked. A retry that passed the call on before the deadline stands; anything else is denied, or runs
+ * when the call passes on doubt, and a pass arriving after the deadline gets that answer instead of the chain, so the call never runs twice.
  * @param spec - The guard, its check, its deny, and who hears a timeout.
  * @returns The handler.
  */
@@ -176,13 +177,28 @@ export function guardCatch<E, R>(spec: GuardCatchSpec<E, R>): GuardCatch<E, R> {
       return await spec.answerDropped?.(event) ?? next(event)
     }
     const denial = spec.deny(describeCheckFailure(spec.label ?? spec.guard, next.error))
-    if (next.error.kind !== 'timeout') return denial
+    const passOnDoubt = (): Promise<R> => {
+      spec.onDoubtPass?.(event)
+      return next(event)
+    }
+    /**
+     * Answers a call the check could not answer by its doubt classification, telling who hears a refusal on doubt.
+     * @param refusal - The answer when the classification refuses it.
+     * @returns The call's run, or the refusal.
+     */
+    const decideOnDoubt = (refusal: R): R | Promise<R> => {
+      if (spec.passesOnDoubt === undefined) return refusal
+      if (spec.passesOnDoubt(event)) return passOnDoubt()
+      spec.onDoubtRefuse?.(event)
+      return refusal
+    }
+    if (next.error.kind !== 'timeout') return decideOnDoubt(denial)
     const outcome = await retryCheck(event, next, spec, denial)
     const stat = readStat(spec.guard)
     stat.timeouts += 1
     if (outcome.isRecovered) stat.recovered += 1
     spec.onTimeout?.({ guard: spec.guard, isRecovered: outcome.isRecovered })
-    return outcome.answer
+    return outcome.isRecovered ? outcome.answer : decideOnDoubt(outcome.answer)
   }
 }
 

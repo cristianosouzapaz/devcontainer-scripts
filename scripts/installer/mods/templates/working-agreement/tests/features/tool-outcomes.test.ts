@@ -132,7 +132,8 @@ test('merge_parent answers unknown when it throws during its record write', asyn
 // contract: /flow that throws answers in the mod's words that it did not finish, never the engine's text
 test('/flow answers unknown when its command throws', async ($, on) => {
   const live = childCheckout()
-  const fault: Fault = { isArmed: false, matches: argv => argv.includes('git'), kind: 'throw' }
+  // why: a common-directory read whose git cannot run is an unreadable read, never a throw, so the throw lands on the next git call.
+  const fault: Fault = { isArmed: false, matches: argv => argv.includes('git') && !argv.includes('--git-common-dir'), kind: 'throw' }
   await arrangeUnit($, on, live, fault)
   fault.isArmed = true
   const outcome = await runFlowCommand($, 'status')

@@ -1,28 +1,17 @@
-import type { ApprovedRed, GithubStatus, IssueAudit, IssueInfo, Identity, ObservedEndRecord, SessionRecord, Unit, UnitEntry, UnitRecord, VerifyEvidence, VerifyRecord, RunRecord, UncheckedReason, Violation } from '../../types'
+import type { ApprovedRed, CreatedIssue, GithubStatus, IssueInfo, Identity, ObservedEndRecord, SessionRecord, Unit, UnitEntry, UnitRecord, VerifyEvidence, VerifyRecord, RunRecord, Violation } from '../../types'
 import { hasOnlyKeys, isStringArray, isFiniteNumber, isNonEmptyString, isSafeInteger, isRecord } from '../lib/guards'
-import { isPrFields } from '../lib/github-rows'
 import { flowDefinitions } from './flow-definitions'
 
-export type { GithubStatus, Identity, IssueInfo, ObservedEndRecord, PullRequest, SessionRecord, Unit, UnitEntry, UnitRecord } from '../../types'
+export type { CreatedIssue, GithubStatus, Identity, IssueInfo, ObservedEndRecord, ProducingClaim, PullRequest, SessionRecord, Unit, UnitEntry, UnitRecord } from '../../types'
 
-/** Why the last turn-end audit's result may not be on the record: its writes failed, or the process state that would say so is unreadable. */
-export type AuditNote = { kind: 'unrecorded'; reason: string } | { kind: 'unknown'; reason: string }
-
-/**
- * Holds a chat's record with what is derived as it is read: the flow and issues from the shared declaration, and from this process's
- * state whether the last turn-end audit went unrecorded, which only this chat's own read knows.
- */
-export interface Session extends SessionRecord { flow: string | null; issues: number[]; auditNote?: AuditNote }
+/** Holds a chat's record with what is derived as it is read: the flow and issues from the shared declaration. */
+export interface Session extends SessionRecord { flow: string | null; issues: number[] }
 
 /** The red an approval pins, or why none pins: no red before the diagnosis, several matching argvs (listed), or none matching the citation (every red listed). */
 export type RedPin = { kind: 'pinned'; red: RunRecord } | { kind: 'none' | 'ambiguous' | 'unmatched'; reds: string[][] }
 
-/** Lists every unchecked reason in the fixed order a fact keeps and the pane prints. */
-export const uncheckedReasons: UncheckedReason[] = [
-  'refs read failed before', 'refs read failed after', 'trees read failed before', 'trees read failed after',
-  'PR read failed before', 'PR read failed after', 'repository read failed before', 'repository read failed after',
-  'commit reachability read failed', 'commits or push could not be placed',
-]
+/** The prefix a turn-end fact's call id carries, which tells a check spanning a whole turn apart from a fact a single call recorded. */
+export const turnFactPrefix = 'turn '
 const githubStatuses: GithubStatus[] = ['connected', 'unreachable', 'unauth', 'unknown']
 // why: Every run of a unit is written into its record on each write; the bounds keep that record small while a red-to-green loop and the regression tests beside it still fit.
 const runsPerArgv = 10
@@ -36,14 +25,19 @@ const listedReds = 5
  */
 function isIssueInfo(value: unknown): value is IssueInfo {
   return isRecord(value) && ((hasOnlyKeys(value, ['error']) && typeof value.error === 'string')
-  || (hasOnlyKeys(value, ['state', 'title', 'url', 'labels', 'subIssues', 'comments']) && (value.state === undefined || typeof value.state === 'string') && typeof value.title === 'string'
+  || (hasOnlyKeys(value, ['state', 'title', 'url', 'labels', 'subIssues', 'comments', 'parent', 'ancestors', 'ancestorsFailure'])
+    && (value.ancestorsFailure === undefined || (isRecord(value.ancestorsFailure) && hasOnlyKeys(value.ancestorsFailure, ['error']) && typeof value.ancestorsFailure.error === 'string'))
+    && (value.ancestors === undefined || (Array.isArray(value.ancestors) && value.ancestors.every(ancestor => isSafeInteger(ancestor) && ancestor > 0)))
+    && (value.parent === undefined || value.parent === null || (typeof value.parent === 'number' && Number.isInteger(value.parent)))
+    && (value.state === undefined || typeof value.state === 'string') && typeof value.title === 'string'
     && (value.url === undefined || typeof value.url === 'string') && isStringArray(value.labels)
       && (value.comments === undefined || (isRecord(value.comments) && hasOnlyKeys(value.comments, ['error']) && typeof value.comments.error === 'string')
         || (Array.isArray(value.comments) && value.comments.every(comment => isRecord(comment) && hasOnlyKeys(comment, ['url', 'createdAt'])
           && isNonEmptyString(comment.url) && typeof comment.createdAt === 'string' && Number.isFinite(Date.parse(comment.createdAt)))))
       && (value.subIssues === undefined || (isRecord(value.subIssues) && hasOnlyKeys(value.subIssues, ['error']) && typeof value.subIssues.error === 'string')
         || (Array.isArray(value.subIssues) && value.subIssues.every(subIssue => isRecord(subIssue)
-          && hasOnlyKeys(subIssue, ['state', 'labels']) && typeof subIssue.state === 'string' && isStringArray(subIssue.labels))))))
+          && hasOnlyKeys(subIssue, ['number', 'state', 'labels', 'writeId']) && isSafeInteger(subIssue.number) && Number(subIssue.number) > 0
+          && typeof subIssue.state === 'string' && isStringArray(subIssue.labels) && (subIssue.writeId === undefined || subIssue.writeId === null || typeof subIssue.writeId === 'string'))))))
 }
 
 /**
@@ -63,7 +57,7 @@ function isIdentity(value: unknown): value is Identity {
  */
 function isVerifyRecord(value: unknown): value is VerifyRecord {
   if (!isRecord(value) || !hasOnlyKeys(value, ['tree', 'base', 'configBlob', 'commands', 'outcome', 'runId', 'at', 'stage'])
-    || !(value.stage === undefined || value.stage === 'unit' || value.stage === 'gate') || !hasRunStamp(value) || !(value.base === null || (typeof value.base === 'string' && !!value.base))
+    || !(value.stage === 'unit' || value.stage === 'gate') || !hasRunStamp(value) || !(value.base === null || (typeof value.base === 'string' && !!value.base))
     || typeof value.configBlob !== 'string' || !value.configBlob || !Array.isArray(value.commands)
     || !value.commands.every(command => isStringArray(command) && command.length > 0 && command.every(arg => !!arg.length)) || !isRecord(value.outcome)) return false
   return isOutcome(value.outcome)
@@ -125,7 +119,10 @@ function hasRunStamp(value: Record<string, unknown>): boolean {
  * @returns Whether the unit entry is valid.
  */
 function isUnit(value: unknown): value is UnitEntry {
-  return isRecord(value) && hasOnlyKeys(value, ['identity', 'skills', 'verifyRuns', 'runs', 'approval', 'approvedRed', 'generation', 'base', 'baseBranch', 'skips', 'delegated', 'verifyApproved', 'redVerifies']) && isIdentity(value.identity) && isStringArray(value.skills)
+  return isRecord(value) && hasOnlyKeys(value, ['identity', 'skills', 'verifyRuns', 'runs', 'approval', 'approvedRed', 'generation', 'base', 'baseBranch', 'skips', 'delegated', 'verifyApproved', 'redVerifies', 'created', 'claim', 'carriedFrom']) && isIdentity(value.identity) && isStringArray(value.skills)
+    && (value.carriedFrom === undefined || isNonEmptyString(value.carriedFrom))
+    && (value.created === undefined || (Array.isArray(value.created) && value.created.every(isCreatedIssue)))
+    && (value.claim === undefined || isProducingClaim(value.claim))
     && (value.delegated === undefined || isStringArray(value.delegated))
     && (value.redVerifies === undefined || (Number.isInteger(value.redVerifies) && Number(value.redVerifies) >= 0))
     && Array.isArray(value.verifyRuns) && value.verifyRuns.every(isVerifyRecord)
@@ -140,52 +137,50 @@ function isUnit(value: unknown): value is UnitEntry {
 }
 
 /**
+ * Identifies an issue a unit created: its write id, its number once known, and whether it is the issue the flow produced.
+ * @param value - The decoded value.
+ * @returns Whether it is one.
+ */
+function isCreatedIssue(value: unknown): value is CreatedIssue {
+  return isRecord(value) && hasOnlyKeys(value, ['writeId', 'number', 'isProduced']) && isNonEmptyString(value.writeId)
+    && (value.number === undefined || (isSafeInteger(value.number) && Number(value.number) > 0)) && (value.isProduced === undefined || value.isProduced === true)
+}
+
+/**
+ * Identifies a producing create's claim: its flow, step, kind, write id, owning call and time, with its issues page and number once known.
+ * @param value - The decoded value.
+ * @returns Whether it is one.
+ */
+function isProducingClaim(value: unknown): boolean {
+  return isRecord(value) && hasOnlyKeys(value, ['flow', 'step', 'kind', 'writeId', 'call', 'at', 'page', 'number'])
+    && ['flow', 'step', 'kind', 'writeId', 'call'].every(key => isNonEmptyString(value[key])) && isFiniteNumber(value.at)
+    && (value.page === undefined || isNonEmptyString(value.page)) && (value.number === undefined || (isSafeInteger(value.number) && Number(value.number) > 0))
+}
+
+/**
  * Identifies a guarantee fact and its attribution.
  * @param value - The decoded value.
  * @returns Whether the violation is valid.
  */
 function isViolation(value: unknown): value is Violation {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['kind', 'fact', 'factId', 'toolUseIds', 'agentIds', 'start', 'end', 'sessionId', 'count', 'checkouts'])
-    || typeof value.factId !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.factId) || !isStringArray(value.toolUseIds) || !value.toolUseIds.length || value.toolUseIds.some(id => !id)
-    || (value.count !== undefined && (value.kind !== 'unchecked' || !isSafeInteger(value.count) || Number(value.count) < 1))
-    || (value.checkouts !== undefined && (value.kind !== 'commit' || !Array.isArray(value.checkouts) || !value.checkouts.every(checkout =>
-      isRecord(checkout) && hasOnlyKeys(checkout, ['root', 'branch']) && isNonEmptyString(checkout.root)
-      && (checkout.branch === null || typeof checkout.branch === 'string'))))
-    || (value.agentIds !== undefined && !isStringArray(value.agentIds)) || !isFiniteNumber(value.start) || !isFiniteNumber(value.end)
+  if (!isRecord(value) || !hasOnlyKeys(value, ['kind', 'fact', 'factId', 'toolUseIds', 'start', 'end', 'sessionId', 'count'])
+    || typeof value.factId !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.factId) || !isStringArray(value.toolUseIds) || !value.toolUseIds.length
+    || !value.toolUseIds.every(isTurnId) || !isFiniteNumber(value.start) || !isFiniteNumber(value.end)
     || value.end < value.start || typeof value.sessionId !== 'string' || !value.sessionId || !isRecord(value.fact)) return false
   const fact = value.fact
-  if (value.kind === 'commit') return hasOnlyKeys(fact, ['shas']) && isStringArray(fact.shas) && fact.shas.length > 0 && fact.shas.every(sha => !!sha)
-  if (value.kind === 'push') return hasOnlyKeys(fact, ['ref', 'before', 'after']) && typeof fact.ref === 'string' && fact.ref.startsWith('refs/remotes/')
-    && (fact.before === null || typeof fact.before === 'string') && typeof fact.after === 'string' && !!fact.after
-  if (value.kind === 'pr') return hasOnlyKeys(fact, ['number', 'before', 'after']) && isSafeInteger(fact.number) && Number(fact.number) > 0 && isPrFields(fact.before) && isPrFields(fact.after)
-  if (value.kind === 'default-tree') return hasOnlyKeys(fact, ['root', 'before', 'after']) && ['root', 'before', 'after'].every(key => typeof fact[key] === 'string' && !!fact[key])
-  return value.kind === 'unchecked' && hasOnlyKeys(fact, ['toolUseId', 'reasons']) && typeof fact.toolUseId === 'string' && value.toolUseIds.includes(fact.toolUseId)
-    && (fact.reasons === undefined || (isStringArray(fact.reasons) && fact.reasons.length > 0 && fact.reasons.every(reason => uncheckedReasons.includes(reason as UncheckedReason))))
+  if (value.kind === 'default-tree') return value.count === undefined && hasOnlyKeys(fact, ['root', 'before', 'after'])
+    && ['root', 'before', 'after'].every(key => typeof fact[key] === 'string' && !!fact[key])
+  return value.kind === 'unchecked' && isSafeInteger(value.count) && Number(value.count) >= 1 && hasOnlyKeys(fact, ['toolUseId', 'reasons'])
+    && typeof fact.toolUseId === 'string' && value.toolUseIds.includes(fact.toolUseId)
+    && isStringArray(fact.reasons) && fact.reasons.length > 0 && fact.reasons.every(reason => /^trees read failed (?:before|after): ./.test(reason))
 }
 
 /**
- * Identifies an audit's findings, each naming its issue, field, expected and actual value.
- * @param value - The decoded value.
- * @returns Whether they are findings.
+ * Identifies a turn-end check's attribution id: the turn prefix followed by the turn's id.
+ * @param id - The attribution id.
+ * @returns Whether it names a turn.
  */
-const areFindings = (value: unknown): boolean => Array.isArray(value) && value.every(finding =>
-  isRecord(finding) && hasOnlyKeys(finding, ['issue', 'field', 'expected', 'actual']) && isSafeInteger(finding.issue)
-  && ['field', 'expected', 'actual'].every(key => typeof finding[key] === 'string'))
-
-/**
- * Identifies the session's issue audit: its window, the issues it tracks and its latest result.
- * @param value - The decoded value.
- * @returns Whether the audit is valid.
- */
-function isIssueAudit(value: unknown): value is IssueAudit {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['since', 'issues', 'result', 'unsearched']) || (value.since !== undefined && !isFiniteNumber(value.since))
-    || (value.unsearched !== undefined && typeof value.unsearched !== 'string')
-    || !Array.isArray(value.issues) || !value.issues.every(issue => isSafeInteger(issue) && issue > 0)) return false
-  const result = value.result
-  return result === undefined || (isRecord(result) && ((result.state === 'compliant' && hasOnlyKeys(result, ['state']))
-    || (result.state === 'pending' && hasOnlyKeys(result, ['state', 'reason', 'findings']) && typeof result.reason === 'string' && (result.findings === undefined || areFindings(result.findings)))
-    || (result.state === 'violations' && hasOnlyKeys(result, ['state', 'findings']) && areFindings(result.findings))))
-}
+const isTurnId = (id: string): boolean => id.startsWith(turnFactPrefix) && id.length > turnFactPrefix.length
 
 /**
  * Identifies a complete disk session without filling missing fields.
@@ -193,21 +188,68 @@ function isIssueAudit(value: unknown): value is IssueAudit {
  * @returns Whether the complete session is valid.
  */
 function isSessionRecord(value: unknown): value is SessionRecord {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['v', 'sessionId', 'unit', 'units', 'info', 'blocked', 'gh', 'isLong', 'handoff', 'skills', 'violations', 'prSnapshot', 'role', 'audit', 'liftedCancels']) || value.v !== 1 || typeof value.sessionId !== 'string' || !value.sessionId
+  if (!isRecord(value) || !hasOnlyKeys(value, ['v', 'sessionId', 'unit', 'units', 'info', 'blocked', 'gh', 'isLong', 'handoff', 'handoffNotice', 'handoffCorrection', 'skills', 'created', 'violations', 'role', 'liftedCancels']) || value.v !== 1 || typeof value.sessionId !== 'string' || !value.sessionId
     || !(value.unit === null || isIdentity(value.unit)) || !Array.isArray(value.units) || !value.units.every(isUnit)
-    || !isRecord(value.info) || !Object.values(value.info).every(isIssueInfo)
+    || !isRecord(value.info)
     || !isRecord(value.blocked) || !hasOnlyKeys(value.blocked, ['edits']) || !isSafeInteger(value.blocked.edits) || Number(value.blocked.edits) < 0
     || !isGithubStatus(value.gh) || typeof value.isLong !== 'boolean'
     || (value.violations !== undefined && (!Array.isArray(value.violations) || !value.violations.every(item => isViolation(item) && item.sessionId === value.sessionId)))
-    || (value.prSnapshot !== undefined && (!isRecord(value.prSnapshot) || !hasOnlyKeys(value.prSnapshot, ['unit', 'number', 'fields']) || !isIdentity(value.prSnapshot.unit)
-      || !isSafeInteger(value.prSnapshot.number) || Number(value.prSnapshot.number) <= 0 || !isPrFields(value.prSnapshot.fields)))
     || (value.skills !== undefined && !isStringArray(value.skills))
+    || (value.created !== undefined && (!Array.isArray(value.created) || !value.created.every(isCreatedIssue)))
     || (value.role !== undefined && value.role !== 'coordinator')
-    || (value.audit !== undefined && !isIssueAudit(value.audit))
     || (value.liftedCancels !== undefined && !isStringArray(value.liftedCancels))
-    || (value.handoff !== undefined && (!isRecord(value.handoff) || !(
-      (value.handoff.state === 'running' && hasOnlyKeys(value.handoff, ['state'])) || (value.handoff.state === 'failed' && hasOnlyKeys(value.handoff, ['state', 'reason']) && typeof value.handoff.reason === 'string'))))) return false
+    || (value.handoff !== undefined && !isHandoffState(value.handoff))
+    || (value.handoffNotice !== undefined && !isHandoffNotice(value.handoffNotice))
+    || (value.handoffCorrection !== undefined && !(isRecord(value.handoffCorrection) && hasOnlyKeys(value.handoffCorrection, ['key', 'kind', 'mailId'])
+      && isNonEmptyString(value.handoffCorrection.key) && isNonEmptyString(value.handoffCorrection.kind) && isOptionalMailId(value.handoffCorrection.mailId)))) return false
   return true
+}
+
+/**
+ * Identifies where a session's handoff stands: running, with its key, origin, start, document, bound turn, claim mark, retry mark, prompt id and
+ * buffered error kind, or failed, with its
+ * reason, retry mark and the API error that ended its turn.
+ * @param value - The decoded JSON.
+ * @returns Whether it is one.
+ */
+function isHandoffState(value: unknown): boolean {
+  if (!isRecord(value) || (value.isRetry !== undefined && value.isRetry !== true)) return false
+  if (value.state === 'running') {
+    return hasOnlyKeys(value, ['state', 'key', 'isAutomatic', 'startedAt', 'document', 'heard', 'trail', 'turnId', 'isClaimed', 'isRetry', 'promptId', 'failure'])
+      && isNonEmptyString(value.key) && typeof value.isAutomatic === 'boolean' && isFiniteNumber(value.startedAt) && isNonEmptyString(value.document)
+      && (value.heard === undefined || isNonEmptyString(value.heard)) && (value.trail === undefined || isStringArray(value.trail))
+      && (value.turnId === undefined || isNonEmptyString(value.turnId)) && (value.isClaimed === undefined || value.isClaimed === true)
+      && (value.promptId === undefined || isNonEmptyString(value.promptId)) && (value.failure === undefined || isNonEmptyString(value.failure))
+  }
+  const api = value.apiError
+  return value.state === 'failed' && hasOnlyKeys(value, ['state', 'reason', 'isRetry', 'apiError']) && typeof value.reason === 'string'
+    && (api === undefined || (isRecord(api) && hasOnlyKeys(api, ['key', 'promptId', 'kind']) && isNonEmptyString(api.key)
+      && (api.promptId === undefined || isNonEmptyString(api.promptId)) && (api.kind === undefined || isNonEmptyString(api.kind))))
+}
+
+/**
+ * Identifies an owed handoff notice.
+ * @param value - The decoded JSON.
+ * @returns Whether it is one.
+ */
+function isHandoffNotice(value: unknown): boolean {
+  if (!isRecord(value) || !isNonEmptyString(value.key)) return false
+  if (value.kind === 'pending') {
+    return hasOnlyKeys(value, ['kind', 'key', 'document', 'isAutomatic', 'isSubmitted']) && isNonEmptyString(value.document) && typeof value.isAutomatic === 'boolean'
+      && (value.isSubmitted === undefined || value.isSubmitted === true)
+  }
+  if (value.kind === 'continued') return hasOnlyKeys(value, ['kind', 'key', 'document', 'mailId']) && isNonEmptyString(value.document) && isOptionalMailId(value.mailId)
+  return value.kind === 'failed' && hasOnlyKeys(value, ['kind', 'key', 'reason', 'isOutcomeWorded', 'mailId']) && typeof value.reason === 'string'
+    && (value.isOutcomeWorded === undefined || value.isOutcomeWorded === true) && isOptionalMailId(value.mailId)
+}
+
+/**
+ * Identifies the optional mail id an owed handoff text is sent under.
+ * @param value - The decoded value.
+ * @returns Whether it is absent or a non-empty string.
+ */
+function isOptionalMailId(value: unknown): boolean {
+  return value === undefined || isNonEmptyString(value)
 }
 
 /**
@@ -230,12 +272,15 @@ function isGithubStatus(value: unknown): value is GithubStatus {
 }
 
 /**
- * Validates a complete disk session without filling missing fields.
+ * Validates a complete disk session without filling missing fields; a cached issue info row that fails validation is left out.
  * @param value - The decoded JSON.
- * @returns The valid record, or null.
+ * @returns The valid record without its invalid info rows, or null.
  */
 export function parseSession(value: unknown): SessionRecord | null {
-  return isSessionRecord(value) ? value : null
+  if (!isSessionRecord(value)) return null
+  // why: info rows are a cache of GitHub reads, tolerated as a cache: a row that fails validation is left out and read again by the next sync, so one invalid row never makes the whole record unreadable.
+  const info: Record<string, IssueInfo> = Object.fromEntries(Object.entries(value.info).filter(([, row]) => isIssueInfo(row)))
+  return { ...value, info }
 }
 
 /**
@@ -291,6 +336,38 @@ export const createEmptyUnit = (): Unit => ({ skills: [], verifyRuns: [], runs: 
  * @returns The union of both lists.
  */
 export const mergeUnique = (recorded: string[], added: string[]): string[] => [...new Set([...recorded, ...added])]
+
+/**
+ * Joins two lists of created issues, one entry per write id, keeping the number and the produced mark either list knows.
+ * @param recorded - The entries already on record.
+ * @param added - The entries to add.
+ * @returns The union, in first-seen order.
+ */
+export function mergeCreated(recorded: CreatedIssue[], added: CreatedIssue[]): CreatedIssue[] {
+  const merged = new Map<string, CreatedIssue>()
+  for (const entry of [...recorded, ...added]) {
+    const known = merged.get(entry.writeId)
+    const number = known?.number ?? entry.number
+    merged.set(entry.writeId, { writeId: entry.writeId, ...(number === undefined ? {} : { number }), ...(known?.isProduced || entry.isProduced ? { isProduced: true } : {}) })
+  }
+  return [...merged.values()]
+}
+
+/**
+ * Settles a unit's claim against its created issues, as merged from every chat: a numberless claim whose write id is on record without a
+ * number was released, so it is dropped; one on record with a number takes that number. A chat that still holds the claim it released
+ * elsewhere, or holds it without the number another chat recorded, never brings it back.
+ * @param unit - The merged unit.
+ * @returns The unit with its claim settled.
+ */
+export function settleClaim<T extends Pick<Unit, 'claim' | 'created'>>(unit: T): T {
+  const claim = unit.claim
+  const entry = claim && claim.number === undefined ? unit.created?.find(created => created.writeId === claim.writeId) : undefined
+  if (!claim || !entry) return unit
+  if (entry.number !== undefined) return { ...unit, claim: { ...claim, number: entry.number } }
+  const { claim: released, ...rest } = unit
+  return rest as T
+}
 
 /**
  * Orders runs newest first, breaking time ties by run id so the order never depends on input order.
@@ -366,6 +443,14 @@ export function retainRuns(runs: RunRecord[]): RunRecord[] {
 export function canonicalIdentity(identity: Identity): string {
   return JSON.stringify({ branch: identity.branch, issues: identity.issues })
 }
+
+/**
+ * Words a unit identity as its branch and every issue it holds, so a reader never takes one identity for another.
+ * @param identity - The identity.
+ * @returns `<branch> for #a, #b`, or `<branch> for no issues`.
+ */
+export const formatIdentity = (identity: Identity): string =>
+  `${identity.branch} for ${identity.issues.length ? identity.issues.map(issue => `#${issue}`).join(', ') : 'no issues'}`
 
 /**
  * Compares canonical unit identities.

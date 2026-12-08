@@ -8,6 +8,7 @@ import type { Session, Unit } from '../../hooks/domain/records'
 import type { Position, StepState } from '../../hooks/domain/step-states'
 import { symbol } from '../../hooks/ui/symbols'
 import { buildView } from '../../hooks/ui/view-model'
+import { rowLine } from '../../hooks/ui/status-text'
 
 const unit: Unit = { skills: [], verifyRuns: [], runs: [] }
 const flow = flowDefinitions.flows['fix']!
@@ -20,7 +21,7 @@ const session = (overrides: Partial<Session> = {}): Session => ({
 })
 const positionOf = (overrides: Partial<Position> = {}, currentIndex = 0): Position => {
   const states: StepState[] = flow.steps.map((step, index) => ({ step, isError: false, isWaitingApproval: false, state: index < currentIndex ? 'done' : index === currentIndex ? 'current' : 'pending' }))
-  return { flow, unit, git: null, states, current: states[currentIndex] ?? null, slice: null, verify: { fact: 'no verify command configured', isVerified: false, isReached: true }, checks: 'off', isConcluded: false, ...overrides }
+  return { flow, unit, git: { kind: 'absent' }, states, current: states[currentIndex] ?? null, slice: null, verify: { fact: 'no verify command configured', isVerified: false, isReached: true }, checks: 'off', isConcluded: false, ...overrides }
 }
 
 /**
@@ -55,22 +56,30 @@ test('a flow that produces its issue says so until it exists', () => {
 })
 
 test('the Branch row names the branch without a commit count', () => {
-  const git = { root: '/r', branch: 'feat', head: 'c2', base: 'main', ahead: 2, isDirty: true, isUpToDate: true }
+  const git = { kind: 'found' as const, value: { root: '/r', branch: 'feat', head: 'c2', base: 'main', isUpToDate: true } }
   const view = buildView(session(), positionOf({ git }), null, false)
-  expect(view.meta).toEqual([{ key: 'Branch', value: 'feat', tone: 'text' }])
+  expect(view.meta).toEqual([{ kind: 'branch', key: 'Branch', value: 'feat', severity: 'info' }])
+})
+
+// contract: a unit whose branch was deleted unmerged shows an error Branch row that names how to recover: restore the branch, or retire the unit
+test('a deleted branch is an error row with its recovery', () => {
+  const deleted = { parent: 'par', state: 'deleted-unmerged' as const, branch: 'a', end: 'c9', command: 'git branch a c9' }
+  const git = { kind: 'found' as const, value: { root: '/r', branch: 'a', head: 'c9', base: 'par', isUpToDate: true } }
+  const view = buildView(session(), { ...childAt(false), integration: deleted, git }, null, false)
+  expect(view.meta.find(row => row.key === 'Branch')).toMatchObject({ kind: 'branch-deleted', suffix: 'deleted', severity: 'error', action: 'restore the branch, or retire the unit' })
 })
 
 test('the checkout indicator is a warning note rather than branch metadata', () => {
-  const git = { root: '/r', branch: 'other', head: 'c2', base: 'main', isUpToDate: true }
+  const git = { kind: 'found' as const, value: { root: '/r', branch: 'other', head: 'c2', base: 'main', isUpToDate: true } }
   const view = buildView(session({ unit: { branch: 'feat', issues: [] } }), positionOf({ git }), null, false)
-  expect(view.meta).toEqual([{ key: 'Branch', value: 'feat', tone: 'text' }])
-  expect(view.notes).toEqual([{ key: 'Checkout', value: "other, not this unit's branch", tone: 'warn' }])
+  expect(view.meta).toEqual([{ kind: 'branch', key: 'Branch', value: 'feat', severity: 'info' }])
+  expect(view.notes).toEqual([{ kind: 'checkout', key: 'Checkout', value: "other, not this unit's branch", severity: 'warn' }])
 })
 
 test('blocked writes are counted in singular and plural', () => {
   const notesOf = (blocked: Session['blocked']) => buildView(session({ blocked }), positionOf(), null, false).notes
-  expect(notesOf({ edits: 1 })).toEqual([{ key: 'Blocked', value: '1 edit', tone: 'error' }])
-  expect(notesOf({ edits: 2 })).toEqual([{ key: 'Blocked', value: '2 edits', tone: 'error' }])
+  expect(notesOf({ edits: 1 })).toEqual([{ kind: 'blocked', key: 'Blocked', value: '1 edit', severity: 'info' }])
+  expect(notesOf({ edits: 2 })).toEqual([{ kind: 'blocked', key: 'Blocked', value: '2 edits', severity: 'info' }])
 })
 
 test('a step carries the mark of its state', () => {
@@ -127,7 +136,7 @@ test('a done Verify step left to CI keeps its fact', () => {
   expect(view.steps.find(step => step.label === 'Verify')).toMatchObject({ symbol: symbol.done, state: 'done', detail: facts.leftToCi })
 })
 
-for (const handoff of [undefined, { state: 'failed', reason: 'failed' }, { state: 'running' }] as const) {
+for (const handoff of [undefined, { state: 'failed', reason: 'failed' }, { state: 'running', key: 'sid:1', isAutomatic: false, startedAt: 1, document: '/tmp/handoff-sid-1.md' }] as const) {
   test(`finished and long footer chooses the action with ${handoff?.state ?? 'no handoff'}`, () => {
     const done = positionOf({ pullRequest: { number: 5, state: 'OPEN' } }, flow.steps.length)
     expect(buildView(session({ isLong: true, handoff }), done, null, false).footer).toEqual({
@@ -150,9 +159,28 @@ test('rewritten units never offer a fresh session for finished steps', () => {
 test('a child before its merge shows Integrate current with its fact and the merge command as a note', () => {
   const view = buildView(session(), childAt(false), null, false)
   expect(view.steps.at(-1)).toMatchObject({ label: 'Integrate', symbol: '▸', detail: 'not merged into par' })
-  expect(view.notes).toContainEqual({ key: 'Merge', value: 'git -C /par merge --no-ff a', tone: 'text' })
+  // why: the idle unit waits on the merge, someone's routine step, so the row warns, as an approval it waits on does; the copy button is its only action.
+  expect(view.notes).toContainEqual({ kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' })
+  expect(view.notes.map(rowLine).join('\n')).not.toContain('copy the merge command')
+  expect(buildView(session(), { ...childAt(false), isWorking: true }, null, false).notes).toContainEqual({ kind: 'merge', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'info' })
   expect(view.footer).toBeNull()
 })
+
+for (const [label, delegated, expected] of [
+  ['a delegated child', { kind: 'yes' }, { kind: 'merge-coordinator', key: 'Merge', value: 'merge by the coordinator', severity: 'info' }],
+  ['a child that is not delegated', { kind: 'no' }, { kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' }],
+  ['a child whose delegation is unreadable', { kind: 'unreadable', failure: { what: 'the spawn/ records', error: 'EACCES', check: '/flow status' } },
+    { kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' }],
+] as const) {
+  // contract: a delegated unit's Merge row names the coordinator's merge with no command and no action; any other, an unreadable delegation included, offers the command
+  test(`${label} waiting on its merge shows the ${expected.kind} Merge row`, () => {
+    const notes = buildView(session(), childAt(false), null, false, delegated).notes
+    expect(notes.filter(note => note.key === 'Merge')).toEqual([expected])
+    const status = notes.map(rowLine).join('\n')
+    expect(status).not.toContain('copy the merge command')
+    if (delegated.kind === 'yes') expect(status).not.toContain('git -C /par merge')
+  })
+}
 
 test('an integrated child is finished: Integrate done with where it is delivered from, no merge note, and its flow line', () => {
   const position = childAt(true)

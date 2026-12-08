@@ -2,11 +2,12 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import type { ThemeKey } from 'claude-code'
 import type { FlowView, IssueComment, ReadFailure } from '../../types'
-import { flowDefinitions } from '../../hooks/domain/flow-definitions'
+import { flowDefinitions, resolveUnitFlow } from '../../hooks/domain/flow-definitions'
 import { createEmptySession, createEmptyUnit } from '../../hooks/domain/records'
 import type { Session, Unit } from '../../hooks/domain/records'
 import { withStates } from '../../hooks/domain/step-states'
 import type { Position } from '../../hooks/domain/step-states'
+import { toFlowRow } from '../../hooks/domain/rows'
 import { keyWidth } from '../../hooks/ui/theme'
 import { buildView } from '../../hooks/ui/view-model'
 import { renderStatusText } from '../../hooks/ui/status-text'
@@ -25,7 +26,7 @@ function position(current = 'diagnose', overrides: Partial<Position> = {}): Posi
   const flow = flowDefinitions.flows['fix']!
   const index = flow.steps.findIndex(step => step.id === current)
   const states = flow.steps.map((step, i) => ({ step, isError: false, isWaitingApproval: false, state: i < index ? 'done' as const : i === index ? 'current' as const : 'pending' as const, fact: 'a fact to act on' }))
-  return { flow, unit: createEmptyUnit(), git: null, slice: null, states, current: states[index] ?? null, verify: { fact: 'no pass', isVerified: false, isReached: false }, checks: 'off', isConcluded: false, ...overrides }
+  return { flow, unit: createEmptyUnit(), git: { kind: 'absent' }, slice: null, states, current: states[index] ?? null, verify: { fact: 'no pass', isVerified: false, isReached: false }, checks: 'off', isConcluded: false, ...overrides }
 }
 
 for (const columns of [30, 60]) {
@@ -35,8 +36,8 @@ for (const columns of [30, 60]) {
     const session: Session = { ...declared, blocked: { edits: 2 }, handoff: { state: 'failed', reason: 'unavailable' } }
     const base = buildView(session, withStates(position('diagnose', { slice, unit: { ...createEmptyUnit(), runs: diagnoseRuns } }), session), { reason: 'unreachable', readAt: null }, false)
     const displayed: Displayed = { value: { ...base, hasRunLog: true, footer: { action: 'continue', isRunning: false },
-      notes: [...base.notes, { key: 'Checkout', value: "other, not this unit's branch", tone: 'warn' }],
-      violations: [{ factId: 'v', text: 'a commit appeared', tone: 'error' }, { factId: 'u', text: 'could not check', tone: 'warn' }],
+      notes: [...base.notes, toFlowRow({ kind: 'checkout', value: "other, not this unit's branch" })],
+      violations: [{ ...toFlowRow({ kind: 'violation', value: 'a commit appeared' }), factId: 'v' }, { ...toFlowRow({ kind: 'unchecked', value: 'could not check' }), factId: 'u' }],
       steps: [...base.steps, { isError: false, isMerged: false, isRewritten: false, id: 'tickets', symbol: '↷', label: 'Tickets', state: 'skipped', detail: 'optional for this unit' }] } }
     serveDisplayed(on, displayed)
     const ui = await mountPane($, { columns: 60 })
@@ -51,14 +52,16 @@ for (const columns of [30, 60]) {
     await expectText(ui, columns === 30 ? 'issue…' : 'issue comments unavailable', { color: 'text', wrap: 'truncate-end' })
     await expectText(ui, columns === 30 ? 'optional for…' : 'optional for this unit', { color: 'inactive', wrap: 'truncate-end' })
     await expectText(ui, 'feature/a-long-branch-name', { color: 'text', wrap: 'truncate-middle' })
-    // why: a keyed row is toned as a note is: the key carries the tone, the value and its suffix stay plain.
+    // why: a keyed row is coloured as a note is: the key carries the severity, the value and its suffix stay plain; a frozen branch is info.
     await expectText(ui, 'frozen', { color: 'text' })
-    await expectText(ui, 'Branch', { color: 'inactive' })
+    await expectText(ui, 'Branch', { color: 'text' })
     await expectText(ui, 'GitHub', { color: 'warning' })
     // why: the GitHub row wraps under the value column, so its first line starts the failure.
     expect((await ui.findAll({ type: 'Text' })).find(node => node.text.startsWith('read failed') && node.props['color'] === 'text' && node.props['wrap'] === 'wrap')).toBeDefined()
     await expectText(ui, columns === 30 ? ' ready-for-a… ' : ' ready-for-agent ', { color: 'text', backgroundColor: 'subtle', wrap: 'truncate-end' })
-    for (const [key, color] of [['Checkout', 'warning'], ['Violation', 'error'], ['Unchecked', 'warning'], ['Blocked', 'error'], ['Handoff', 'error']]) await expectText(ui, key!, { color, weight: 'semibold' })
+    for (const [key, color] of [['Checkout', 'warning'], ['Violation', 'error'], ['Unchecked', 'warning'], ['Blocked', 'text'], ['Handoff', 'error']]) await expectText(ui, key!, { color, weight: 'semibold' })
+    // why: an error row names its act on a line of its own under the value column.
+    await expectText(ui, columns === 30 ? '→ start the' : '→ start the handoff again: /flow handoff', { color: 'text', wrap: 'wrap' })
     await expectText(ui, columns === 30 ? 'a commit' : 'a commit appeared', { color: 'text', wrap: 'wrap' })
     await expectText(ui, columns === 30 ? 'could not' : 'could not check', { color: 'text', wrap: 'wrap' })
     const boxes = await ui.findAll({ type: 'Box' })
@@ -111,7 +114,8 @@ test('merged PR and failing CI draw their own symbols, facts and theme keys', as
 
 for (const [name, unit, info, fact, full = fact] of [
   ['approval', { runs: diagnoseRuns }, { comments: [diagnosisComment] }, 'waiting for /flow approve'],
-  ['deleted approval', { runs: diagnoseRuns, approval: diagnosisComment.url }, { comments: [] }, 'approved comment deleted'],
+  ['approval not in cache', { runs: diagnoseRuns, approval: diagnosisComment.url }, { comments: [] }, 'approval not in cached comments',
+    `approval not in cached comments: the approved comment ${diagnosisComment.url} is not among the comments session`],
   ['comments unavailable', { runs: diagnoseRuns }, { comments: { error: 'comments unreadable' } }, 'issue comments unavailable', 'comments unreadable'],
 ] as [string, Partial<Unit>, DiagnoseComments, string, string?][]) {
   test(`Diagnose pane and status wording: ${name}`, async ($, on) => {
@@ -128,7 +132,7 @@ for (const [name, unit, info, fact, full = fact] of [
 }
 
 test('dismiss hotkey clears the displayed violation and its button', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, { session: { violations: [{ factId: 'v', kind: 'commit', fact: { shas: ['c1'] }, sessionId: 'sid', toolUseIds: ['call'], agentIds: [], start: 1, end: 2 }] } })
+  createWorld(on, { branch: 'feat' }, { session: { violations: [{ factId: 'v', kind: 'default-tree', fact: { root: '/repo', before: 't1', after: 't2' }, sessionId: 'sid', toolUseIds: ['turn t1'], start: 1, end: 2 }] } })
   await readFlowStatus($)
   const ui = await mountPane($, { columns: 60 })
   expect(await ui.findAll({ type: 'Text', text: 'Violation' })).toHaveLength(1)
@@ -192,7 +196,7 @@ for (const action of ['start', 'continue'] as const) {
 }
 
 test('a running handoff keeps Continue dimmed even for a finished unit and ignores presses', async ($, on) => {
-  const { commands, clock } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, session: { ...pushedCloseOut.session, handoff: { state: 'running' } } })
+  const { commands, clock } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, session: { ...pushedCloseOut.session, handoff: { state: 'running', key: 'sid:1', isAutomatic: false, startedAt: 1, document: '/tmp/handoff-sid-1.md' } } })
   await readFlowStatus($)
   const ui = await mountPane($, { columns: 60 })
   const button = await ui.find({ key: 'c' })
@@ -203,5 +207,23 @@ test('a running handoff keeps Continue dimmed even for a finished unit and ignor
   await ui.press({ key: 'c' })
   await clock.settle()
   expect(commands).toEqual([])
+  await ui.unmount()
+})
+
+// contract: the pane draws the key of a deleted Branch in the error colour and the key of an idle unit's Merge in the warning colour
+test('the pane draws a deleted Branch key in error and an idle Merge key in warning', async ($, on) => {
+  createWorld(on, { branch: 'feat' })
+  const childFlow = resolveUnitFlow(flowDefinitions.flows['fix']!, true)
+  const states = childFlow.steps.map((step, index) => ({ step, isError: false, isWaitingApproval: false, state: index < childFlow.steps.length - 1 ? 'done' as const : 'current' as const }))
+  const child = { ...position(), flow: childFlow, states, current: states.at(-1)! }
+  const git = { kind: 'found' as const, value: { root: '/r', branch: 'a', head: 'c9', base: 'par', isUpToDate: true } }
+  const deleted = { parent: 'par', state: 'deleted-unmerged' as const, branch: 'a', end: 'c9', command: 'git branch a c9' }
+  const displayed: Displayed = { value: buildView(declared, { ...child, git, integration: deleted }, null, false) }
+  serveDisplayed(on, displayed)
+  const ui = await mountPane($, { columns: 60 })
+  await expectText(ui, 'Branch', { color: 'error' })
+  displayed.value = buildView(declared, { ...child, integration: { parent: 'par', state: 'pending', command: 'git -C /par merge --no-ff a' } }, null, false)
+  await ui.redraw()
+  await expectText(ui, 'Merge', { color: 'warning' })
   await ui.unmount()
 })

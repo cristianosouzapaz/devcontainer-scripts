@@ -11,15 +11,15 @@ const write = buildWriteCall('src/a.ts')
 
 test('a repository write is denied when git cannot be run', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...atCode, failing: 'git' })
-  expect((await $.tool.call(write)).deny).toContain('check failed')
+  expect((await $.tool.call(write)).deny).toContain('the git common directory is unreadable')
 })
 
 test('declare_flow is denied when the session cannot be read', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...atCode, failing: 'git rev-parse --path-format=absolute --git-common-dir' })
-  expect((await declareFlow($, 'fix', [3])).deny).toContain('check failed')
+  expect((await declareFlow($, 'fix', [3])).deny).toContain('the git common directory is unreadable')
 })
 
 test('a scratch write is also denied when git cannot be run', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { failing: 'git' })
-  expect((await $.tool.call(buildWriteCall('/tmp/notes.md'))).deny).toContain('check failed')
+  expect((await $.tool.call(buildWriteCall('/tmp/notes.md'))).deny).toContain('the git common directory is unreadable')
 })

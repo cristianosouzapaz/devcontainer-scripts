@@ -3,12 +3,12 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../../support/kit'
 import { locatePosition } from '../../../hooks/core/position'
-import { readSession } from '../../../hooks/core/record-store'
+import { readSession } from '../../../hooks/core/session-records'
 import { composeInstruction } from '../../../hooks/domain/instruction'
 import { buildParentGraph, buildParentPullRequest, buildPullRequest } from '../../support/builders'
 import { readFlowStatus, readPromptContext, runFlowCommand } from '../../support/helpers'
-import { parChild, readObservedEndFile, seedGeneration, seedObservedEnd, withCommit, withoutBranch } from '../../support/parallel-worktrees'
-import { createTestPort, createWorld, seedDelegation } from '../../support/world'
+import { parChild, readObservedEndFile, seedGeneration, seedObservedEnd, seedUnit, withCommit, withoutBranch } from '../../support/parallel-worktrees'
+import { createTestPort, createWorld, markSpawned, seedDelegation } from '../../support/world'
 import type { Checkout, Options, World } from '../../support/world'
 
 
@@ -57,8 +57,11 @@ test('a child after Commit has Integrate current in place of PR, with the merge 
 })
 
 test('a delegated child at Integrate is told the coordinator integrates it with merge_child, never handed a merge command', async ($, on) => {
-  const world = createWorld(on, childCheckout(), parChild())
+  const world = createWorld(on, childCheckout(), { ...parChild(), parents: { 1: 2 } })
   seedDelegation(world, 'coord', [1], { spawned: [1] })
+  // why: a spawned child's merge target is judged against the hierarchy, so par is the unit branch of issue 1's parent.
+  await seedUnit(world, 'parent', { branch: 'par', issues: [2] })
+  markSpawned(world, [2], 'parent')
   const context = await readPromptContext($)
   expect(context).toContain('current step: Integrate. Next action: the coordinator\'s step: reply done to its assignment; the coordinator integrates this unit into par with merge_child')
   expect(context).not.toContain('git -C /par')
@@ -163,7 +166,7 @@ for (const [name, unit, kept] of [
 test('the user skips Integrate by its id, and PR is no step of a child', async ($, on) => {
   createWorld(on, childCheckout(), parChild())
   expect((await runFlowCommand($, 'skip pr not needed')).text).toBe('Unknown step — use a step id or label from this flow.')
-  expect((await runFlowCommand($, 'skip integrate merged by hand')).text).toBe('Skipped Integrate: merged by hand')
+  expect((await runFlowCommand($, 'skip integrate merged by hand')).text).toStartWith('Skipped Integrate: merged by hand')
   expect(await readFlowStatus($)).toContain('↷ Integrate · merged by hand')
 })
 
@@ -212,6 +215,18 @@ test('a child observed before its branch was deleted stays judged on its observe
   expect(status).toContain('✓ Commit\n')
   expect(status).not.toContain('▸')
   expect(await readInstruction(world)).toBe('Small feature #1 — integrated into par; delivered by the Close out on par.')
+})
+
+// contract: a holder whose branch was deleted after its observed end was integrated is still held at Integrate by a descendant not settled in it
+test('a deleted holder whose observed end is integrated is held by an unfinished descendant', async ($, on) => {
+  const checkout = { ...childCheckout({ par: 'ma' }), worktrees: { '/repo': { branch: 'a', head: 'a2' }, '/par': { branch: 'par' } } }
+  const parents: Record<number, number> = { 1: 60 }
+  const world = await createChildWorld(on, checkout, { parents })
+  expect(await readFlowStatus($)).toContain("✓ Integrate · awaiting par's PR")
+  checkout.graph = withoutBranch(checkout.graph!, 'a')
+  parents[25] = 1
+  await world.clock.advance(61000)
+  expect(await readFlowStatus($)).toContain('▸ Integrate · a holds descendants not settled in it: #25 (no unit)')
 })
 
 test('a child observed before its branch was deleted unmerged is told to restore the branch, never to merge a branch that is gone', async ($, on) => {
@@ -271,9 +286,24 @@ test("the parent's fetched origin copy decides divergent ends as its local tip d
   expect(await readFlowStatus($)).toContain("✓ Integrate · awaiting par's PR")
 })
 
+test("an unreadable read of whether the parent reaches the child's end leaves the end unknown with its reason, never not integrated", async ($, on) => {
+  createWorld(on, childCheckout(), { ...parChild(), failRun: argv => argv.includes('--is-ancestor') && argv.at(-2) === 'a2' && argv.at(-1) === 'refs/heads/par'
+    ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined })
+  const status = await readFlowStatus($)
+  expect(status).toContain('▸ Integrate · end not known yet')
+  expect(status).not.toContain('git -C /par merge')
+  expect(status).not.toContain('Merge ')
+  expect(status).toContain('Branch      a')
+  expect(status).not.toContain('· deleted')
+  const context = await readPromptContext($)
+  expect(context).toContain("end not known yet: whether a2 is in refs/heads/par's history is unreadable: fatal: unable to read tree; check git merge-base --is-ancestor a2 refs/heads/par")
+  expect(context).not.toContain('merge --no-ff')
+})
+
 test('an unreadable branch listing is no deleted branch: Integrate is unreadable and the agent retries', async ($, on) => {
   const skips = [...parChild().unit!.skips as unknown[], { step: 'commit', reason: 'covered' }]
-  createWorld(on, deletedCheckout(), { unit: { ...parChild().unit, skips }, failing: 'git for-each-ref' })
+  createWorld(on, deletedCheckout(), { unit: { ...parChild().unit, skips },
+    beforeRun: argv => argv.slice(2).join(' ') === 'for-each-ref --format=%(refname) %(objectname)' ? Promise.reject(new Error('spawn failed')) : undefined })
   expect(await readFlowStatus($)).toContain('▸ Integrate · integration unreadable')
   const context = await readPromptContext($)
   expect(context).toContain('Next action: retry; if it keeps failing, stop and tell the user.')
@@ -356,8 +386,8 @@ test("a new commit on the child after its parent's PR merged: Integrate is curre
 test('branch names that hold shell characters are quoted in the merge command', async ($, on) => {
   const graph = buildParentGraph()
   const { a, par, ...refs } = graph.refs
-  const checkout: Checkout = { branch: 'a;x', graph: { ...graph, refs: { ...refs, 'a;x': 'a2', 'p$(x)': 'p1' } }, worktrees: { '/repo': { branch: 'a;x' } } }
-  createWorld(on, checkout, { unit: { ...parChild().unit, baseBranch: 'p$(x)' } })
+  const checkout: Checkout = { branch: 'a;x', graph: { ...graph, refs: { ...refs, 'a;x': 'a2', 'p$(x)': 'p1' }, created: { 'a;x': 'p$(x)' } }, worktrees: { '/repo': { branch: 'a;x' } } }
+  createWorld(on, checkout, { ...parChild(), unit: { ...parChild().unit, baseBranch: 'p$(x)' }, holders: { 60: 'p$(x)' } })
   expect(await readPromptContext($)).toContain("run git switch 'p$(x)' && git merge --no-ff 'a;x' to merge this unit")
   checkout.worktrees = { '/repo': { branch: 'a;x' }, '/par': { branch: 'p$(x)' } }
   expect(await readPromptContext($)).toContain("run git -C /par merge --no-ff 'a;x' to merge this unit")

@@ -1,12 +1,13 @@
 import { runGit } from '../lib/git'
 import { branchFirstInstruction } from '../domain/requirements'
+import { describeReadFailure } from '../domain/read-direction'
 import { deny } from '../domain/verdicts'
 import type { Verdict } from '../domain/verdicts'
 import { toStringOrEmpty } from '../lib/json'
 import { normalizePath, toRepoRelative } from '../lib/paths'
 import type { EnginePort } from './engine-port'
 import { createReadPort } from './read-port'
-import { readCommonDir, recordsPath } from './record-store'
+import { readCommonDir, recordsPath } from './record-paths'
 import { readGit } from './repository'
 
 interface PlacedPath { path: string; directory: string }
@@ -22,8 +23,11 @@ export async function judgeToolCall(engine: EnginePort, args: Record<string, unk
   const input = toStringOrEmpty(args.file_path ?? args.notebook_path)
   if (!input.startsWith('/')) return deny('a file write requires an absolute path', 'pass an absolute path, then retry')
   // why: a git that cannot run rejects here, even for scratch files, so the tool.call catch fails closed.
-  const common = await readCommonDir(port)
-  if (!common) return { decision: 'allow' }
+  const commonRead = await readCommonDir(port)
+  // read site: call-judgement.judgeToolCall.common
+  if (commonRead.kind === 'unreadable') throw new Error(`cannot judge the file write: ${describeReadFailure(commonRead.failure)}`)
+  if (commonRead.kind === 'absent') return { decision: 'allow' }
+  const common = commonRead.value
   const sessionCommon = (await placePath(port, common)).path
   const records = (await placePath(port, recordsPath(sessionCommon))).path
   const resolved = await placePath(port, input)
@@ -44,8 +48,11 @@ export async function judgeToolCall(engine: EnginePort, args: Record<string, unk
   const head = await runGit(port.processes, ['-C', root, 'symbolic-ref', '-q', 'HEAD'])
   if (head.exitCode === 1) return { decision: 'allow' }
   if (head.exitCode !== 0) throw new Error('cannot read the checkout branch')
-  const git = await readGit(port)
-  if (!git) throw new Error('cannot read the default branch')
+  const read = await readGit(port)
+  // read site: call-judgement.judgeToolCall
+  if (read.kind === 'unreadable') throw new Error(`cannot read the default branch: ${describeReadFailure(read.failure)}`)
+  if (read.kind === 'absent') throw new Error('cannot read the default branch')
+  const git = read.value
   return head.stdout.trim() === `refs/heads/${git.base}`
     ? deny(`writing on the default branch (${git.base})`, `${branchFirstInstruction}, then retry`)
     : { decision: 'allow' }

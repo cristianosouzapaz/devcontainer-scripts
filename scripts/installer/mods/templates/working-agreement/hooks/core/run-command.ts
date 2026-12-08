@@ -7,6 +7,9 @@ import type { EnginePort } from './engine-port'
 export type CommandRun = (EndedCommand | CancelledCommand | TimedOutCommand) & { start: CommandStart }
 /** Whether the wrapper's start token arrived: started, never seen, a first output that was not the token, or no spawn at all for a request already stopped. */
 type CommandStart = 'started' | 'unstarted' | 'unconfirmed' | 'unspawned'
+/** Whether a command started: only once the wrapper's start token was pulled, unknown once it may have, none once it provably did not. */
+export type StartFact = 'started' | 'unknown' | 'none'
+
 /** Holds a command that ended or timed out without cancellation. */
 export type FinishedCommand = EndedCommand | TimedOutCommand
 interface EndedCommand { kind: 'ended'; code: number | null; signal: string | null; duration: number }
@@ -95,6 +98,31 @@ kill -KILL "-$pgid" 2>/dev/null || :`
 const findFailing = `grep -E '${failingPattern}' "$1" | head -n ${failingLinesCap}; :`
 const finishLog = `set -e; log=$1; footer=$2; if [ -s "$log.overflow" ]; then head -c ${logCapBytes} "$log" >"$log.tmp"; mv -f "$log.tmp" "$log"; printf "\\n[output truncated]\\n" >>"$log"; cat "$log.output" >>"$log"; fi; printf "\\n%s\\n" "$footer" >>"$log"; cat "$log.output"; rm -f "$log.output" "$log.output.chunk" "$log.output.next" "$log.overflow" "$log.tmp" "$log.pgid"`
 
+/** The engine's "cannot start": the spawn's first pull rejected before any piece arrived, so nothing of the command ran. */
+export class SpawnError extends Error {}
+
+/**
+ * Tells whether a command run started, from what its wrapper said: only an ended stream with no token proves nothing started, and a stop
+ * or a timeout between the spawn and the token leaves it unknown.
+ * @param run - The command run.
+ * @returns The start fact.
+ */
+export function startFactOf(run: CommandRun): StartFact {
+  if (run.start === 'started') return 'started'
+  if (run.start === 'unspawned') return 'none'
+  return run.start === 'unstarted' && run.kind === 'ended' ? 'none' : 'unknown'
+}
+
+/**
+ * Raises a start fact to the higher of two.
+ * @param left - One fact.
+ * @param right - The other.
+ * @returns The higher: started over unknown over none.
+ */
+export function maxStartFact(left: StartFact, right: StartFact): StartFact {
+  const order: StartFact[] = ['none', 'unknown', 'started']
+  return order[Math.max(order.indexOf(left), order.indexOf(right))] ?? 'none'
+}
 /**
  * Returns the command's exact exit status or the mod's cancellation or timeout stop; a stop ends the command's whole process group before the
  * stream closes, and a request already stopped spawns nothing.
@@ -121,11 +149,18 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
   const stream = port.processes.spawn({ argv: ['sh', '-c', leader, 'verify', request.log,
     `\nargv: ${JSON.stringify(request.argv)}\ncwd: ${request.cwd}\ntree: ${request.tree}`, ...request.argv], cwd: request.cwd })
   const result: RunState = { kind: 'ended', status: { code: null, signal: null } }
-  const pull: { done: boolean; start: CommandStart } = { done: false, start: 'unstarted' }
+  const pull: { done: boolean; start: CommandStart; isPulled: boolean; isOver: boolean; isSpawnFailed: boolean } = { done: false, start: 'unstarted', isPulled: false, isOver: false, isSpawnFailed: false }
+  // why: a rejection of the first pull, before any piece arrived, is the engine's documented "cannot start", so nothing of the command ran.
+  const next = (): ReturnType<typeof stream.next> => stream.next().catch((error: unknown) => {
+    if (pull.isPulled || pull.isOver) throw error
+    pull.isSpawnFailed = true
+    throw new SpawnError(formatErrorLine(error))
+  })
   try {
     while (true) {
-      const pulled = await Promise.race([stream.next(), stop, timeout])
+      const pulled = await Promise.race([next(), stop, timeout])
       if (pulled === 'cancelled' || pulled === 'timeout') { result.kind = pulled; break }
+      pull.isPulled = true
       if (pulled.done) { pull.done = true; result.status = pulled.value; break }
       if (pull.start !== 'unstarted' || pulled.value.stream !== 'stdout') continue
       pull.start = startToken.test(pulled.value.text) ? 'started' : 'unconfirmed'
@@ -133,8 +168,9 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
       else request.onStartUnconfirmed?.(`its first output was ${JSON.stringify(pulled.value.text.slice(0, 80))}, not the wrapper's start token`)
     }
   } finally {
+    pull.isOver = true
     try {
-      if (!pull.done) {
+      if (!pull.done && !pull.isSpawnFailed) {
         const killed = await executeProcess(port.processes, ['sh', '-c', killGroup, 'verify-kill', request.log])
         if (killed.exitCode !== 0) request.onKillFailed?.(killed.stderr.trim() || `the group kill exited ${killed.exitCode}`)
       }
@@ -142,6 +178,7 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
     finally {
       // why: an abandoned dispatch does not terminate the child unless the consumer leaves the stream.
       try { await stream.return({ code: null, signal: null }) }
+      catch (error) { if (!pull.isSpawnFailed) throw error }
       finally {
         control.abort()
         request.signal.removeEventListener('abort', onAbort)

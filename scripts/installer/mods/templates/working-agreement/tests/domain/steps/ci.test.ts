@@ -3,8 +3,8 @@ import { expect } from 'claude-code/testing'
 import { test } from '../../support/kit'
 import { pushedCloseOut } from '../../support/builders'
 import { readFlowStatus, readPromptContext } from '../../support/helpers'
-import { common, createWorld, linearGraph, root } from '../../support/world'
-import type { Gate, Options } from '../../support/world'
+import { common, createGate, createWorld, linearGraph, root } from '../../support/world'
+import type { Options } from '../../support/world'
 
 interface CiCase { name: string; extra: Options; fact: string; isDone: boolean }
 
@@ -17,12 +17,12 @@ const cases: CiCase[] = [
   { name: 'zero checks with an incomplete Actions run', extra: { workflowRuns: { c1: [{ name: 'CI', path: '.github/workflows/ci.yml', status: 'queued' }] } }, fact: 'CI pending: CI', isDone: false },
   { name: 'zero checks with an incomplete unnamed Actions run', extra: { workflowRuns: { c1: [{ name: null, path: '.github/workflows/ci.yml', status: 'queued' }] } }, fact: 'CI pending: .github/workflows/ci.yml', isDone: false },
   { name: 'zero checks with only completed Actions runs', extra: { workflowRuns: { c1: [{ name: 'CI', path: '.github/workflows/ci.yml', status: 'completed' }] } }, fact: '✓ PR #5', isDone: true },
-  { name: 'zero checks with Actions runs unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/actions/runs' }, fact: 'CI unreadable', isDone: false },
+  { name: 'zero checks with Actions runs unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/actions/runs' }, fact: 'the checks reported on the slice end: gh could not run', isDone: false },
   { name: 'rules forbidden', extra: { rulesError: 403 }, fact: '✓ PR #5', isDone: true },
   { name: 'rules not found', extra: { rulesError: 404 }, fact: '✓ PR #5', isDone: true },
-  { name: 'other rules failure', extra: { rulesError: 500 }, fact: 'CI unreadable', isDone: false },
-  { name: 'check runs unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/commits/c1/check-runs' }, fact: 'CI unreadable', isDone: false },
-  { name: 'statuses unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/commits/c1/status' }, fact: 'CI unreadable', isDone: false },
+  { name: 'other rules failure', extra: { rulesError: 500 }, fact: "the base branch's required checks: HTTP 500", isDone: false },
+  { name: 'check runs unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/commits/c1/check-runs' }, fact: 'the checks reported on the slice end: gh could not run', isDone: false },
+  { name: 'statuses unreadable', extra: { failing: 'gh api --paginate repos/{owner}/{repo}/commits/c1/status' }, fact: 'the checks reported on the slice end: gh could not run', isDone: false },
   { name: 'required context missing', extra: { rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'required' }] } }] }, fact: 'required check required missing', isDone: false },
   { name: 'required context passes', extra: { rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'required' }] } }], statuses: { c1: [{ context: 'required', state: 'success' }] } }, fact: '✓ PR #5', isDone: true },
   { name: 'required context matching is exact', extra: { rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Test' }] } }], statuses: { c1: [{ context: 'test', state: 'success' }] } }, fact: 'required check Test missing', isDone: false },
@@ -49,7 +49,7 @@ test('CI is read on the slice end even when the PR head is ahead', async ($, on)
 test('CI refresh recovers from an unreadable report and can turn red after green', async ($, on) => {
   const options: Options = { ...pushedCloseOut, rulesError: 500 }
   const { clock } = createWorld(on, { branch: 'feat', ahead: 1 }, options)
-  expect(await readFlowStatus($)).toContain('CI unreadable')
+  expect(await readFlowStatus($)).toContain("the base branch's required checks: HTTP 500")
   options.rulesError = undefined
   await clock.advance(61000)
   expect(await readFlowStatus($)).toContain('Start new session: /clear')
@@ -74,18 +74,18 @@ for (const before of ['pending', 'success']) {
 }
 
 test('a ref change returns before its slow GitHub read ends, and the pane repaints once the read does', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const options: Options = { ...pushedCloseOut, statuses: { c1: [{ context: 'test', state: 'pending' }] } }
   const { clock, views } = createWorld(on, { branch: 'feat', ahead: 1 }, options)
   await readFlowStatus($)
-  options.rulesGate = new Promise<void>(resolve => { gate.open = resolve })
+  options.rulesGate = gate.promise
   options.statuses = { c1: [{ context: 'test', state: 'failure' }] }
   const handled = { isDone: false }
   const changed = $.classic.FileChanged({ file_path: `${common}/HEAD`, event: 'change' }).then(() => { handled.isDone = true })
   await clock.settle()
   expect(handled.isDone).toBe(true)
   expect(views.at(-1)?.steps.find(step => step.id === 'pr')?.fullDetail).not.toBe('CI failing: test')
-  gate.open?.()
+  gate.open()
   await changed
   await clock.settle()
   expect(views.at(-1)?.steps.find(step => step.id === 'pr')?.fullDetail).toBe('CI failing: test')

@@ -4,9 +4,10 @@ import { formatError } from '../lib/result'
 import type { EnginePort } from './engine-port'
 import { UnansweredRenameError, hostLockPath, withHostLock } from './host-lock'
 import type { HeldLock } from './host-lock'
-import { LostFenceError, readCommonDir } from './record-store'
+import { LostFenceError, readCommonDir } from './record-paths'
 import { clearFault, raiseFault } from './fault-registry'
 import { describePublishFault } from '../domain/liveness'
+import { describeReadFailure } from '../domain/read-direction'
 
 /** How a fenced publish ended: written, written or not as its holder ended before answering the rename, or refused with nothing written. */
 export type PublishOutcome = 'confirmed' | 'unknown' | 'refused'
@@ -20,7 +21,7 @@ const holds = moduleState(() => ({ nonce: crypto.randomUUID().replaceAll('-', ''
 const publishStripes = 16
 
 /**
- * Names the host lock every publish of a session's activity record and session mirror takes: one of a fixed set of stripes, created once
+ * Names the host lock every publish of a session's mirror takes: one of a fixed set of stripes, created once
  * and never removed like the Verify and spawn locks, so the lock files stay bounded and no unlink can split two loads onto two inodes.
  * @param common - The git common directory.
  * @param sessionId - The session.
@@ -43,11 +44,18 @@ export function publishLockPath(common: string, sessionId: string): string {
  * @param file - The record the publish writes, which the row names.
  * @param work - The publish, given the hold.
  * @returns Confirmed when the publish ran to its end under the lock; unknown when its holder ended before answering its rename;
- * refused otherwise, having written nothing.
+ * refused otherwise, having written nothing, a failed read of the common directory held as the record's publish fault.
  */
 export async function publishFenced(port: EnginePort, file: string, work: (held: HeldLock) => Promise<void>): Promise<PublishOutcome> {
-  const common = await readCommonDir(port)
-  if (!common) return 'refused'
+  const read = await readCommonDir(port)
+  // read site: session-publish.publishFenced
+  if (read.kind === 'unreadable') {
+    const text = `the publish of ${file} wrote nothing: ${describeReadFailure(read.failure)}; each tick tries again`
+    raiseFault(`publish:${file}`, { kind: 'publish-fault', text, cause: text })
+    return 'refused'
+  }
+  if (read.kind === 'absent') return 'refused'
+  const common = read.value
   const sessionId = await port.readSessionId()
   const lock = publishLockPath(common, sessionId)
   const started = await port.now()
@@ -62,7 +70,7 @@ export async function publishFenced(port: EnginePort, file: string, work: (held:
   const fault: PublishFault | null = outcome.kind === 'done' ? outcome.value === 'lost' || outcome.value === 'unknown' ? { kind: outcome.value, lock } : outcome.value ? { kind: 'write', lock, cause: outcome.value.cause } : null
     : outcome.kind === 'timeout' ? { kind: 'timeout', lock, waitedMs: await port.now() - started, check: `perl ${await port.readPluginRoot()}/scripts/host-lock.pl list ${lock}` }
       : { kind: 'failed', lock, cause: outcome.kind === 'failed' ? outcome.error : 'the wait was cancelled' }
-  if (fault) raiseFault(`publish:${file}`, { row: 'Process', text: describePublishFault(file, fault), cause: fault.kind === 'write' ? fault.cause : describePublishFault(file, fault) })
+  if (fault) raiseFault(`publish:${file}`, { kind: 'publish-fault', text: describePublishFault(file, fault), cause: fault.kind === 'write' ? fault.cause : describePublishFault(file, fault) })
   else clearFault(`publish:${file}`)
   return !fault ? 'confirmed' : fault.kind === 'unknown' ? 'unknown' : 'refused'
 }

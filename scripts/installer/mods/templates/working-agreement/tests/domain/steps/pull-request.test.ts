@@ -10,7 +10,11 @@ import { test } from '../../support/kit'
 import { buildParentPullRequest, buildPullRequest, diagnosisComment, fixed, noFlow, pushedCloseOut, trivialFlow } from '../../support/builders'
 import { declareFlow, endTurn, readFlowStatus, readPromptContext, readStepStates, startSkill } from '../../support/helpers'
 import { buildChildEntry, buildRoundPullRequest, parentCheckout, readObservedEndFile, roundCloseOut, seedChildren, seedObservedEnd, withCommit, withoutBranch } from '../../support/parallel-worktrees'
-import { createWorld, linearGraph, records } from '../../support/world'
+import { readCandidates } from '../../../hooks/core/unit-github'
+import { readUnitSlice } from '../../../hooks/core/unit-slice'
+import { readGitState } from '../../../hooks/lib/git'
+import { renewModuleState, replaceModuleState } from '../../../hooks/lib/module-state'
+import { createTestPort, createWorld, linearGraph, records } from '../../support/world'
 import type { Checkout, Options, World } from '../../support/world'
 
 test('a pushed slice with an open PR closing every issue and green CI completes PR without running a skill', async ($, on) => {
@@ -100,16 +104,100 @@ test('several open PRs from the unit branch are refused by name instead of picki
   expect(status).not.toContain('✓ PR')
 })
 
-test('a capped candidate list is unchecked instead of selecting a PR', async ($, on) => {
-  createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, prsHasNextPage: true })
-  expect(await readFlowStatus($)).toContain('▸ PR · GitHub unreachable')
+test('a capped candidate list is unchecked instead of selecting a PR, and named as unreadable, never unreachable', async ($, on) => {
+  const { views } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, prsHasNextPage: true })
+  const status = await readFlowStatus($)
+  expect(status).toContain("▸ PR · the unit's PRs: PR candidate list incomplete or unreadable")
+  expect(status).not.toContain('unreachable')
+  await endTurn($)
+  expect(views.at(-1)?.steps.find(step => step.id === 'pr')?.detail).toBe('PR unreadable')
 })
 
 test('an incomplete closing-issues connection is unchecked instead of guessing the PR closures', async ($, on) => {
   createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, prs: [buildPullRequest({
     closingIssuesReferences: { nodes: [{ number: 1 }, { number: 2 }], pageInfo: { hasNextPage: true } },
   })] })
-  expect(await readFlowStatus($)).toContain('▸ PR · GitHub unreachable')
+  expect(await readFlowStatus($)).toContain("▸ PR · the unit's PRs: PR candidate list incomplete or unreadable")
+})
+
+// why: gh's own words for a refusal no retry changes, a rate limit with its wait, and a request that never connected.
+const forbidden = { exitCode: 1, stderr: 'HTTP 403: Resource not accessible by integration' }
+const limited = { exitCode: 1, stdout: 'retry-after: 60\n', stderr: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' }
+const dialTimeout = { exitCode: 1, stderr: 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout' }
+/** The fact a Close out's PR step shows for child `b` (issue 3) deleted before any session observed its end. */
+const neverObserved = '▸ PR #10 · child #3: end never observed (branch deleted) — verify it is merged, then add Closes #3 to the PR or close #3'
+const isCandidateRead = (args: string[]): boolean => args.join(' ').includes('head=feat')
+const isComparison = (args: string[]): boolean => args.join(' ').includes('/compare/')
+
+/**
+ * Reads the unit branch's candidates straight through the engine port, on module state of its own so no later test inherits it.
+ * @param world - The world the port answers from.
+ * @returns The read failure, or an empty string when the read succeeded.
+ */
+async function readCandidateFailure(world: World): Promise<string> {
+  const saved = renewModuleState()
+  try {
+    const read = await readCandidates(createTestPort(world), 'feat')
+    return read.isOk ? '' : read.error
+  } finally {
+    replaceModuleState(saved)
+  }
+}
+
+test('a logged-out probe fails the candidate read by its cause, never as unreachable', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, isLoggedOut: true })
+  expect(await readCandidateFailure(world)).toBe('not authenticated — run gh auth login')
+})
+
+test('a probe that cannot connect fails the candidate read as unreachable with its error', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => args.join(' ').startsWith('api user') ? dialTimeout : undefined })
+  const failure = await readCandidateFailure(world)
+  expect(failure).toMatch(/^GitHub unreachable/)
+  expect(failure).toContain(dialTimeout.stderr)
+})
+
+for (const [label, isRead, what] of [['candidate', isCandidateRead, "the unit's PRs"], ['comparison', isComparison, 'the PR heads compared with the slice end']] as const) {
+  test(`a transient ${label} read failure shows GitHub unreachable with gh's error and advises a retry`, async ($, on) => {
+    createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => isRead(args) ? dialTimeout : undefined })
+    const status = await readFlowStatus($)
+    expect(status).toContain(`▸ PR · ${what}: GitHub unreachable after 3 attempts: ${dialTimeout.stderr}`)
+    expect(await readPromptContext($)).toContain('retry; if it keeps failing, stop and tell the user')
+  })
+
+  test(`a permanent ${label} read failure names the read and quotes its error, never as unreachable`, async ($, on) => {
+    createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => isRead(args) ? forbidden : undefined })
+    const status = await readFlowStatus($)
+    expect(status).not.toContain('unreachable')
+    expect(status).toContain(`▸ PR · ${what}: ${forbidden.stderr}`)
+    const context = await readPromptContext($)
+    expect(context).toContain(`stop and tell the user: ${what}: ${forbidden.stderr}`)
+    expect(context).not.toContain('retry;')
+  })
+}
+
+test('a transient CI read keeps GitHub unreachable and the retry, with the read and gh\'s error in the detail', async ($, on) => {
+  createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => args.join(' ').includes('/check-runs') ? dialTimeout : undefined })
+  const status = await readFlowStatus($)
+  expect(status).toContain(`▸ PR #5 · the checks reported on the slice end: GitHub unreachable after 3 attempts: ${dialTimeout.stderr}`)
+  expect(await readPromptContext($)).toContain('retry; if it keeps failing, stop and tell the user')
+})
+
+test('a permanent CI read failure shows CI unreadable with its error and tells the user, never a retry', async ($, on) => {
+  const { views } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => args.join(' ').includes('/check-runs') ? forbidden : undefined })
+  expect(await readFlowStatus($)).toContain(`▸ PR #5 · the checks reported on the slice end: ${forbidden.stderr}`)
+  await endTurn($)
+  expect(views.at(-1)?.steps.find(step => step.id === 'pr')?.detail).toBe('CI unreadable')
+  const context = await readPromptContext($)
+  expect(context).toContain(`stop and tell the user: the checks reported on the slice end: ${forbidden.stderr}`)
+  expect(context).not.toContain('retry;')
+})
+
+test('a rate-limited candidate read quotes its wait in the fact and the next action', async ($, on) => {
+  createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, gh: args => isCandidateRead(args) ? limited : undefined })
+  const status = await readFlowStatus($)
+  expect(status).not.toContain('unreachable')
+  expect(status).toContain('rate limited, retry after 60 s')
+  expect(await readPromptContext($)).toMatch(/stop and tell the user: [^\n]*rate limited, retry after 60 s/)
 })
 
 test('a complete hundred-candidate connection can select a PR', async ($, on) => {
@@ -162,25 +250,22 @@ test('a Fix PR requires its issue closures without a diagnosis comment link', as
   expect(await readFlowStatus($)).toContain('Start new session: /clear')
 })
 
-test('every PR next action records uncaptured context once, except a retry', () => {
+test('every PR next action records uncaptured context once, except a retry or a failed read', () => {
   const flow = flowDefinitions.flows['close-out']!
   const pr = flow.steps.find(step => step.observe === 'pr.created')!
-  const position: Position = { flow, unit: createEmptyUnit(), git: null, slice: null, states: [], current: null,
+  const position: Position = { flow, unit: createEmptyUnit(), git: { kind: 'absent' }, slice: null, states: [], current: null,
     verify: { fact: '', isVerified: false, isReached: false }, checks: 'off', isConcluded: false }
   const session = createEmptySession('sid')
   const clause = 'before the unit counts as finished, record on the issue or PR any session context no issue captured (a dead end explored, an approach ruled out)'
   for (const skill of [pr.skill, undefined]) {
     for (const pullRequest of [undefined, { number: 5, state: 'OPEN' as const }]) {
-      for (const factCode of [undefined, 'push-required', 'github-unreachable', 'ci-unreadable'] as const) {
+      for (const factCode of [undefined, 'push-required', 'github-unreachable', 'read-failed'] as const) {
         const instruction = describeRequirement({ step: { ...pr, skill }, state: 'current', factCode, isError: false, isWaitingApproval: false }, session, { ...position, pullRequest })
-        expect(instruction.split(clause).length - 1).toBe(factCode === 'github-unreachable' || factCode === 'ci-unreadable' ? 0 : 1)
+        expect(instruction.split(clause).length - 1).toBe(factCode === 'github-unreachable' || factCode === 'read-failed' ? 0 : 1)
       }
     }
   }
 })
-
-/** The fact a Close out's PR step shows for child `b` (issue 3) deleted before any session observed its end. */
-const neverObserved = '▸ PR #10 · child #3: end never observed (branch deleted) — verify it is merged, then add Closes #3 to the PR or close #3'
 
 /**
  * Creates the Close out on `par` for issue 1, with child units of `par` left in another chat's records.
@@ -209,6 +294,27 @@ test("a Close out on an integration branch requires only its declared issues and
   expect(await readFlowStatus($)).toContain('▸ PR #10 · missing Closes #3')
   await startSkill($, 'create-pr')
   expect(await readPromptContext($)).toContain('update PR #10 (body must carry Closes #1, Closes #3)')
+})
+
+// contract: a Close out whose integrated child's count read exits 128 waits for its children, never dropping that child's issue
+test("a Close out whose integrated child's count read exits 128 waits for its children, never completing PR without the child's issue", async ($, on) => {
+  const [checkout, children] = integrated()
+  const fault = { command: '', isArmed: false }
+  const world = createWorld(on, checkout, { ...roundCloseOut, prs: [buildRoundPullRequest('mpar', [1, 2])],
+    failRun: argv => fault.isArmed && argv.slice(2).join(' ') === fault.command ? { exitCode: 128, stderr: 'fatal: lock held' } : undefined })
+  await world.ready
+  await seedChildren(world, children)
+  expect(await readFlowStatus($)).toContain('▸ PR #10 · missing Closes #3')
+  const port = createTestPort(world)
+  const state = await readGitState(port.processes, await port.readPluginRoot())
+  const child = children[1]!
+  const read = state.kind === 'found' ? await readUnitSlice(port, child.identity, child, state.value) : null
+  if (!read?.isOk || !read.value) throw new Error("child b's slice is unreadable")
+  fault.command = `rev-list --count ${read.value.base}..${read.value.end}`
+  fault.isArmed = true
+  const status = await readFlowStatus($) ?? ''
+  expect(status).toContain('▸ PR · children unreadable: the commit count of ')
+  expect(status).not.toContain('✓ PR')
 })
 
 test("a Close out's PR that closes its declared issues and every integrated child's completes PR", async ($, on) => {
@@ -248,9 +354,18 @@ test('a child re-declared against the default branch leaves the required set', a
 
 test("unreadable children hold a Close out's PR step on a retry instead of requiring fewer issues", async ($, on) => {
   const [checkout, children] = integrated()
-  await createRound(on, checkout, [buildRoundPullRequest('mpar', [1])], children, { failing: 'gh api graphql -F owner={owner} -F name={repo} -f head=b ' })
+  await createRound(on, checkout, [buildRoundPullRequest('mpar', [1])], children, { gh: args => args.join(' ').includes('head=b') ? dialTimeout : undefined })
   expect(await readFlowStatus($)).toContain('▸ PR · children unreadable: ')
   expect(await readPromptContext($)).toContain('Next action: retry; if it keeps failing, stop and tell the user.')
+})
+
+test("children unreadable for good hold a Close out's PR step and tell the user the error, never a retry", async ($, on) => {
+  const [checkout, children] = integrated()
+  await createRound(on, checkout, [buildRoundPullRequest('mpar', [1])], children, { gh: args => args.join(' ').includes('head=b') ? forbidden : undefined })
+  expect(await readFlowStatus($)).toContain(`▸ PR · children unreadable: ${forbidden.stderr}`)
+  const context = await readPromptContext($)
+  expect(context).toContain(`stop and tell the user: children unreadable: ${forbidden.stderr}`)
+  expect(context).not.toContain('retry;')
 })
 
 test('a child merged into the parent, observed, then deleted stays integrated and required, judged on its observed end', async ($, on) => {
@@ -336,17 +451,19 @@ test("an unreadable issue of a child with an unknown end holds the Close out's P
   expect(await readFlowStatus($)).toContain('▸ PR · children unreadable: ')
 })
 
-test("an unparsable session mirror holds a Close out's PR step instead of dropping the children it may hold", async ($, on) => {
+test("an unparsable session mirror stops a Close out's status, naming the file, instead of dropping the children it may hold", async ($, on) => {
   const [checkout, children] = integrated()
   const world = createWorld(on, checkout, { ...roundCloseOut, prs: [buildRoundPullRequest('mpar', [1, 2, 3])] })
   await world.ready
   await seedChildren(world, children)
   world.files.set(`${records}/s/broken.json`, '{')
-  expect(await readFlowStatus($)).toContain('▸ PR · children unreadable: unreadable session mirror broken.json')
+  const status = await readFlowStatus($)
+  expect(status).toContain(`the session mirror ${records}/s/broken.json is unreadable: not JSON`)
+  expect(status).not.toContain('▸ PR')
 })
 
-test("a session mirror listing that fails holds a Close out's PR step instead of reading as no children", async ($, on) => {
+test("a session mirror listing that fails stops a Close out's status, naming the listing, instead of reading as no children", async ($, on) => {
   const [checkout, children] = integrated()
   await createRound(on, checkout, [buildRoundPullRequest('mpar', [1, 2, 3])], children, { listFailurePrefix: `${records}/s` })
-  expect(await readFlowStatus($)).toContain('▸ PR · children unreadable: ')
+  expect(await readFlowStatus($)).toContain(`the session mirrors in ${records}/s are unreadable: the listing failed`)
 })

@@ -1,15 +1,17 @@
 import { findFlow, hasDiagnoseStep, hasIssueTreeStep } from '../domain/flow-definitions'
 import type { GithubStatus, IssueInfo } from '../domain/records'
 import type { GithubFailure, IssueComment, IssueRead, ReadFailure, SubIssueInfo } from '../../types'
-import { probeGithub, readIssue, readIssueComments, readSubIssues } from '../lib/github'
+import { unreachable } from '../lib/gh-call'
+import { probeGithub, readIssue, readIssueComments } from '../lib/github'
+import { readAncestors, readCause, readMarkedChildren } from '../lib/hierarchy'
 import type { IssueSnapshot } from '../lib/github'
 import type { ProcessPort } from '../lib/process'
 import { createLimiter } from '../lib/queue'
-import { fail, firstLineOf } from '../lib/result'
+import { fail, firstLineOf, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { updateSession } from './record-store'
-import type { VersionedSession } from './record-store'
+import { updateSession } from './session-records'
+import type { VersionedSession } from './session-records'
 import { sessionMemory, withRecordLock } from './session-memory'
 import { githubTtlMs } from './timing'
 
@@ -18,6 +20,8 @@ export interface IssueAnswer {
   issue: Result<IssueSnapshot>
   comments: Result<IssueComment[]> | undefined
   subIssues: Result<SubIssueInfo[]> | undefined
+  /** The issue's ancestor chain, nearest first, which delegation judges coverage on. */
+  ancestors: Result<number[]>
 }
 
 /** An issue's info merged from one answer, and why part of that answer failed, null when all of it succeeded. */
@@ -30,6 +34,23 @@ interface SyncOptions { isForced?: boolean; isProbeForced?: boolean }
 const probeReuseMs = 1000
 // why: Every issue starts up to three gh reads at once; a unit with many issues must not start them all together.
 const ghConcurrency = 4
+/** Marks the error a cache-only observation throws on a GitHub fact its cache lacks. */
+const cacheMissMark = 'GitHub fact not cached'
+
+/**
+ * Tells whether an error is a cache-only observation's refusal to read GitHub.
+ * @param error - The thrown value.
+ * @returns Whether the observation needs a full read.
+ */
+export const isGithubCacheMiss = (error: unknown): boolean => error instanceof Error && error.message === cacheMissMark
+
+/**
+ * Refuses a GitHub read in a cache-only observation, before any cache entry is written.
+ * @param port - The observation's port.
+ */
+export function refuseUncached(port: EnginePort): void {
+  if (port.isGithubCacheOnly) throw new Error(cacheMissMark)
+}
 
 /**
  * Reads whether GitHub is reachable, probing at most once a minute unless forced.
@@ -80,6 +101,16 @@ function readGoodInfo(previous: IssueInfo | undefined): IssueRead | undefined {
 }
 
 /**
+ * Strips the ancestor chain and its failure from stored facts, so a merge sets them afresh.
+ * @param info - The stored facts.
+ * @returns The facts without the chain.
+ */
+function dropChain(info: IssueRead): IssueRead {
+  const { ancestors, ancestorsFailure, ...rest } = info
+  return rest
+}
+
+/**
  * Merges what GitHub answered for an issue into its stored info, keeping the last good facts wherever a read failed.
  * @param previous - The stored info, if any.
  * @param answer - What GitHub answered.
@@ -87,11 +118,18 @@ function readGoodInfo(previous: IssueInfo | undefined): IssueRead | undefined {
  */
 export function mergeIssue(previous: IssueInfo | undefined, answer: IssueAnswer): IssueMerge {
   const kept = readGoodInfo(previous)
-  if (!answer.issue.isOk) return { info: kept ?? { error: `GitHub read failed (${firstLineOf(answer.issue.error)})` }, error: answer.issue.error }
+  // why: a chain that could not be read keeps the last one read beside the failed refresh, which coverage reads afresh rather than trust.
+  const chain = answer.ancestors.isOk ? { ancestors: answer.ancestors.value }
+    : { ...kept?.ancestors ? { ancestors: kept.ancestors } : {}, ancestorsFailure: { error: firstLineOf(answer.ancestors.error) } }
+  // why: an outage that fails both reads keeps the last good facts whole, so a unit stays delegated through it; a chain read fresh still replaces the kept one.
+  if (!answer.issue.isOk) {
+    const info = kept ? answer.ancestors.isOk ? { ...dropChain(kept), ...chain } : kept : { error: `GitHub read failed (${firstLineOf(answer.issue.error)})` }
+    return { info, error: answer.issue.error }
+  }
   const { comments, subIssues, issue: { value: issue } } = answer
-  const failed = [comments, subIssues].find(read => read && !read.isOk)
+  const failed = [comments, subIssues, answer.ancestors].find(read => read && !read.isOk)
   return {
-    info: { state: issue.state, title: issue.title, url: issue.url, labels: issue.labels,
+    info: { state: issue.state, title: issue.title, url: issue.url, labels: issue.labels, ...issue.parent === undefined ? {} : { parent: issue.parent }, ...chain,
       ...(comments ? { comments: keepList(comments, kept?.comments) } : {}), ...(subIssues ? { subIssues: keepList(subIssues, kept?.subIssues) } : {}) },
     error: failed && !failed.isOk ? failed.error : null,
   }
@@ -106,10 +144,13 @@ export function mergeIssue(previous: IssueInfo | undefined, answer: IssueAnswer)
  */
 async function readIssueAnswer(processes: ProcessPort, flow: string | null, number: number): Promise<IssueAnswer> {
   const definition = findFlow(flow)
-  const [issue, comments, subIssues] = await Promise.all([readIssue(processes, number),
+  // why: the recorded sub-issue state keeps the lowercase form the Map and Tickets judgements compare against.
+  const [issue, comments, subIssues, ancestors] = await Promise.all([readIssue(processes, number),
     hasDiagnoseStep(definition) ? readIssueComments(processes, number) : undefined,
-    hasIssueTreeStep(definition) ? readSubIssues(processes, number) : undefined])
-  return { issue, comments, subIssues }
+    hasIssueTreeStep(definition) ? readMarkedChildren(processes, number) : undefined, readAncestors(processes, [number])])
+  return { issue, comments, ancestors: ancestors.isOk ? succeed((ancestors.value.get(number) ?? []).map(ancestor => ancestor.number)) : ancestors,
+    subIssues: subIssues?.isOk ? succeed(subIssues.value.map(child => ({ number: child.number, state: child.state.toLowerCase(), labels: child.labels, writeId: child.writeId })))
+      : subIssues && fail(readCause(subIssues.error)) }
 }
 
 /**
@@ -119,6 +160,17 @@ async function readIssueAnswer(processes: ProcessPort, flow: string | null, numb
  */
 function describeUnavailable(github: GithubStatus): string {
   return github === 'unauth' ? 'not authenticated — run gh auth login' : firstLineOf(sessionMemory.githubError?.trim() ?? '') || 'unreachable'
+}
+
+/**
+ * Words a probe that did not connect as a read failure, so the `unreachable` prefix alone marks it transient: a logged-out gh is
+ * named by its cause with no prefix, since no retry fixes it. The reason is the probe's own, never an earlier issue read's.
+ * @param github - The probe's status, other than connected.
+ * @returns The failure a read refused by the probe reports.
+ */
+export function describeProbeFailure(github: GithubStatus): string {
+  const reason = describeUnavailable(github)
+  return github === 'unauth' || reason.startsWith(unreachable) ? reason : `${unreachable}: ${reason}`
 }
 
 /**
@@ -202,7 +254,7 @@ export async function syncIssues(port: EnginePort, held: VersionedSession, optio
   const github = await readGithubStatus(port, isProbeForced && sessionMemory.githubCache?.status !== 'connected')
   const reason = github === 'connected' ? null : describeUnavailable(github)
   const answers = reason === null ? await readIssueAnswers(port.processes, session.flow, session.issues)
-    : session.issues.map((): IssueAnswer => ({ issue: fail(reason), comments: undefined, subIssues: undefined }))
+    : session.issues.map((): IssueAnswer => ({ issue: fail(reason), comments: undefined, subIssues: undefined, ancestors: fail(reason) }))
   return withRecordLock(async () => {
     const outcome: { error: string | null; isApplied: boolean } = { error: null, isApplied: false }
     const written = await updateSession(port, current => {

@@ -1,15 +1,20 @@
 import type { Args, EventResult, Frozen, Next } from 'claude-code'
 
-import { bestEffort } from '../core/best-effort'
-import { recordDelegatedStep } from '../core/delegation'
+import { recordDelegatedStep } from '../core/delegation-write'
 import type { EnginePort } from '../core/engine-port'
+import { clearFault, raiseFault } from '../core/fault-registry'
 import { refreshView } from '../core/pane-view'
-import { readSession, updateSession, updateUnits } from '../core/record-store'
+import { updateUnits } from '../core/branch-units'
+import { readSession, updateSession } from '../core/session-records'
 import { withRecordLock } from '../core/session-memory'
 import { mergeUnique } from '../domain/records'
+import { delegableSkills } from '../domain/step-guards'
+import { describeReadFailure } from '../domain/read-direction'
+import { settle } from '../lib/result'
 
-// why: under delegation the coordinator may run only these user-step skills for the user; the others stay the user's.
-const delegableSkills = ['to-spec', 'to-tickets']
+/** The fault key of a skill step whose delegation could not be read. */
+const delegatedStepFault = 'delegated-step'
+
 
 /**
  * Records a started skill for the turn and for the unit; before a flow is declared, the session keeps it until the declaration credits it to the unit.
@@ -33,7 +38,16 @@ export async function handleSkillPrompt(port: EnginePort, event: Frozen<Args<'sk
     return true
   })
   if (!hasFlow) return next(event)
-  if (delegableSkills.includes(name)) await bestEffort(port, 'delegated step record', () => recordDelegatedStep(port, `/${name}`), false)
+  if (delegableSkills.includes(name)) {
+    // read site: skill.handleSkillPrompt
+    const recorded = await settle(recordDelegatedStep(port, `/${name}`, true))
+    // why: a throw is a failed write that may have landed, so only an unreadable judgement, which wrote nothing, says it was not recorded.
+    const fault = !recorded.isOk ? { cause: recorded.error, outcome: 'may have been recorded', check: '; check /flow status' } : recorded.value.kind === 'unreadable'
+      ? { cause: `whether this unit is delegated could not be read: ${describeReadFailure(recorded.value.failure)}`, outcome: 'was not recorded', check: '' } : null
+    // why: a skill has no reply of its own, so a step whose record is unknown is named on the pane until a later skill step is judged.
+    if (fault === null) clearFault(delegatedStepFault)
+    else raiseFault(delegatedStepFault, { kind: 'delegation-fault', cause: fault.cause, text: `/${name} ${fault.outcome} as delegated: ${fault.cause}${fault.check}` })
+  }
   await refreshView(port, { isQuiet: true })
   return next(event)
 }

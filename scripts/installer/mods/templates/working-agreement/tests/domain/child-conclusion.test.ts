@@ -5,7 +5,7 @@ import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, buildPullRequest, noFlow } from '../support/builders'
 import { declareFlow, readFlowStatus, readPromptContext } from '../support/helpers'
 import { buildChildEntry, parChild, readObservedEndFile, seedChildren, seedObservedEnd, withCommit, withoutBranch } from '../support/parallel-worktrees'
-import { createWorld, root } from '../support/world'
+import { createWorld, declarationFile, root } from '../support/world'
 import type { Checkout } from '../support/world'
 
 
@@ -148,4 +148,20 @@ test("with the child's own PRs unreadable, a merged parent PR that carries its s
   const status = await readFlowStatus($)
   expect(status).toContain('✓ Integrate · merged #9')
   expect(status).toContain('Start new session: /clear')
+})
+
+// contract: a child concluded in this process whose branch moved keeps its entry and declaration when its commit count cannot be read
+test('a sweep keeps a concluded child whose branch moved while its commit count is unreadable', async ($, on) => {
+  const fault = { isArmed: false }
+  const checkout = integratedCheckout()
+  const world = createWorld(on, checkout, { ...parChild(), prs: [buildParentPullRequest({ number: 9, headRefOid: 'ma' })],
+    failRun: argv => fault.isArmed && argv.join(' ').endsWith('rev-list --count p1..a3') ? { exitCode: 128, stderr: 'fatal: lock' } : undefined })
+  expect(await readFlowStatus($)).toContain('✓ Integrate · merged #9')
+  checkout.graph = withCommit(checkout.graph!, 'a3', ['a2'], 'a')
+  const declaration = await declarationFile(world.sessions.get('sid')!.units[0]!.identity)
+  expect(world.files.has(declaration)).toBe(true)
+  fault.isArmed = true
+  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  expect(world.sessions.get('sid')?.units).toHaveLength(1)
+  expect(world.files.has(declaration)).toBe(true)
 })

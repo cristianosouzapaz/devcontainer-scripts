@@ -1,39 +1,42 @@
 import { withPendingWrite, withStates } from '../domain/step-states'
-import { auditNotes, buildView, handoffNotes, inboxRow, scopeRows } from '../ui/view-model'
-import { bestEffort } from './best-effort'
-import { describeNoDelegation } from '../domain/delegation'
-import { lookUpDelegation, readLiveness, readOwnScope } from './delegation'
+import { buildView, handoffNotes, inboxRow, scopeRows as describeScopeRows } from '../ui/view-model'
+import { bestEffort, logFailure } from './best-effort'
+import { recoverClaim } from './produced'
+import { describeNoDelegation, describeUnreadableScope, listHeldIssues } from '../domain/delegation'
+import { readOwnScopeRecord } from './delegation'
+import { readLiveness } from './delegation-liveness'
+import { lookUpDelegation, recordedParents } from './delegation-coverage'
 import { logSteps } from './flow-log'
 import type { EnginePort } from './engine-port'
+import type { ViewReads } from './call-reads'
 import { createReadPort } from './read-port'
-import { isGithubCacheMiss } from './unit-github'
-import { describeViolation, refreshPrSnapshot } from './guarantees'
+import { describeViolation } from '../domain/violations'
 import { readDismissals } from './violation-store'
-import { clearIssuesFailure, readGithubFailure, readGithubStatus, syncIssues } from './github-sync'
+import { clearIssuesFailure, isGithubCacheMiss, readGithubFailure, readGithubStatus, syncIssues } from './github-sync'
 import { locatePosition } from './position'
-import { isProcessStarted, readKeptStarts, readLoadId, readProcessState } from './process-state'
-import { judgeTurnRunning } from './turn-evidence'
-import { readHolds } from './gate'
-import { noticeKey } from './attempts'
-import { describeHoldRow, describeStartNotices, pruneStartFaults } from './start-notices'
-import { readVersionedSession } from './record-store'
-import { readGit, readRepositoryRoot } from './repository'
+import { isTurnRunning } from './turn-evidence'
+import { readProcessState } from './process-state'
+import { readVersionedSession } from './session-records'
+import { describeRepositoryRow, readCommonDir } from './record-paths'
+import { readRepositoryRoot } from './repository'
 import { readRepositoryConfig } from './verify-config'
 import { facts } from '../domain/facts'
 import { reportHerdr } from './herdr'
-import { isTreeChangedRun, readRunDisplay, sessionMemory } from './session-memory'
+import { isTreeChangedRun, readRunDisplay, readUnrecordedRunDisplay, sessionMemory } from './session-memory'
 import { isCoordinatorSession } from '../domain/coordinator'
 import { countInbox } from './user-inbox'
 import { countDeadLetters } from './mail-retry'
-import type { KeyedRow } from '../ui/theme'
+import { toFlowRow } from '../domain/rows'
 import type { Session } from '../domain/records'
+import { createEmptySession } from '../domain/records'
 import type { Position } from '../domain/step-states'
-import type { FlowView, ProcessState } from '../../types'
-import { followApproval } from './approval-wake'
+import type { FlowRow, FlowView } from '../../types'
 import { moduleState } from '../lib/module-state'
-import { formatErrorLine } from '../lib/result'
+import { createQueue } from '../lib/queue'
+import { formatErrorLine, settle } from '../lib/result'
+import type { Judgement, Read, ReadFailure } from '../lib/read'
+import { describeReadFailure } from '../domain/read-direction'
 import { describeFaultRows } from './fault-registry'
-import { describeWaitingStarts, loadSuperseded } from '../domain/instruction'
 
 /** Settles every caller coalesced into one queued read once that read has run. */
 interface Settler { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }
@@ -52,8 +55,10 @@ interface RefreshOptions {
   generation?: number
   /** The signals this observation answers, for the transition log; the port's own cause when omitted. */
   causes?: string[]
-  /** No GitHub fact is read: one the cache lacks repaints the last observation and is left to a full read off the caller's path. */
+  /** No GitHub fact is read: one the cache lacks repaints the last observation and waits for the next full read. */
   isGithubCacheOnly?: boolean
+  /** What the calling tool call already read, which the observation takes instead of reading again. */
+  reads?: ViewReads
 }
 interface RefreshQueue { running: Promise<void> | null; queued: RefreshRequest | null; forcedGeneration: number }
 /** What one observation read, and how to draw it with the in-flight writes and turn as they stand when it paints. */
@@ -66,13 +71,22 @@ interface Observation {
   isTreeChanged: boolean
   /** Whether this chat's unit had a run in flight. */
   isRunLive: boolean
-  /** Whether the herdr report names the delegation. */
-  isDelegated: boolean
+  /** The order its refresh started in, which ranks a failed refresh against the views painted. */
+  started: number
+  /** Whether the unit is delegated or the coordinator delegates, which an unread lookup leaves unreadable, never no. */
+  delegated: Judgement
 }
-/** The last observation painted, which a call start repaints while a read is in flight, and the tail of the paint chain. */
-interface Painter { last: Observation | null; tail: Promise<void> }
+/** A failed refresh newer than every view painted: the Flow row that marks the view stale, and the order that refresh started in. */
+interface Stale { text: string; started: number }
+/**
+ * The last observation painted, which a call start repaints while a read is in flight, the refreshes started, the latest start of an
+ * observation painted, and the stale mark of a newer failed refresh.
+ */
+interface Painter { last: Observation | null; started: number; painted: number; stale: Stale | null }
 const refreshQueue = moduleState((): RefreshQueue => ({ running: null, queued: null, forcedGeneration: 0 }))
-const painter = moduleState((): Painter => ({ last: null, tail: Promise.resolve() }))
+const painter = moduleState((): Painter => ({ last: null, started: 0, painted: 0, stale: null }))
+// why: paints run one at a time, so the pane and the herdr report come from one position and a failed paint never stops the next.
+const paintQueue = moduleState(() => ({ run: createQueue() }))
 
 /**
  * Coalesces signals into one active read and at most one queued read, upgrading local reads to full reads.
@@ -167,57 +181,40 @@ async function drain(): Promise<void> {
  * @returns Once painted, or at once before any observation has painted.
  */
 async function repaint(engine: EnginePort, causes: string[]): Promise<void> {
-  const last = painter.last
-  if (last) await paint(createReadPort(engine), last, causes)
+  // why: the last observation is taken once the paints before it ran, so a repaint never puts back one a newer paint replaced while it waited.
+  await paint(createReadPort(engine), () => painter.last, causes)
 }
 
 /**
  * Paints an observation after any paint in progress, so the pane and the herdr report come from one position and reports never overlap.
  * @param port - The engine calls.
- * @param observation - The observation to draw.
+ * @param pick - Gives the observation to draw once the paints before it ran, or null for none.
  * @param causes - The signals it answers.
- * @returns Whether it was painted, false when skipped as the pane already shows a newer state.
+ * @returns Whether it was painted, false when skipped as there is none or the pane already shows a newer state.
  */
-function paint(port: EnginePort, observation: Observation, causes: string[]): Promise<boolean> {
-  const painted = painter.tail.then(async () => {
+function paint(port: EnginePort, pick: () => Observation | null, causes: string[]): Promise<boolean> {
+  return paintQueue.run(async () => {
+    const observation = pick()
+    if (!observation) return false
     const { session, version } = observation
     if (await isOutdated(port, session.sessionId, version)) return false
     sessionMemory.painted = { sessionId: session.sessionId, version }
     painter.last = observation
+    painter.painted = Math.max(painter.painted, observation.started)
+    if (painter.stale && observation.started > painter.stale.started) painter.stale = null
     const previous = await port.readView()
-    const { position, view } = observation.compose(previous)
+    const composed = observation.compose(previous)
+    const { position } = composed
+    const stale = painter.stale ? [toFlowRow({ kind: 'view-stale', value: painter.stale.text })] : []
+    const view = composed.view && stale.length ? { ...composed.view, notes: [...stale, ...composed.view.notes] } : composed.view
     if (position && view) logSteps(port, session, view.steps, position.slice, causes)
-    // why: a view is published only under this load's number, which a failed allocation leaves unknown, so it is taken again here rather than guessed; a newer load's view always stands.
-    const seq = sessionMemory.loadSeq ?? await claimLoadSeq(port, true)
-    // why: only the load the state records publishes, whatever number it holds, as one whose number came late, or that never recorded itself, may rank above a newer load; judged as the view is published, so a repaint of an earlier observation never slips past it.
-    const isReplaced = await readProcessState(port).then(held => !!held?.loadId && held.loadId !== readLoadId(), () => false)
-    if (seq !== null && !isReplaced && (JSON.stringify(previous) !== JSON.stringify(view) || !sessionMemory.isViewPublished)) sessionMemory.isViewPublished = await port.writeView(view, seq)
+    if (JSON.stringify(previous) !== JSON.stringify(view)) await port.writeView(view)
     await clearStaleRun(port, observation.isRunLive)
-    await reportHerdr(port, session, position, observation.dismissed, observation.isTreeChanged, observation.isDelegated)
-    // why: a delegated unit's approval comes from its coordinator's approve_unit, so a command typed in its own box is never the way.
-    await suggestCommand(port, observation.isDelegated ? undefined : position?.current?.command)
+    await reportHerdr(port, session, position, observation.dismissed, observation.isTreeChanged, observation.delegated)
+    // why: a delegated unit's approval comes from its coordinator's approve_unit, so a command typed in its own box is never the way, nor while the delegation is unread.
+    await suggestCommand(port, observation.delegated.kind === 'no' ? position?.current?.command : undefined)
     return true
   })
-  painter.tail = painted.then(() => undefined, () => undefined)
-  return painted
-}
-
-/**
- * Takes this load's number among the session's loads, which its views are published under, once: a failure leaves it unknown, noted,
- * and taken again by the next paint, so no view is ever published under a number the host did not give.
- * @param port - The engine calls.
- * @param isLate - Whether it is taken after the session start, by a paint, so the load may rank above one a reload started since.
- * @returns The number, or null while it cannot be taken.
- */
-export async function claimLoadSeq(port: EnginePort, isLate = false): Promise<number | null> {
-  if (sessionMemory.loadSeq !== null) return sessionMemory.loadSeq
-  // why: a number taken after the start may rank above a load a reload started since, so such a load paints nothing once it sees itself replaced.
-  sessionMemory.isLoadSeqLate = isLate
-  sessionMemory.loadSeq = await port.claimLoadSeq().catch((error: unknown) => {
-    port.logDebug(`working-agreement: this load's number was not taken (${error instanceof Error ? error.message : String(error)}); the next paint takes it again`)
-    return null
-  })
-  return sessionMemory.loadSeq
 }
 
 /**
@@ -261,92 +258,151 @@ async function clearStaleRun(port: EnginePort, isLive: boolean): Promise<void> {
 
 /**
  * Rebuilds the Flow pane's view from the stored session, writing it only when it changed. A cache-only observation that
- * needs a GitHub fact its cache lacks repaints the last observation and leaves the fact to a full read off its path.
+ * needs a GitHub fact its cache lacks repaints the last observation and leaves the fact to the next full read.
  *
  * @param engine - The engine calls.
  * @param options - How the observation runs.
  * @returns Once the pane and herdr reflect the observation.
  */
 export async function refreshView(engine: EnginePort, options: RefreshOptions = {}): Promise<void> {
+  // why: a pane refresh never changes a call's outcome, so a paint that throws after the caller's effect is logged, never rethrown.
+  await drawRefresh(engine, options).catch((error: unknown) => { engine.logDebug(`working-agreement: the pane paint failed: ${formatErrorLine(error)}`) })
+}
+
+/**
+ * Observes and paints one refresh, rejecting when a paint or repaint throws.
+ * @param engine - The engine calls.
+ * @param options - How the observation runs.
+ * @returns Once the pane and herdr reflect the observation.
+ */
+async function drawRefresh(engine: EnginePort, options: RefreshOptions): Promise<void> {
   const { isGithubCacheOnly = false, generation, causes = [engine.cause] } = options
   const port = createReadPort(engine, isGithubCacheOnly)
-  const observation = await observe(engine, port, { ...options, causes }).catch((error: unknown) => {
-    if (isGithubCacheMiss(error)) return null
-    throw error
-  })
-  if (!observation) {
-    engine.defer(() => { void bestEffort(engine, 'cache miss reread', () => reread(engine, true), undefined) })
-    return repaint(engine, causes)
-  }
+  painter.started += 1
+  const started = painter.started
+  // read site: pane-view.refreshView
+  const read = await observe(port, { ...options, causes }).then((value): Read<Observation> => ({ kind: 'found', value: { ...value, started } }),
+    (error: unknown): Read<Observation> => isGithubCacheMiss(error) ? { kind: 'absent' }
+      : { kind: 'unreadable', failure: { what: 'the pane state', error: formatErrorLine(error), check: '/flow status' } })
+  if (read.kind === 'absent') return repaint(engine, causes)
   if (generation !== undefined && generation !== refreshQueue.forcedGeneration) return
+  if (read.kind === 'unreadable') return markStale(engine, started, read.failure, causes)
+  const observation = read.value
   // why: a paint reads the attempts and the holds and never moves or deletes them, so a reload or a skipped paint loses nothing; a notice or a start failure counts as shown only once a render of the Flow view drew it.
-  await paint(port, observation, causes)
+  await paint(port, () => observation, causes)
+}
+
+/**
+ * Keeps the last view on screen, marked stale, after a refresh that could not read: an older refresh than the newest view painted marks nothing.
+ * @param engine - The engine calls.
+ * @param started - The order the failed refresh started in.
+ * @param failure - Why it could not read.
+ * @param causes - The signals it answers.
+ * @returns Once the mark is painted, or at once when it is older than the view.
+ */
+async function markStale(engine: EnginePort, started: number, failure: ReadFailure, causes: string[]): Promise<void> {
+  engine.logDebug(`working-agreement: the pane refresh failed (${describeReadFailure(failure)}); the last good state stays, marked stale`)
+  if (started < painter.painted || (painter.stale?.started ?? 0) > started) return
+  painter.stale = { text: `unreadable · ${describeReadFailure(failure)}; it shows the last good state and retries at the next refresh`, started }
+  await repaint(engine, causes)
+  await paintStaleAlone(createReadPort(engine), started)
+}
+
+/**
+ * Shows the stale mark when this load has painted no observation, on the view an earlier load left or on an empty one, so a first
+ * refresh that fails is never an empty pane; a paint since then, or a newer mark, leaves it to that paint.
+ * @param port - The engine calls.
+ * @param started - The order the failed refresh started in.
+ * @returns Once the mark is written, or at once when an observation was painted.
+ */
+function paintStaleAlone(port: EnginePort, started: number): Promise<void> {
+  return paintQueue.run(async () => {
+    if (painter.last || painter.stale?.started !== started) return
+    const row = toFlowRow({ kind: 'view-stale', value: painter.stale.text })
+    const previous = await port.readView()
+    await port.writeView(previous ? { ...previous, notes: [row, ...previous.notes.filter(note => note.kind !== 'view-stale')] }
+      : { flow: '', progress: '', issues: [], pending: null, meta: [], labels: [], steps: [], notes: [row], footer: null })
+  })
 }
 
 /**
  * Reads everything the pane and the sidebar show, leaving the in-flight writes and turn to the paint.
- * @param engine - The engine calls.
  * @param port - The observation's read port.
  * @param options - How the observation runs.
  * @returns The observation.
  */
-async function observe(engine: EnginePort, port: EnginePort, options: RefreshOptions): Promise<Observation> {
+async function observe(port: EnginePort, options: RefreshOptions): Promise<Omit<Observation, 'started'>> {
   const { isQuiet = false, isSynced = false, isForced = false, forceGithub = false, causes = [] } = options
-  const held = await readVersionedSession(port)
+  // why: checked before the session read, which can need the common directory, so a failure there draws its row instead of a stale pane.
+  const repository = await readCommonDir(port)
+  // read site: pane-view.observe.common
+  if (repository.kind === 'unreadable') return observeWithoutRecords(port, repository.failure)
+  const read = await readVersionedSession(port)
+  // why: a full reread settles an uncertain claim as a prompt does; a quiet one is a declaration's own, under the lock the recovery takes.
+  const isRecovering = !isQuiet && !isSynced && !options.isGithubCacheOnly && !!read.session.flow && !read.session.issues.length
+  const recovered = isRecovering ? await settle(recoverClaim(port)) : null
+  if (recovered && !recovered.isOk) logFailure(port, 'claim recovery', recovered)
+  const held = recovered?.isOk && recovered.value ? await readVersionedSession(port) : read
   const saved = held.session
-  if (!saved.flow) await readGit(port)
-  const located = await locatePosition(port, saved, isQuiet || isSynced, forceGithub)
+  const located = await locatePosition(port, saved, isQuiet || isSynced, forceGithub, undefined, options.reads)
   const sync = !!saved.flow && !isQuiet && !isSynced && !located?.isConcluded
   if (!saved.flow || located?.isConcluded) clearIssuesFailure()
   // why: a tick alone never forces a probe within the minute, so an outage costs one probe a minute between explicit signals.
   const observed = sync ? await syncIssues(port, held, { isForced, isProbeForced: isForced && causes.some(cause => cause !== 'tick') }) : held
   const session = observed.session
-  // why: unknown process state is never taken for idle, so the pane shows the unit working rather than waiting on the user; it is read even with no position, so a fault reaches the pane's notes.
-  const process = await readProcessState(port)
-  if (process) pruneStartFaults(process)
-  const hold = describeHoldRow(readHolds(process))
-  const waiting = process ? readKeptStarts(process).length : 0
-  const faults = [...sessionMemory.startFaults.keys()]
-  // why: the view names the notices and start failures it draws, which a completed render of it acknowledges.
-  const notices = [...(process?.notices ?? []).map(noticeKey), ...faults]
+  // why: read even with no position, so a fault of the process state reaches the pane's notes.
+  await readProcessState(port)
+  // why: a turn this load cannot rule out, as after a reload, is never taken for idle, so the pane shows the unit working rather than waiting on the user.
   /**
    * Places the unit with the writes and the turn in flight when it is called, so a paint after an edit started shows it.
    * @returns The position the pane and the sidebar both draw.
    */
-  // why: every read of one dispatch stands at one moment, which may predate a turn change this load wrote since, so such a read never shows the unit waiting on the user.
-  const place = (): Position | null => located ? { ...withStates(sessionMemory.pendingWrites ? withPendingWrite(located) : located, session), isWorking: !process || !isProcessStarted() || judgeTurnRunning(process) || isBefore(process, sessionMemory.turnMark) } : null
-  if (!isQuiet && !isSynced) await bestEffort(port, 'PR snapshot refresh', () => refreshPrSnapshot(port, located?.pullRequest?.state === 'OPEN' ? located.pullRequest.number : undefined), undefined)
+  const place = (): Position | null => located ? { ...withStates(sessionMemory.pendingWrites ? withPendingWrite(located) : located, session), isWorking: isTurnRunning() } : null
   const dismissed = await readDismissals(port)
   const root = await readRepositoryRoot(port)
   const config = await readRepositoryConfig(port, root)
-  const warningNotes: KeyedRow[] = [...config.kind === 'invalid' ? [{ key: 'Config' as const, value: facts.verifyConfigInvalid, tone: 'error' as const }] : [],
-    ...sessionMemory.modulesAhead?.length !== 0 ? [{ key: 'Guards' as const, value: facts.guardsOverridable, tone: 'error' as const }] : [],
-    ...describeFaultRows(['tools', 'process-read', 'process-write', 'publish:', 'mail-addresses']).map(fault => ({ key: fault.row, value: fault.text, tone: 'error' as const })),
-    ...hold ? [{ key: 'Process' as const, value: hold, tone: 'error' as const }] : [],
-    ...waiting ? [{ key: 'Process' as const, value: describeWaitingStarts(waiting), tone: 'text' as const }] : [],
-    ...describeFaultRows(['load-id']).map(fault => ({ key: fault.row, value: fault.text, tone: 'error' as const })),
-    ...sessionMemory.isLoadSuperseded ? [{ key: 'Process' as const, value: loadSuperseded, tone: 'error' as const }] : [],
-    ...describeStartNotices(process).map(text => ({ key: 'Start' as const, value: text, tone: 'error' as const }))]
-  const violations = (session.violations ?? []).filter(record => !dismissed.has(record.factId)).map(record => ({
-    factId: record.factId, text: describeViolation(record, 'user', root ?? undefined), tone: record.kind === 'unchecked' ? 'warn' as const : 'error' as const,
-  }))
+  const ahead = sessionMemory.modulesAhead
+  const warningNotes: FlowRow[] = [...config.kind === 'invalid' ? [toFlowRow({ kind: 'config', value: facts.verifyConfigInvalid })] : [],
+    ...config.kind === 'unreadable' ? [toFlowRow({ kind: 'config-unreadable', value: facts.verifyConfigUnreadable })] : [],
+    ...ahead === null ? [toFlowRow({ kind: 'guards-unknown', value: facts.guardsOverridable })]
+      : ahead.length ? [toFlowRow({ kind: 'guards-ahead', value: facts.guardsOverridable })] : [],
+    ...describeProcessRows()]
+  const violations = (session.violations ?? []).filter(record => !dismissed.has(record.factId)).map(record => {
+    const kind = record.kind === 'unchecked' ? 'unchecked' as const : 'violation' as const
+    return { ...toFlowRow({ kind, value: describeViolation(record) }), factId: record.factId }
+  })
   // why: with no position the pane shows only notes and violations, so neither GitHub nor the run display is read.
   const github = !located ? null : !sync ? sessionMemory.githubCache?.status ?? session.gh : await readGithubStatus(port)
   const display = located ? await readRunDisplay(port, session.unit, located.unit.generation) : null
   const isTreeChanged = isTreeChangedRun(display)
-  const notes = [...handoffNotes(session), ...auditNotes(session), ...warningNotes]
-  const scope = isCoordinatorSession(session) ? await bestEffort(port, 'delegation read', () => readOwnScope(port), null) : null
-  const inbox = scope ? await bestEffort(port, 'inbox count', async () => ({ ...await countInbox(port), ...await countDeadLetters(port, scope.issues) }), null) : null
-  // why: a failed read is shown as unknown on the row, never as not delegated.
-  const lookup = located ? await lookUpDelegation(port, session.issues).catch((error: unknown) => ({ kind: 'unreadable' as const, error: formatErrorLine(error), path: 'the spawn/ and delegation/ records' })) : null
+  const notes = [...handoffNotes(session), ...warningNotes]
+  // read site: pane-view.observe.scope
+  const ownScope = isCoordinatorSession(session) ? await readOwnScopeRecord(port) : null
+  const scope = ownScope?.kind === 'found' ? ownScope.value : null
+  // why: an unread scope is shown as unreadable, never hidden as none.
+  const scopeRows = ownScope?.kind === 'unreadable' ? [toFlowRow({ kind: 'scope-fault', value: describeUnreadableScope(ownScope.failure) })] : []
+  const inbox = scope ? await bestEffort(port, 'inbox count', async () => ({ ...await countInbox(port), ...await countDeadLetters(port, listHeldIssues(scope)) }), null) : null
+  // why: a failed read is shown as unreadable on the row, never as not delegated.
+  // read site: pane-view.observe.delegation
+  const lookup = located ? await lookUpDelegation(port, session.issues, recordedParents('read', session.info)).catch((error: unknown) => {
+    // why: a parent the issue sync has not recorded is a cache miss here, read by the next full observation.
+    if (isGithubCacheMiss(error)) throw error
+    return { kind: 'unreadable' as const, failure: { what: 'the spawn/ and delegation/ records', error: formatErrorLine(error), check: 'the spawn/ and delegation/ records' } }
+  }) : null
   const delegation = lookup?.kind === 'scope' ? lookup.scope : null
-  const liveness = delegation ? await bestEffort(port, 'coordinator liveness', () => readLiveness(port, delegation), 'unknown' as const) : null
+  const judged = delegation ? await readLiveness(port, delegation).then(value => ({ value, error: null }), (error: unknown) => ({ value: 'unknown' as const, error: formatErrorLine(error) })) : null
+  const liveness = judged?.value ?? null
   const taken = located?.unit.delegated ?? []
   const state = liveness === 'live' ? 'on' : liveness === 'gone' ? facts.coordinatorGone : liveness ? facts.coordinatorUnknown
     : lookup && lookup.kind !== 'scope' ? describeNoDelegation(lookup) : 'stopped'
-  const delegationRow: KeyedRow[] = delegation || taken.length
-    ? [{ key: 'Delegation', value: [state, ...taken.length ? [`took ${taken.join(', ')}`] : []].join(' · '), tone: liveness !== 'live' ? 'warn' as const : 'text' as const }] : []
-  const approvalNotes = await bestEffort(port, 'approval follow-up', () => followApproval(engine, place(), !!delegation), [])
+  const delegationValue = [state, ...taken.length ? [`took ${taken.join(', ')}`] : []].join(' · ')
+  // why: an unread delegation is shown as unreadable, never hidden as none.
+  const delegationRow = delegation || taken.length || lookup?.kind === 'unreadable' ? [toFlowRow({ kind: liveness === 'live' ? 'delegation' : 'delegation-unsure', value: delegationValue })] : []
+  // why: a coordinator whose liveness cannot be judged leaves the delegation unread, never not delegated.
+  const unjudged: ReadFailure | null = delegation && liveness === 'unknown'
+    ? { what: `the liveness of coordinator ${delegation.sessionId}`, error: judged?.error ?? 'its process cannot be judged', check: '/flow status' } : null
+  const unread = lookup?.kind === 'unreadable' ? lookup.failure : ownScope?.kind === 'unreadable' ? ownScope.failure : unjudged
+  const delegated: Judgement = liveness === 'live' || scope ? { kind: 'yes' } : unread ? { kind: 'unreadable', failure: unread } : { kind: 'no' }
   /**
    * Builds the view from this observation and the position as it stands now.
    * @param previous - The view on screen, whose run selection is kept.
@@ -354,24 +410,48 @@ async function observe(engine: EnginePort, port: EnginePort, options: RefreshOpt
    */
   const compose = (previous: FlowView | null): { position: Position | null; view: FlowView | null } => {
     const position = place()
-    const built = position && github ? buildView(session, position, readGithubFailure(github), isTreeChanged) : null
-    const view = position && built ? { ...built, meta: [...built.meta, ...delegationRow], notes: [...built.notes, ...approvalNotes, ...warningNotes], violations, notices,
+    const built = position && github ? buildView(session, position, readGithubFailure(github), isTreeChanged, delegated) : null
+    const view = position && built ? { ...built, meta: [...built.meta, ...delegationRow], notes: [...built.notes, ...warningNotes], violations,
       hasRunLog: !!(position.unit.verifyRuns.length || position.unit.runs.length || display?.live || display?.last),
       ...(previous?.selectedRunId ? { selectedRunId: previous.selectedRunId } : {}),
     } : violations.length || notes.length || session.role ? { flow: isCoordinatorSession(session) ? 'Coordinator · writes denied' : 'No flow declared.', progress: '', issues: [], pending: null,
-      meta: scope ? [...scopeRows(scope), ...inbox ? [inboxRow(inbox)] : []] : [], labels: [], steps: [], notes, footer: null, violations, notices } : null
+      meta: scope ? [...describeScopeRows(scope), ...inbox ? [inboxRow(inbox)] : []] : scopeRows, labels: [], steps: [], notes, footer: null, violations,
+      ...isCoordinatorSession(session) ? { hasProgress: true } : {} } : null
     return { position, view }
   }
-  return { session, version: observed.version, compose, dismissed, isTreeChanged, isRunLive: !!display?.live, isDelegated: liveness === 'live' || !!scope }
+  return { session, version: observed.version, compose, dismissed, isTreeChanged, isRunLive: !!display?.live, delegated }
 }
 
 /**
- * Tells whether a read of the process state stands before a turn change this load wrote: an earlier epoch, or a turn this load wrote
- * ended that it does not show ended, as an end of a turn whose start never landed moves no epoch.
- * @param process - The state read.
- * @param mark - The latest turn change this load wrote.
- * @returns Whether the read is older.
+ * Observes what stays known while the common directory cannot be read: the Repository row, the process and guard faults, the
+ * session's violations, all shown open since their reviews are records, and this chat's own run display, with the Run log naming the
+ * recorded runs it cannot read. Every fact derived from a record is left out, never drawn as none.
+ * @param port - The observation's read port.
+ * @param failure - The failed common-directory read.
+ * @returns The observation.
  */
-function isBefore(process: ProcessState, mark: { epoch: number; ended: string | null }): boolean {
-  return process.epoch < mark.epoch || !!mark.ended && !(process.endedTurns ?? []).includes(mark.ended)
+async function observeWithoutRecords(port: EnginePort, failure: ReadFailure): Promise<Omit<Observation, 'started'>> {
+  const held = await port.readSessionState()
+  const saved = held.value ?? createEmptySession(await port.readSessionId())
+  const session: Session = { ...saved, flow: null, issues: saved.unit?.issues ?? [] }
+  await readProcessState(port)
+  const ahead = sessionMemory.modulesAhead
+  const notes = [toFlowRow({ kind: 'repository', value: describeRepositoryRow(failure) }),
+    ...ahead === null ? [toFlowRow({ kind: 'guards-unknown', value: facts.guardsOverridable })] : ahead.length ? [toFlowRow({ kind: 'guards-ahead', value: facts.guardsOverridable })] : [],
+    ...describeProcessRows()]
+  const violations = (session.violations ?? []).map(record => ({ ...toFlowRow({ kind: record.kind === 'unchecked' ? 'unchecked' : 'violation', value: describeViolation(record) }), factId: record.factId }))
+  // why: this chat's own run display needs no record, so a command running now keeps its live display and its Run log.
+  const display = await readUnrecordedRunDisplay(port, saved.unit)
+  const view: FlowView = { flow: '', progress: '', issues: [], pending: null, meta: [], labels: [], steps: [], notes, footer: null, violations,
+    ...saved.unit ? { hasRunLog: true } : {} }
+  return { session, version: held.version, compose: previous => ({ position: null, view: previous?.selectedRunId ? { ...view, selectedRunId: previous.selectedRunId } : view }),
+    dismissed: new Set(), isTreeChanged: isTreeChangedRun(display), isRunLive: !!display?.live, delegated: { kind: 'unreadable', failure } }
+}
+
+/**
+ * Lists the rows of this load's faults, which the pane's notes and `/flow status` share.
+ * @returns The rows.
+ */
+export function describeProcessRows(): FlowRow[] {
+  return describeFaultRows(['tools', 'process-read', 'process-write', 'publish:', 'mail-addresses', 'mail-corrupt:', 'monitor-wake', 'delegated-step', 'unit-name', 'host-identity'])
 }

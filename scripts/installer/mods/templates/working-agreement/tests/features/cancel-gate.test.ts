@@ -1,62 +1,49 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { denyCancelledCall } from '../../hooks/core/cancel-gate'
+import { denyCancelledCall, readWatch } from '../../hooks/core/cancel-gate'
 import { readFault } from '../../hooks/core/fault-registry'
 import { createEmptySession } from '../../hooks/domain/records'
 import { buildChangedCheckout, coordinator } from '../support/builders'
-import { callModTool, inside, runFlowCommand, seedVerifyHolder } from '../support/helpers'
+import { callModTool, enterOwnPrompt, inside, runFlowCommand, seedVerifyHolder } from '../support/helpers'
 import { test } from '../support/kit'
-import { buildScope, createTestPort, createWorld, markSpawned, records, root, scopeFile, seedDelegation } from '../support/world'
-import type { Gate, Options, World } from '../support/world'
+import { become, mailBox, mailNudge, readBox, unitSession, unitAt } from '../support/mail'
+import { buildScope, createGate, createTestPort, createWorld, markSpawned, records, root, scopeFile, seedDelegation } from '../support/world'
+import type { Options, World } from '../support/world'
 
-/** A message as its file holds it. */
-interface Mail { id: string; kind: string; from: string; in_reply_to: string; body: string; author: string }
+/** A failure a test arms once its world is set up, so no setup step reads the failed common directory. */
+interface Fault { isArmed: boolean }
 
-const unitSession = 'unit-12'
-const coordinatorBox = `${records}/mail/coordinator-sid`
-const unitBox = `${records}/mail/12`
-const doorbell = '[working-agreement] Checking this session\'s mailbox; any mail comes with this prompt.'
+const coordinatorBox = mailBox('coordinator-sid')
+const unitBox = mailBox(12)
 const verify = { tool: 'mcp__working-agreement__verify' } as const
 const changed = buildChangedCheckout()
+
+/** What git answers in a corrupt repository, which the discovery script cannot prove absent. */
+const corrupt = 'fatal: not a git repository (or any of the parent directories): .git'
+
+/**
+ * Fails the git common-directory read as a corrupt repository does, once armed.
+ * @param fault - Whether the read fails yet.
+ * @returns The world's failRun.
+ */
+const failCommonDir = (fault: Fault): NonNullable<Options['failRun']> => argv =>
+  fault.isArmed && argv.filter(arg => arg !== '--no-optional-locks').join(' ') === 'git rev-parse --path-format=absolute --git-common-dir'
+    ? { exitCode: 128, stderr: corrupt } : undefined
 
 /**
  * Builds a coordinator world, session sid, that delegates issue 12 to the unit session spawn started for it.
  * @param on - The test's hook registration.
+ * @param changes - Further world options.
  * @returns The world, still in the coordinator's session.
  */
-function arrange(on: Parameters<typeof createWorld>[0]): World {
-  const world = createWorld(on, { branch: 'main' }, { session: coordinator, herdrEnv: inside })
+function arrange(on: Parameters<typeof createWorld>[0], changes: Options = {}): World {
+  const world = createWorld(on, { branch: 'main' }, { session: coordinator, herdrEnv: inside, ...changes })
   world.files.set(scopeFile('sid'), buildScope('sid', [12]))
   markSpawned(world, [12], unitSession)
-  world.seedChat(unitSession, createEmptySession(unitSession))
+  world.seedChat(unitSession, { ...createEmptySession(unitSession), unit: { branch: 'fix/12-bug', issues: [12] } })
   return world
 }
-
-/**
- * Moves the world to a session.
- * @param world - The world.
- * @param session - The unit's or the coordinator's.
- */
-const become = (world: World, session: 'unit' | 'coordinator'): void => { world.chat.id = session === 'unit' ? unitSession : 'sid' }
-
-/**
- * Reads the messages of a mailbox directory.
- * @param world - The world.
- * @param box - The mailbox.
- * @param directory - new or cur.
- * @returns The messages.
- */
-const readBox = (world: World, box: string, directory: 'new' | 'cur'): Mail[] =>
-  [...world.files.entries()].filter(([path]) => path.startsWith(`${box}/${directory}/`)).map(([, text]) => JSON.parse(text) as Mail)
-
-/**
- * Submits the doorbell's prompt and reads the context it entered with.
- * @param $ - The engine.
- * @returns The context, joined.
- */
-const ring = async ($: Engine): Promise<string> =>
-  ((await $.classic.UserPromptSubmit({ prompt: doorbell, permission_mode: 'default' } as never)) as { additionalContext?: string[] }).additionalContext?.join('\n') ?? ''
 
 /**
  * Has the coordinator assign work to the unit, the unit read it, then the coordinator cancel it; the world ends in the unit's session.
@@ -67,12 +54,12 @@ const ring = async ($: Engine): Promise<string> =>
 async function assignThenCancel($: Engine, world: World): Promise<{ assignId: string; cancelId: string }> {
   await callModTool($, 'unit_prompt', { number: 12, text: 'Build the store.', kind: 'assign' })
   const assignId = readBox(world, unitBox, 'new')[0]!.id
-  become(world, 'unit')
-  await ring($)
-  become(world, 'coordinator')
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
+  become(world, 'sid')
   expect((await callModTool($, 'unit_prompt', { number: 12, text: 'Stop: the store moved to #13.', kind: 'cancel' })).isError).toBe(false)
   const cancelId = readBox(world, unitBox, 'new')[0]!.id
-  become(world, 'unit')
+  become(world, unitSession)
   return { assignId, cancelId }
 }
 
@@ -82,8 +69,8 @@ async function assignThenCancel($: Engine, world: World): Promise<{ assignId: st
  * @param id - The cancel's id.
  */
 function deliverCancel(world: World, id: string): void {
-  world.files.set(`${records}/mail/1/new/${id}.1.json`, JSON.stringify({ v: 1, id, kind: 'cancel', from: 'coordinator-coord', to: '1', issue: 1, in_reply_to: '', seq: 1,
-    created_at: '2026-01-01T00:00:00.000Z', expects: '', attempt: 1, body: 'Stop.', refs: [], author: 'agent' }))
+  world.files.set(`${mailBox(1)}/new/${id}.1.json`, JSON.stringify({ v: 2, id, kind: 'cancel', from: 'coordinator-coord', to: unitAt(1), issue: 1, in_reply_to: '', seq: 1,
+    created_at: '2026-01-01T00:00:00.000Z', expects: '', attempt: 1, body: 'Stop.', refs: [], author: 'agent', options: [] }))
 }
 
 // contract: with an unanswered cancel, every tool but send is denied on the main thread, and the deny names send, done and the cancel's in_reply_to
@@ -98,28 +85,63 @@ test('a cancel denies every tool but send until the unit replies done', async ($
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeUndefined()
 })
 
-// contract: the cancel gate passes over only a failed read of the session's own mailbox addresses, which raises the Mail fault; a failed session or repository read is never taken for no cancel
-test('the cancel gate surfaces a failed session or repository read, and passes over only a failed address read, raising the Mail fault', async ($, on) => {
+// contract: the cancel gate never throws: a failed session-state or repository read is an unknown cancel state it denies, naming it; a failed spawn/ listing never affects it, since it reads only its own declared issues' records, while delivery's address read still raises the Mail fault
+test('the cancel gate denies a failed session or repository read as unknown, and a failed spawn/ listing leaves it gating by the cancel', async ($, on) => {
   const options: Options = {}
   const world = createWorld(on, { branch: 'main' }, Object.assign(options, { session: coordinator, herdrEnv: inside }))
   world.files.set(scopeFile('sid'), buildScope('sid', [12]))
   markSpawned(world, [12], unitSession)
-  world.seedChat(unitSession, createEmptySession(unitSession))
-  await assignThenCancel($, world)
+  world.seedChat(unitSession, { ...createEmptySession(unitSession), unit: { branch: 'fix/12-bug', issues: [12] } })
+  const { cancelId } = await assignThenCancel($, world)
   const port = createTestPort(world)
-  const reads = { count: 0 }
-  // why: the address read reads the session state first, so only the gate's own later session read fails.
-  const failedSession = { ...port, readSessionState: async () => { if (++reads.count > 1) throw new Error('state read failed'); return port.readSessionState() } }
-  await expect(denyCancelledCall(failedSession, 'Bash', undefined)).rejects.toThrow('state read failed')
+  const failedSession = { ...port, readSessionState: async () => { throw new Error('state read failed') } }
+  expect(await denyCancelledCall(failedSession, 'Bash', undefined)).toContain('state read failed')
   // why: a new cwd reader misses the repository memo, so the gate reads the common directory again.
   const failedRepository = { ...port, readCwd: async () => root, processes: { ...port.processes, run: async (argv: string[], init: Parameters<typeof port.processes.run>[1]) => {
     if (argv.includes('--git-common-dir')) throw new Error('git failed')
     return port.processes.run(argv, init)
   } } }
-  await expect(denyCancelledCall(failedRepository, 'Bash', undefined)).rejects.toThrow('git failed')
+  expect(await denyCancelledCall(failedRepository, 'Bash', undefined)).toContain('git failed')
   options.listFails = directory => directory === `${records}/spawn`
-  expect(await denyCancelledCall(port, 'Bash', undefined)).toBeUndefined()
+  expect(await denyCancelledCall(port, 'Bash', undefined)).toContain(`in_reply_to ${cancelId}`)
+  await enterOwnPrompt($, mailNudge)
   expect(readFault('mail-addresses')).toContain('listing failed')
+})
+
+// contract: guard: a failure outside the address read, the repository's common directory, still fails the cancel watch, never taken for no watch
+test('the cancel watch rejects on a failed common-directory read and does not return no watch', async (_$, on) => {
+  const armed = { isOn: false }
+  // why: armed before any port resolves the common directory, since every test port of a world shares one memo of its successes.
+  const world = createWorld(on, { branch: 'main' }, { herdrEnv: inside,
+    beforeRun: argv => { if (armed.isOn && argv.includes('--git-common-dir')) throw new Error('git failed') } })
+  seedDelegation(world, 'coord', [1])
+  armed.isOn = true
+  await expect(readWatch(createTestPort(world))).rejects.toThrow('git failed')
+})
+
+// contract: regression: an owed cancel behind an unreadable git common directory read as no cancel, then threw to the doubt path; the gate returns the unknown-cancel deny naming the cause and its check, and never throws
+test('a non-exempt tool under an owed cancel gets the unknown-cancel deny naming the failed common-directory read', async ($, on) => {
+  const fault: Fault = { isArmed: false }
+  const world = arrange(on, { failRun: failCommonDir(fault) })
+  await assignThenCancel($, world)
+  fault.isArmed = true
+  // why: other tool.call guards read the common directory too and may refuse first, so the gate is judged on its own as well.
+  const denied = await denyCancelledCall(createTestPort(world), 'Bash', undefined)
+  expect(denied).toContain('whether this unit owes a cancel is unknown')
+  expect(denied).toContain(`the git common directory is unreadable: ${corrupt}`)
+  expect(denied).toContain('check `git rev-parse --git-common-dir`')
+  expect((await $.tool.call({ tool: 'Write', file_path: '/repo/a.txt', content: 'x' })).deny).toContain('the git common directory is unreadable')
+})
+
+// contract: preservation: send and a subagent's handback pass the cancel gate before any read, so an unreadable common directory never denies them; a failed address read stays covered by 'the cancel gate surfaces a failed session or repository read, ...'
+test('send and a subagent\'s handback still pass the cancel gate when the common directory is unreadable', async ($, on) => {
+  const fault: Fault = { isArmed: false }
+  const world = arrange(on, { failRun: failCommonDir(fault) })
+  await assignThenCancel($, world)
+  fault.isArmed = true
+  const port = createTestPort(world)
+  expect(await denyCancelledCall(port, 'mcp__working-agreement__send', undefined)).toBeUndefined()
+  expect(await denyCancelledCall(port, 'SubagentHandback', 'helper')).toBeUndefined()
 })
 
 // contract: a main-thread deny is an injection point: it delivers the unread mail in its text and acks it, so the next deny and prompt deliver it no more
@@ -131,7 +153,7 @@ test('a main-thread deny delivers and acks the unread mail exactly once', async 
   expect(readBox(world, unitBox, 'new')).toEqual([])
   expect(readBox(world, unitBox, 'cur').map(mail => mail.id)).toContain(cancelId)
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).not.toContain('Stop: the store moved')
-  expect(await ring($)).not.toContain('Stop: the store moved')
+  expect(await enterOwnPrompt($, mailNudge)).not.toContain('Stop: the store moved')
 })
 
 // contract: a subagent's tool call is denied too, without acking the unread mail, since the subagent's context is not the session's turn
@@ -165,7 +187,7 @@ test('a done to a cancel also closes the assign it cancelled', async ($, on) => 
   const world = arrange(on)
   const { cancelId } = await assignThenCancel($, world)
   await callModTool($, 'send', { kind: 'done', body: 'Stopped.', in_reply_to: cancelId })
-  become(world, 'coordinator')
+  become(world, 'sid')
   expect((await callModTool($, 'unit_prompt', { number: 12, text: 'Stop again.', kind: 'cancel' })).text).toContain('owes no assign')
 })
 
@@ -174,7 +196,7 @@ test('unit_prompt sends one cancel at a time, and only against an open assign', 
   const world = arrange(on)
   expect((await callModTool($, 'unit_prompt', { number: 12, text: 'Stop.', kind: 'cancel' })).text).toContain('owes no assign')
   await assignThenCancel($, world)
-  become(world, 'coordinator')
+  become(world, 'sid')
   expect((await callModTool($, 'unit_prompt', { number: 12, text: 'Stop now.', kind: 'cancel' })).text).toContain('still unanswered')
   expect(readBox(world, unitBox, 'new')).toHaveLength(1)
 })
@@ -193,13 +215,13 @@ test('the user\'s /flow lift lifts the gate and tells the coordinator', async ($
 // contract: /flow lift is the user's alone: refused from a non-prompt origin and with no gating cancel, and an agent typing it through herdr is denied
 test('/flow lift is refused unless the user types it against an open cancel', async ($, on) => {
   const world = arrange(on)
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await runFlowCommand($, 'lift')).text).toContain('nothing to lift')
-  become(world, 'coordinator')
+  become(world, 'sid')
   await assignThenCancel($, world)
   expect((await runFlowCommand($, 'lift', { kind: 'model' } as never)).text).toContain('the user\'s to run at the local terminal')
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeDefined()
-  become(world, 'coordinator')
+  become(world, 'sid')
   expect((await $.tool.call({ tool: 'Bash', command: 'herdr agent prompt issue-12 "/flow lift"' })).deny).toContain('/flow lift is the user\'s alone')
 })
 
@@ -209,10 +231,10 @@ test('a new cancel gates again after a lift', async ($, on) => {
   const { cancelId } = await assignThenCancel($, world)
   await runFlowCommand($, 'lift')
   await callModTool($, 'send', { kind: 'done', body: 'Stopped.', in_reply_to: cancelId })
-  become(world, 'coordinator')
+  become(world, 'sid')
   await callModTool($, 'unit_prompt', { number: 12, text: 'Restart the store.', kind: 'assign' })
   await callModTool($, 'unit_prompt', { number: 12, text: 'Stop once more.', kind: 'cancel' })
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toContain('in_reply_to')
 })
 
@@ -252,14 +274,39 @@ test('a Verify waiting on CI stops waiting when a cancel arrives', async ($, on)
 
 // contract: a cancel arriving while a Verify command already runs lets it finish and record its result
 test('a command already running finishes after a cancel', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const file = JSON.stringify({ always: [['check']] })
   const world = createWorld(on, { ...changed }, { verifyFile: file, approvedConfig: file, herdrEnv: inside,
-    spawnGate: new Promise<void>(resolve => { gate.open = resolve }) })
+    spawnGate: gate.promise })
   seedDelegation(world, 'coord', [1])
   const running = $.tool.call(verify)
   await world.clock.settle()
   deliverCancel(world, 'cancel-1')
-  gate.open?.()
+  gate.open()
   expect((await running).result).toContain('Verify passed')
+})
+
+// contract: a unit owing a cancel replies done with send: the nudge's SendMessage passes the cancel gate, and that call takes and acknowledges no mail
+test('the done\'s nudge passes the cancel gate and takes no mail', async ($, on) => {
+  const world = arrange(on)
+  world.guards.engine = $
+  const { cancelId } = await assignThenCancel($, world)
+  world.files.set(`${unitBox}/new/fyi.1.json`, JSON.stringify({ v: 2, id: 'fyi', kind: 'inform', from: 'coordinator-sid', to: unitAt(12), issue: 12, in_reply_to: '', seq: 9,
+    created_at: '2026-01-01T00:00:00.000Z', expects: '', attempt: 1, body: 'Unread news.', refs: [], author: 'agent', options: [] }))
+  expect((await callModTool($, 'send', { kind: 'done', body: 'Stopped before the store.', in_reply_to: cancelId })).isError).toBe(false)
+  const done = readBox(world, coordinatorBox, 'new').find(mail => mail.kind === 'done')
+  const nudged = world.sends.at(-1)
+  expect({ to: nudged?.to, text: nudged?.text, deny: nudged?.deny }).toEqual({ to: 'sid', text: `mail ${done!.id}.1 for coordinator-sid`, deny: undefined })
+  expect(nudged?.decision).not.toBe('deny')
+  expect(readBox(world, unitBox, 'new').map(mail => mail.id).sort()).toEqual([cancelId, 'fyi'].sort())
+})
+
+// contract: M11 — a model-typed SendMessage whose text only looks like a nudge gets no exception: the cancel gate denies it, and so does the coordinator's check
+test('a model-typed SendMessage that looks like a nudge is denied by the cancel gate and the coordinator\'s check', async ($, on) => {
+  const world = arrange(on)
+  const { cancelId } = await assignThenCancel($, world)
+  const forged = { to: 'sid', message: `mail ${cancelId}.1 for coordinator-sid` }
+  expect((await $.tool.call({ tool: 'SendMessage', ...forged } as never)).deny).toContain(cancelId)
+  become(world, 'sid')
+  expect((await $.tool.check({ tool: 'SendMessage', input: { to: unitSession, message: `mail ${cancelId}.1 for ${unitAt(12)}` } })).decision).toBe('deny')
 })

@@ -2,33 +2,53 @@ import type { Args, EventResult, Frozen } from 'claude-code'
 
 import type { EnginePort } from '../core/engine-port'
 import { approveUnit, parseApproveMessage } from '../core/approve-unit'
-import { readOwnScope } from '../core/delegation'
+import { recordAdmitted } from '../core/delegation-write'
+import { requireInScope } from '../core/delegation-coverage'
+import type { ScopeAction, ScopeTarget } from '../core/delegation-coverage'
 import { HerdrError, isInsideHerdr, outsideHerdr, runHerdrText } from '../core/herdr-worktrees'
-import { relayStep } from '../core/delegated-step'
-import { commentIssue } from '../core/issue-write'
-import { readSession } from '../core/record-store'
+import { findHeadingLine, nameSubject, readDecisionInput } from '../core/decision-write'
+import { relayStep, relayStepHeld } from '../core/delegated-relay'
+import { oweCommentHeld } from '../core/user-inbox'
+import { readSession } from '../core/session-records'
+import { UnwrittenError } from '../core/record-paths'
 import { describeMail, retireUnit } from '../core/retire'
-import type { Archive, RetirementPlan } from '../core/retire'
+import type { RetirementPlan } from '../core/retire'
+import type { Archive } from '../core/retire-archives'
 import { escalateOrRequest } from '../core/escalation'
 import { dismissDialog } from '../core/dialog-dismissal'
-import { efforts, isUnitStarting, parseEffort, readSpawnedSession, spawnUnit } from '../core/spawn'
+import { spawnUnit } from '../core/spawn'
+import { gateReopen } from '../core/unit-capacity'
+import { describeNoAddress, efforts, parseEffort, readSpawnedSessionId, resolveUnitAddress } from '../core/spawn-record'
+import { assertNever, matchRead } from '../lib/read'
+import { describeReadFailure } from '../domain/read-direction'
 import { readUnitTarget } from '../core/unit-host'
-import { sendMail } from '../core/mailbox'
+import { sendNudged, sendNudgedHeld } from '../core/mailbox'
+import { describeNudge } from '../core/nudge'
 import { refuseCancel } from '../core/cancel-gate'
 import { judgeExpects } from '../core/mail-expects'
-import { unitAddress } from '../domain/mail'
-import type { UnitLevel } from '../core/spawn'
+import type { UnitLevel } from '../core/spawn-record'
 import { isCoordinatorSession } from '../domain/coordinator'
 import type { unitTools } from '../domain/coordinator'
-import { coversIssues } from '../domain/delegation'
+import { composeDecision } from '../domain/delegated-decision'
+import { commentMarker } from '../domain/user-inbox'
 import { markForAgent } from '../domain/messages'
-import { describeOutcome, describeUnknown } from '../domain/outcome'
+import { classifyDecision, costs, isCost } from '../domain/review-table'
+import { describeOutcome, describeUnknown, stop, unknown } from '../domain/outcome'
 import { isIssueNumber, isSafeInteger } from '../lib/guards'
 import { fail, formatErrorLine, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 
 /** One unit tool's name. */
 type UnitTool = (typeof unitTools)[number]
+
+/** What a retirement's decision carries from the coordinator: its reason and cost, its class, and the owed comment's marker, which the Choice ends with. */
+interface RetirementTerms { reason: string; cost: string; isRoutine: boolean; marker: string }
+
+/** What a unit tool's gate passes on: the issue the tool then runs on, or the text of unit_read, which the gate reads whole. */
+type Gated = { kind: 'run'; issue: number } | { kind: 'read'; text: string }
+
+/** The issues one call addresses and what its refusal names, or why the call's fields are malformed. */
+type Addressed = Result<{ targets: ScopeTarget[]; refused: ScopeAction }>
 
 /** What a coordinator reads before retrying a unit tool that did not finish. */
 export const unitCheck = 'plan and unit_read'
@@ -41,34 +61,83 @@ export const unitCheck = 'plan and unit_read'
  * @returns What the tool did, or an error result naming why it did not.
  */
 export async function handleUnitCall(port: EnginePort, tool: UnitTool, event: Frozen<Args<'tool.call'>>): Promise<EventResult<'tool.call'>> {
-  // why: an escaping throw would become the register's generic answer, which hides herdr's own error; a throw cannot tell what the tool changed.
-  const settled = await runUnitTool(port, tool, { ...event }).then(succeed, (error: unknown) => fail(formatErrorLine(error)))
+  const args = { ...event }
+  // why: the gate only reads, so a throw there is a refusal with nothing changed; past it, a throw cannot tell what the tool changed.
+  const gated = await gateUnitCall(port, tool, args)
+  if (!gated.isOk) return { result: markForAgent(describeOutcome(tool, gated)), isError: true }
+  if (gated.value.kind === 'read' || tool === 'unit_read') return { result: gated.value.kind === 'read' ? gated.value.text : '' }
+  const settled = await runUnitTool(port, tool, gated.value.issue, args).then(succeed, (error: unknown) => fail(formatErrorLine(error)))
   if (!settled.isOk) return { result: markForAgent(describeUnknown(tool, settled.error, unitCheck)), isError: true }
   const result = settled.value
   return result.isOk ? { result: result.value } : { result: markForAgent(describeOutcome(tool, result)), isError: true }
 }
 
 /**
- * Checks the role and the call's fields, then runs the tool.
+ * Runs a gate read, taking a throw for a refusal that names the read: the gate changes nothing.
+ * @param what - The read, as the refusal names it.
+ * @param read - The read.
+ * @returns What the read returns, or the refusal.
+ */
+async function gateRead<T>(what: string, read: () => Promise<T>): Promise<Result<T>> {
+  return read().then(succeed, (error: unknown) => fail(`${what} failed (${formatErrorLine(error)}); nothing was changed`))
+}
+
+/**
+ * The settled gate of a unit tool: the role, the call's fields, the session id, the scope and the herdr environment, each read without a change,
+ * and the whole of unit_read, which only reads; a throw in any of them is a refusal naming that read.
  * @param port - The engine calls.
  * @param tool - The unit tool called.
  * @param args - The call's arguments.
- * @returns The tool's output, or the refusal.
+ * @returns The issue the tool runs on, unit_read's text, or the refusal.
  */
-async function runUnitTool(port: EnginePort, tool: UnitTool, args: Record<string, unknown>): Promise<Result<string>> {
-  if (!isCoordinatorSession(await readSession(port))) return fail('only a coordinator session starts and messages unit sessions — the user makes one with /flow coordinate')
+async function gateUnitCall(port: EnginePort, tool: UnitTool, args: Record<string, unknown>): Promise<Result<Gated>> {
+  const sessionId = await gateRead('the session id read', () => port.readSessionId())
+  if (!sessionId.isOk) return sessionId
+  const session = await gateRead('this session\'s record read', () => readSession(port))
+  if (!session.isOk) return session
+  if (!isCoordinatorSession(session.value)) return fail('only a coordinator session starts and messages unit sessions — the user makes one with /flow coordinate')
   const issue = args.number
   if (!isIssueNumber(issue)) return fail('number must be an issue number')
+  const addressed = readAddressed(tool, issue, args)
+  if (!addressed.isOk) return addressed
+  // why: the scope is judged before any other read or effect of the tool, the herdr check and the cap included, so an issue outside it is refused for its scope alone.
+  const scoped = await gateRead('the delegation scope read', () => requireInScope(port, addressed.value.targets, addressed.value.refused))
+  if (!scoped.isOk) return scoped
+  if (!scoped.value.isOk) return scoped.value
+  if (tool !== 'escalate_unit' && tool !== 'unit_read') return succeed({ kind: 'run', issue })
+  const inside = await gateRead('the herdr environment read', () => isInsideHerdr(port))
+  if (!inside.isOk) return inside
+  if (!inside.value) return fail(outsideHerdr)
+  if (tool === 'escalate_unit') return succeed({ kind: 'run', issue })
+  const lines = args.lines ?? 40
+  if (!isSafeInteger(lines) || lines < 1 || lines > 500) return fail('lines must be a whole number from 1 to 500')
+  const read = await gateRead(`#${issue}'s unit terminal read`, async () => {
+    const target = await readUnitTarget(port, issue)
+    return target.isOk ? succeed(await readUnitScreen(port, target.value, lines)) : target
+  })
+  if (!read.isOk) return read
+  return read.value.isOk ? succeed({ kind: 'read', text: read.value.value }) : read.value
+}
+
+/**
+ * Runs a unit tool past its gate.
+ * @param port - The engine calls.
+ * @param tool - The unit tool called.
+ * @param issue - The issue the gate judged.
+ * @param args - The call's arguments.
+ * @returns The tool's output, or the refusal.
+ */
+async function runUnitTool(port: EnginePort, tool: Exclude<UnitTool, 'unit_read'>, issue: number, args: Record<string, unknown>): Promise<Result<string>> {
   if (tool === 'spawn') {
     const instructions = args.instructions ?? ''
     if (typeof instructions !== 'string') return fail('instructions must be text')
     const level = readLevel(args)
     if (!level.isOk) return level
-    const scope = await readOwnScope(port)
-    if (!scope || !coversIssues(scope, [issue])) return fail(`#${issue} is not in this coordinator's delegation scope, so starting its unit is the user's: /flow delegate ${issue}`)
+    // why: the watchdog, the user's mail and a declaration's holder never read GitHub, so they know a unit admitted through an ancestor only from the scope file.
+    await recordAdmitted(port, issue, true)
     return spawnUnit(port, issue, instructions.trim(), level.value)
   }
-  if (tool === 'retire_unit') return retireDelegated(port, issue, args.reason)
+  if (tool === 'retire_unit') return retireDelegated(port, issue, args)
   if (tool === 'dismiss_dialog') return dismissDialog(port, issue, args.dialog, args.key)
   if (tool === 'unit_prompt') return promptUnit(port, issue, args.text, args.kind, args.expects)
   if (tool === 'skip_unit' || tool === 'follow_up_unit') return relayUserStep(port, issue, tool, args)
@@ -76,11 +145,7 @@ async function runUnitTool(port: EnginePort, tool: UnitTool, args: Record<string
     const message = parseApproveMessage(args)
     return message.isOk ? approveUnit(port, issue, message.value) : message
   }
-  if (!await isInsideHerdr(port)) return fail(outsideHerdr)
-  if (tool === 'escalate_unit') return escalateDelegated(port, issue, args.reason)
-  const lines = args.lines ?? 40
-  if (!isSafeInteger(lines) || lines < 1 || lines > 500) return fail('lines must be a whole number from 1 to 500')
-  return succeed(await readUnitScreen(port, await readUnitTarget(port, issue), lines))
+  return escalateDelegated(port, issue, args.reason)
 }
 
 /**
@@ -115,43 +180,91 @@ async function promptUnit(port: EnginePort, issue: number, text: unknown, kind: 
   if (typeof text !== 'string' || !text.trim()) return fail('text must be the message to send')
   if (kind !== undefined && kind !== 'inform' && kind !== 'assign' && kind !== 'cancel') return fail('kind must be inform, assign or cancel')
   const command = text.trim()
-  // why: anything reaching the unit while its host waits to see it ready would start its first turn and fail that start.
-  const starting = await isUnitStarting(port, issue)
-  if (starting.kind === 'yes') {
-    return fail(`#${issue}'s session is being started by spawn right now, and a message reaching it before its host reports it ready would make that start fail. `
-      + 'Nothing was sent: retry unit_prompt once spawn has returned')
-  }
-  if (starting.kind === 'unknown') {
-    return fail(`cannot tell whether spawn is starting #${issue} (${starting.reason}), and a message reaching it mid-start would make that start fail. `
-      + `Nothing was sent: check that no spawn of #${issue} is still running and that its start marker can be read, then retry unit_prompt`)
-  }
   // why: a message is never an approval; a user's step reaches a unit only as a step message after its decision's checks.
   const step = /^\/flow\s+(approve|skip|follow-up)\b/.exec(command)?.[1]
   if (step) return fail(`a /flow ${step} goes only through ${step === 'approve' ? 'approve_unit' : step === 'skip' ? 'skip_unit' : 'follow_up_unit'}, which checks its delegated decision before the unit's mod applies it`)
   if (command.startsWith('/')) return fail('a message cannot run a slash command: send a skill as plain text asking the unit to run it (a text that does not start with /)')
-  if (!await readSpawnedSession(port, issue, false)) return fail(`#${issue} has no unit spawn started, so it has no mailbox: start it with spawn`)
+  // why: the tool's own precondition, a mailbox to send to, so an unread record refuses the send rather than passing as a guard's doubt.
+  // read site: units.promptUnit
+  const unsent = matchRead(await readSpawnedSessionId(port, issue), { found: () => null,
+    absent: () => `#${issue} has no unit spawn started, so it has no mailbox: start it with spawn`, unreadable: failure => `${describeReadFailure(failure)}; nothing sent` })
+  if (unsent) return fail(unsent)
+  // why: the address carries the unit's lifetime, so a retiring unit, or one of another lifetime, gets nothing written anywhere.
+  const address = await resolveUnitAddress(port, issue)
+  if (address.kind !== 'found') return fail(`${describeNoAddress(issue, address)}; nothing was sent`)
   const refusal = await judgeExpects(port, issue, kind ?? 'inform', expects) ?? (kind === 'cancel' ? await refuseCancel(port, issue) : null)
   if (refusal) return fail(refusal)
-  const sent = await sendMail(port, { kind: kind ?? 'inform', to: unitAddress(issue), issue, body: text, ...typeof expects === 'string' ? { expects } : {} })
-  return sent.isOk ? succeed(markForAgent(`Sent to #${issue}'s mailbox as message ${sent.value}: its session reads it at its next prompt or turn end, `
-    + 'and starts a turn for it when idle. Read its answer with unit_read once it is idle.')) : sent
+  const messageKind: 'inform' | 'assign' | 'cancel' = kind === 'assign' || kind === 'cancel' ? kind : 'inform'
+  const message = { kind: messageKind, to: address.value, issue, body: text, ...typeof expects === 'string' ? { expects } : {} }
+  // why: an assign counts its unit against the cap again, so it is sent fenced under the hold; an inform or a cancel hands no new work.
+  const sent = kind === 'assign' ? await gateReopen(port, issue, held => sendNudgedHeld(held, port, message)) : await sendNudged(port, message)
+  return sent.isOk ? succeed(markForAgent([`Sent to #${issue}'s mailbox as message ${sent.value.id}: its session reads it at its next prompt or turn end.`,
+    describeNudge(sent.value.nudge), 'Read its answer with unit_read once it is idle.'].filter(Boolean).join(' '))) : sent
 }
 
 /**
- * Relays a user's skip or follow-up step to a delegated unit, resting on the delegated decision that names it.
+ * Relays a user's skip or follow-up step to a delegated unit, with the delegated decision the mod writes for it.
  * @param port - The engine calls.
  * @param issue - The unit's issue.
  * @param tool - skip_unit or follow_up_unit.
  * @param args - The call's arguments.
- * @returns What was sent, or the first unmet check.
+ * @returns What was posted and sent, or the first unmet check, or where it stopped.
  */
 async function relayUserStep(port: EnginePort, issue: number, tool: 'skip_unit' | 'follow_up_unit', args: Record<string, unknown>): Promise<Result<string>> {
-  const { decision, step, reason, issue: followed } = args
-  if (typeof decision !== 'string' || !/^https:\/\/\S+#issuecomment-\d+$/.test(decision)) return fail('decision must be the delegated decision comment\'s URL')
-  if (tool === 'follow_up_unit') return isIssueNumber(followed) ? relayStep(port, issue, decision, { kind: 'follow-up', issue: followed }) : fail('issue must be the follow-up\'s issue number')
-  if (typeof step !== 'string' || !/^[a-z-]+$/i.test(step.trim())) return fail('step must be the id of a step of the unit\'s flow, such as diagnose')
-  if (typeof reason !== 'string' || !reason.trim()) return fail('reason must say why the step is skipped')
-  return relayStep(port, issue, decision, { kind: 'skip', step: step.trim().toLowerCase(), reason: reason.trim() })
+  const { step, issue: followed } = args
+  const input = readDecisionInput(args)
+  if (!input.isOk) return input
+  if (tool === 'follow_up_unit') {
+    if (!isIssueNumber(followed)) return fail('issue must be the follow-up\'s issue number')
+    // why: a follow-up reopens a finished unit, so it passes the cap like a spawn; the decision is posted only once the slot is judged.
+    return gateReopen(port, issue, held => relayStepHeld(held, port, { issue, step: { kind: 'follow-up', issue: followed }, action: 'follow_up_unit',
+      question: `Declare Follow-up on #${followed} in #${issue}'s unit?`, choice: `/flow follow-up #${followed}`, hasAmendments: false,
+      subject: nameSubject(issue, `follow-up #${followed}`) }, input.value))
+  }
+  const id = readStepId(step)
+  if (id === null) return fail('step must be the id of a step of the unit\'s flow, such as diagnose')
+  return relayStep(port, { issue, step: { kind: 'skip', step: id, reason: input.value.reason }, action: 'skip_unit', question: `Skip the ${id} step of #${issue}'s unit?`,
+    choice: `/flow skip ${id}`, hasAmendments: false, subject: nameSubject(issue, `skip ${id}`) }, input.value)
+}
+
+/**
+ * Reads the issues a call addresses, each with the words its refusal names it by, and what its refusal says the tool would have done.
+ * @param tool - The unit tool called.
+ * @param issue - The unit's issue.
+ * @param args - The call's arguments.
+ * @returns The issues and the refusal's words, or why the call names no issue or step to judge.
+ */
+function readAddressed(tool: UnitTool, issue: number, args: Record<string, unknown>): Addressed {
+  const unit: ScopeTarget[] = [{ issue }]
+  const user = (action: string, command = ''): Addressed => succeed({ targets: unit, refused: { action, command } })
+  switch (tool) {
+    case 'spawn': return user('starting its unit', `: /flow delegate ${issue}`)
+    case 'approve_unit': return user('its approval', ': /flow approve')
+    case 'retire_unit': return user('retiring its unit', `: /flow retire ${issue}`)
+    case 'escalate_unit': return user('escalating its unit')
+    case 'unit_prompt': return user('messaging its unit')
+    case 'dismiss_dialog': return user('dismissing its dialog')
+    case 'unit_read': return user('reading its unit')
+    case 'skip_unit': {
+      const id = readStepId(args.step)
+      return id === null ? fail('step must be the id of a step of the unit\'s flow, such as diagnose') : user(`/flow skip ${id} there`, ': /flow skip')
+    }
+    case 'follow_up_unit': {
+      const followed = args.issue
+      if (!isIssueNumber(followed)) return fail('issue must be the follow-up\'s issue number')
+      return succeed({ targets: [...unit, { issue: followed, role: 'the follow-up\'s issue' }], refused: { action: `/flow follow-up #${followed} there`, command: ': /flow follow-up' } })
+    }
+    default: return assertNever(tool)
+  }
+}
+
+/**
+ * Reads a skip call's step id.
+ * @param step - The call's step.
+ * @returns The id in lower case, or null when it is no step id.
+ */
+function readStepId(step: unknown): string | null {
+  return typeof step === 'string' && /^[a-z-]+$/i.test(step.trim()) ? step.trim().toLowerCase() : null
 }
 
 /**
@@ -171,64 +284,72 @@ function readLevel(args: Record<string, unknown>): Result<UnitLevel> {
 }
 
 /**
- * Raises a unit of this coordinator's scope to the user's default model with effort high, now when it is idle, else once it is.
+ * Raises a unit of this coordinator's scope to the escalation target, now when it is idle, else once it is.
  * @param port - The engine calls.
  * @param issue - The issue number.
  * @param reason - Why the coordinator raises the unit.
  * @returns The escalation, the recorded request, or the refusal.
  */
 async function escalateDelegated(port: EnginePort, issue: number, reason: unknown): Promise<Result<string>> {
-  const delegated = await requireDelegated(port, issue, reason, 'reason must say why the unit needs more capability', `#${issue} is not in this coordinator's delegation scope`)
+  const delegated = requireReason(reason, 'reason must say why the unit needs more capability')
   return delegated.isOk ? escalateOrRequest(port, issue, delegated.value) : delegated
 }
 
 /**
- * Retires a unit of an issue this coordinator delegates, recording the retirement as a delegated decision on the issue once its work is set aside.
+ * Retires a unit of an issue this coordinator delegates, then records the retirement as a delegated decision on the issue; a decision the
+ * post could not land is owed, and the coordinator's tick posts it.
  * @param port - The engine calls.
  * @param issue - The issue number.
- * @param reason - Why the unit is redone, the decision's reason.
+ * @param args - The call's arguments: reason, the decision's reason, and cost, its cost of going back.
  * @returns What was kept and removed, or the refusal.
  */
-async function retireDelegated(port: EnginePort, issue: number, reason: unknown): Promise<Result<string>> {
-  const delegated = await requireDelegated(port, issue, reason, 'reason must say why the unit is redone',
-    `#${issue} is not in this coordinator's delegation scope, so retiring its unit is the user's: /flow retire ${issue}`)
+async function retireDelegated(port: EnginePort, issue: number, args: Record<string, unknown>): Promise<Result<string>> {
+  const delegated = requireReason(args.reason, 'reason must say why the unit is redone')
   if (!delegated.isOk) return delegated
-  return retireUnit(port, issue, () => succeed(undefined), async (plan, archive) => {
-    const body = composeRetirementDecision(plan, archive, delegated.value)
-    const posted = await commentIssue(port, { number: issue, body })
-    return posted.isOk ? succeed(posted.value) : fail(`the delegated decision was not posted (${posted.error}); post it on #${issue} with issue_comment:\n\n${body}`)
+  const cost = typeof args.cost === 'string' ? args.cost.trim().toLowerCase() : ''
+  if (!isCost(cost)) return fail(`cost must be the cost of going back, one of: ${costs.join(', ')}`)
+  const heading = findHeadingLine('reason', delegated.value)
+  if (heading) return fail(heading)
+  const retired = await retireUnit(port, issue, () => succeed(undefined), async (plan, archive, held) => {
+    const id = `retire-${issue}-${archive.ref.split('/').pop() ?? ''}`
+    const isRoutine = classifyDecision({ action: 'retire_unit', cost, hasAmendments: false }) === 'routine'
+    const owed = await oweCommentHeld(held, port, issue, id, composeRetirementDecision(plan, archive, { reason: delegated.value, cost, isRoutine, marker: commentMarker(id) }))
+    return succeed(owed.note ? `The delegated decision is owed:${owed.note}` : `The delegated decision is posted ${owed.url}`)
   })
+  if (!retired.isOk) return retired
+  // why: the scope write is no step of the retirement's hold, so it runs once the hold is freed, and its failure follows a retirement already done.
+  const unadmitted = await recordAdmitted(port, issue, false).then(() => null, (error: unknown) => error)
+  if (unadmitted === null) return retired
+  const scope = `taking #${issue} out of this coordinator's scope file (its admitted issues)`
+  return unadmitted instanceof UnwrittenError
+    ? stop(`${retired.value}\nThen ${scope} failed: ${formatErrorLine(unadmitted)}, so it is still listed there as admitted`)
+    : unknown(`${retired.value}\nThen whether ${scope} landed is unknown: ${formatErrorLine(unadmitted)}`, 'the admitted list of this coordinator\'s scope file')
 }
 
 /**
- * Checks that a call gives a reason and that its issue is in this coordinator's delegation scope.
- * @param port - The engine calls.
- * @param issue - The issue number.
+ * Checks that a call gives a reason.
  * @param reason - The call's reason.
  * @param missing - The refusal of a call without a reason.
- * @param outside - The refusal of an issue outside the scope.
  * @returns The trimmed reason, or the refusal.
  */
-async function requireDelegated(port: EnginePort, issue: number, reason: unknown, missing: string, outside: string): Promise<Result<string>> {
-  if (typeof reason !== 'string' || !reason.trim()) return fail(missing)
-  const scope = await readOwnScope(port)
-  return scope && coversIssues(scope, [issue]) ? succeed(reason.trim()) : fail(outside)
+function requireReason(reason: unknown, missing: string): Result<string> {
+  return typeof reason === 'string' && reason.trim() ? succeed(reason.trim()) : fail(missing)
 }
 
 /**
- * Writes the delegated decision a coordinator's retirement posts on the issue.
+ * Writes the delegated decision a coordinator's retirement posts on the issue once it acted: what was done, why, and its cost of going back.
  * @param plan - The retirement.
  * @param archive - What the archive kept.
- * @param reason - Why the unit is redone.
+ * @param given - The coordinator's reason and cost, the decision's class, and the owed comment's marker.
  * @returns The comment body.
  */
-function composeRetirementDecision(plan: RetirementPlan, archive: Archive, reason: string): string {
-  return ['## Delegated decision', '', '### Question', `Retire #${plan.issue}'s unit on ${plan.branch} and respawn it?`, '',
-    '### Alternatives considered', '- Keep the unit and steer it with unit_prompt.', '- Leave it for the user\'s /flow retire.', '',
-    '### Choice', `Retired: ${plan.branch} (${plan.tip.slice(0, 7)}) is kept as \`${archive.ref}\``
+function composeRetirementDecision(plan: RetirementPlan, archive: Archive, given: RetirementTerms): string {
+  return composeDecision({ question: `Retire #${plan.issue}'s unit on ${plan.branch} and respawn it?`,
+    alternatives: '- Keep the unit and steer it with unit_prompt.\n- Leave it for the user\'s /flow retire.',
+    choice: `Retired: ${plan.branch} (${plan.tip.slice(0, 7)}) is kept as \`${archive.ref}\``
       + `${plan.workspace ? '; its session is closed' : ''}${archive.checkout ? `; its checkout is moved aside to \`${archive.checkout}\` with every file it held` : ''}`
       + `; its branch, records and transcript are removed; `
       + `its mailbox's ${describeMail(plan.mail)} move into the archive. Resume with \`${archive.restore}\``
-      + `${archive.reclaim ? `; reclaiming the checkout's disk is the user's: \`${archive.reclaim}\`` : ''}.`, '',
-    '### Reason', reason, '', '### Cost of going back', 'low'].join('\n')
+      + `${archive.reclaim ? `; reclaiming the checkout's disk is the user's: \`${archive.reclaim}\`` : ''}. ${given.marker}`,
+    reason: given.reason, cost: given.cost, isRoutine: given.isRoutine })
 }

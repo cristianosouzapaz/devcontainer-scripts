@@ -3,11 +3,10 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { renderStatusText } from '../../hooks/ui/status-text'
 import { buildPullRequest, buildWriteCall, noFlow, trivialFlow, verifyFile } from '../support/builders'
-import { endTurn, readCurrentStep, runFlowCommand } from '../support/helpers'
-import { completeDelivery } from '../support/delivery'
+import { completeDelivery, endTurn, readCurrentStep, runFlowCommand } from '../support/helpers'
 import { conformanceGraph } from '../support/graph-fixture'
-import { common, createWorld, linearGraph, root } from '../support/world'
-import type { Checkout, Gate, Options } from '../support/world'
+import { common, createGate, createWorld, linearGraph, root } from '../support/world'
+import type { Checkout, Options } from '../support/world'
 
 test('a Trivial change starts at Code and permits file writes', async ($, on) => {
   const git: Checkout = { branch: 'feat' }
@@ -79,7 +78,7 @@ test('a squash merge ref change publishes only the fresh conclusion after deleti
 })
 
 test('a merge ref change queues a fresh conclusion behind an older read without publishing the older view', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const checkout: Checkout = { branch: 'feat', graph: structuredClone(conformanceGraph) }
   const options: Options = {
     session: trivialFlow(),
@@ -88,7 +87,7 @@ test('a merge ref change queues a fresh conclusion behind an older read without 
   }
   const { clock, views } = createWorld(on, checkout, options)
   await runFlowCommand($, 'status')
-  options.statusGate = new Promise<void>(resolve => { gate.open = resolve })
+  options.statusGate = gate.promise
   const older = endTurn($)
   await clock.settle()
   const before = views.length
@@ -100,7 +99,7 @@ test('a merge ref change queues a fresh conclusion behind an older read without 
   delete checkout.graph!.refs.feat
   const changed = $.classic.FileChanged({ file_path: `${common}/HEAD`, event: 'change' })
   await clock.settle()
-  gate.open?.()
+  gate.open()
   await Promise.all([older, changed])
 
   const written = views.slice(before)
@@ -130,7 +129,7 @@ test('a pushed commit ref change never publishes GitHub unreachable for an uncac
   expect(written.every(view => view !== null && !renderStatusText(view).includes('GitHub unreachable'))).toBe(true)
 })
 
-test('a ref change reports GitHub unreachable when the fresh candidate read really fails', async ($, on) => {
+test('a ref change names the PRs unreadable, never GitHub unreachable, when the fresh candidate read fails for good', async ($, on) => {
   const options: Options = {
     session: trivialFlow(),
     unit: { base: 'c0', skips: [{ step: 'verify', reason: 'covered separately' }] },
@@ -141,5 +140,6 @@ test('a ref change reports GitHub unreachable when the fresh candidate read real
   await $.classic.FileChanged({ file_path: `${common}/refs/heads/feat`, event: 'change' })
   await clock.settle()
 
-  expect(renderStatusText(views.at(-1)!)).toContain('GitHub unreachable')
+  expect(renderStatusText(views.at(-1)!)).toContain("the unit's PRs: PR candidate list incomplete or unreadable")
+  expect(renderStatusText(views.at(-1)!)).not.toContain('GitHub unreachable')
 })

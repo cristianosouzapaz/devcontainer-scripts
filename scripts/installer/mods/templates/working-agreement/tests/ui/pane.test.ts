@@ -6,6 +6,7 @@ import { keyWidth, sectionGap } from '../../hooks/ui/theme'
 import { buildWriteCall, buildPullRequest, noFlow, pushedCloseOut, twoIssueCloseOut } from '../support/builders'
 import { declareFlow, endTurn, mountPane, readFlowStatus, readPromptContext, runFlowCommand, serveDisplayed, textOf } from '../support/helpers'
 import { createWorld } from '../support/world'
+import { toFlowRow } from '../../hooks/domain/rows'
 
 const oneRow = ['bug', 'ready-for-agent']
 const twoRows = ['ready-for-agent', 'needs-triage']
@@ -106,7 +107,7 @@ test('every keyed Flow button draws only its clean label, keeps its hotkey and f
   const value: FlowView = {
     flow: 'Small feature', progress: '0/1', issues: [{ number: 1, title: 'First', url: '' }, { number: 2, title: 'Second', url: '' }], pending: null,
     meta: [], labels: [], steps: [], notes: [], footer: { action: 'continue', isRunning: false }, hasRunLog: true,
-    violations: [{ factId: 'fact', text: 'needs attention', tone: 'warn' }],
+    violations: [{ ...toFlowRow({ kind: 'unchecked', value: 'needs attention' }), factId: 'fact' }],
   }
   const displayed = { value }
   serveDisplayed(on, displayed)

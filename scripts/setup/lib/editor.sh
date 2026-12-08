@@ -2,13 +2,14 @@
 [[ -n "${_EDITOR_SH_LOADED:-}" ]] && return 0
 readonly _EDITOR_SH_LOADED=1
 
-# Live editor connection resolver shared by bin/devcontainer-editor and bin/devcontainer-browser.
-# An editor's integrated terminal inherits the IPC socket of one window connection and a CLI under
-# the server's commit dir; a process that outlives a reconnect or an update keeps both, dead. These
-# helpers resolve a live socket and the newest CLI at every call instead. Each editor is described
-# by one JSON manifest in the editors dir beside this file (id, serverRoots, socketVariable, socketGlob, cli,
-# openUrlArgument), so adding an editor adds a file and no code. DEVCONTAINER_EDITOR_MANIFEST_DIR
-# overrides that dir, only so the tests can point it at fixture editors.
+# Live editor connection resolver shared by bin/devcontainer-editor, bin/devcontainer-browser and
+# bin/docker-credential-devcontainer. An editor's integrated terminal inherits the IPC socket of one
+# window connection and a CLI under the server's commit dir; a process that outlives a reconnect or
+# an update keeps both, dead. These helpers resolve a live socket and the newest CLI at every call
+# instead. Each editor is described by one JSON manifest in the editors dir beside this file (id,
+# serverRoots, socketVariable, socketGlob, cli, openUrlArgument, and the optional dockerCredentials
+# {socketVariable, socketGlob, helper}), so adding an editor adds a file and no code.
+# DEVCONTAINER_EDITOR_MANIFEST_DIR overrides that dir, only so the tests can point it at fixture editors.
 
 # ----- HELPER FUNCTIONS -------------------------------------------------------
 
@@ -39,11 +40,12 @@ editor_ids() {
 
 # editor_field <id> <field>: prints a field of an editor's manifest, one line per array element
 # Stdout: the field value, one line per element, or nothing when the editor or field is absent
+# Notes: a dotted field such as dockerCredentials.socketGlob reads a nested one.
 editor_field() {
 	local dir file
 	dir=$(editor_manifest_dir)
 	for file in "$dir"/*.json; do
-		jq -r --arg id "$1" --arg field "$2" 'select(.id == $id) | .[$field] // empty | if type == "array" then .[] else . end' "$file" 2>/dev/null
+		jq -r --arg id "$1" --arg field "$2" 'select(.id == $id) | getpath($field | split(".")) // empty | if type == "array" then .[] else . end' "$file" 2>/dev/null
 	done
 }
 
@@ -67,26 +69,55 @@ editor_newest_cli() {
 	find "${roots[@]}" -path "*/$cli" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-
 }
 
-# editor_sockets <id...>: prints every socket file matching the editors' globs, newest first
+# editor_sockets <prefix> <id...>: prints every socket file matching the editors' <prefix>socketGlob, newest first
 # Stdout: one "<id><TAB><socket>" line per socket
 editor_sockets() {
-	local id glob
+	local prefix="$1" id glob
+	shift
 	for id in "$@"; do
-		glob=$(editor_field "$id" socketGlob)
+		glob=$(editor_field "$id" "${prefix}socketGlob")
 		[[ -n "$glob" ]] || continue
 		find "${glob%/*}" -maxdepth 1 -type s -name "${glob##*/}" -printf "%T@\t${id}\t%p\n" 2>/dev/null
 	done | sort -rn | cut -f2-
 }
 
-# editor_search_places <id...>: describes where the resolver looks for the editors' sockets
+# editor_search_places [--prefix <prefix>] <id...>: describes where the resolver looks for the editors' <prefix>socketVariable and <prefix>socketGlob
 # Stdout: one line listing each editor's socket variable and glob
 editor_search_places() {
-	local id
+	local prefix='' id
 	local -a places=()
+	if [[ "${1:-}" == --prefix ]]; then
+		prefix="$2"
+		shift 2
+	fi
 	for id in "$@"; do
-		places+=("${id}: \$$(editor_field "$id" socketVariable) and $(editor_field "$id" socketGlob)")
+		places+=("${id}: \$$(editor_field "$id" "${prefix}socketVariable") and $(editor_field "$id" "${prefix}socketGlob")")
 	done
 	printf '%s\n' "${places[*]}"
+}
+
+# connection_resolve <prefix> <judge> <id...>: walks the editors' sockets named by <prefix>socketVariable and <prefix>socketGlob, the inherited socket first, then the newest, until the judge accepts one
+# Stdout: what the judge prints for each candidate it is given
+# Returns: 0 when the judge accepts a candidate, 1 otherwise
+# Notes: the judge is called as <judge> <id> <socket> <dead_reason>, prints one "use" or "skip" line
+#   and succeeds only for "use".
+connection_resolve() {
+	local prefix="$1" judge="$2" id var sock
+	local -a tried=()
+	shift 2
+	for id in "$@"; do
+		var=$(editor_field "$id" "${prefix}socketVariable")
+		sock="${var:+${!var:-}}"
+		[[ -n "$sock" ]] || continue
+		tried+=("$sock")
+		"$judge" "$id" "$sock" "inherited socket not live" && return 0
+	done
+	while IFS=$'\t' read -r id sock; do
+		# why: an inherited socket was already judged above; reporting it twice would read as two candidates
+		[[ " ${tried[*]} " == *" $sock "* ]] && continue
+		"$judge" "$id" "$sock" "not live" && return 0
+	done < <(editor_sockets "$prefix" "$@")
+	return 1
 }
 
 # editor_resolve <id...>: resolves a live connection among the editors, the inherited socket first, then the newest live one
@@ -94,21 +125,7 @@ editor_search_places() {
 #   "use<TAB><id><TAB><socket><TAB><cli>" for the chosen one
 # Returns: 0 when a live connection with a CLI is found, 1 otherwise
 editor_resolve() {
-	local id var sock
-	local -a tried=()
-	for id in "$@"; do
-		var=$(editor_field "$id" socketVariable)
-		sock="${var:+${!var:-}}"
-		[[ -n "$sock" ]] || continue
-		tried+=("$sock")
-		editor_candidate "$id" "$sock" "inherited socket not live" && return 0
-	done
-	while IFS=$'\t' read -r id sock; do
-		# why: an inherited socket was already judged above; reporting it twice would read as two candidates
-		[[ " ${tried[*]} " == *" $sock "* ]] && continue
-		editor_candidate "$id" "$sock" "not live" && return 0
-	done < <(editor_sockets "$@")
-	return 1
+	connection_resolve '' editor_candidate "$@"
 }
 
 # editor_candidate <id> <socket> <dead_reason>: judges one socket of an editor as editor_resolve reports it

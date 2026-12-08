@@ -2,7 +2,7 @@ import { suggestDelegateTool } from './delegation'
 import { appendInstructions, markForAgent, modToolPrefix } from './messages'
 
 /** The `/flow` subcommands only the user runs, at the local terminal or, when enabled, through Remote Control; the inbox moves the user's mail and answers as the user, so no agent may run any form of it. */
-export const humanOnlyFlowCommands = ['coordinate', 'delegate', 'retire', 'setup-labels', 'trivial', 'follow-up', 'approve', 'handoff', 'skip', 'lift', 'inbox']
+export const humanOnlyFlowCommands = ['coordinate', 'delegate', 'retire', 'setup-labels', 'trivial', 'follow-up', 'approve', 'handoff', 'skip', 'lift', 'inbox', 'claim']
 
 /** The mod tool that proposes `/flow coordinate` in the prompt box. */
 export const suggestCoordinateTool = `${modToolPrefix}suggest_coordinate`

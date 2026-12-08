@@ -4,13 +4,13 @@ import { coordinator, diagnoseRuns } from '../support/builders'
 import { callModTool, inside } from '../support/helpers'
 import { test } from '../support/kit'
 import { readDelegated, seedUnit } from '../support/parallel-worktrees'
-import { buildScope, createWorld, markSpawned, scopeFile } from '../support/world'
+import { buildScope, coordinatorHost, createWorld, markSpawned, records, scopeFile } from '../support/world'
 import type { Options, World } from '../support/world'
 
 const diagnosis = { url: 'https://github.com/o/r/issues/3#issuecomment-10', createdAt: new Date(3).toISOString(), body: 'Cause: x. Red: ./check' }
 const decisionUrl = 'https://github.com/o/r/issues/3#issuecomment-11'
 
-const message = { number: 3, kind: 'approve', decision: decisionUrl, diagnosis: diagnosis.url, red: './check' }
+const message = { number: 3, kind: 'approve', diagnosis: diagnosis.url, red: './check', alternatives: '- send it back', reason: 'The red fails.', cost: 'low' }
 
 /**
  * Builds a delegated decision comment on issue 3.
@@ -39,6 +39,8 @@ async function arrangeCoordinator(on: Parameters<typeof createWorld>[0], approva
   const world = createWorld(on, { branch: 'main' }, { session: coordinator, herdrEnv: inside, herdrReply: () => '{}', comments: { 3: [diagnosis, approval] } })
   world.files.set(scopeFile('sid'), buildScope('sid', [3]))
   await seedUnit(world, 'unit3', { branch: 'fix/3-bug', issues: [3] }, { runs: [diagnoseRuns[0]!] }, 'fix')
+  markSpawned(world, [3], 'unit3')
+  world.files.set(`${records}/host/unit3.json`, JSON.stringify(coordinatorHost))
   return world
 }
 
@@ -49,11 +51,13 @@ async function arrangeCoordinator(on: Parameters<typeof createWorld>[0], approva
  */
 const prompts = (world: World): string[] => world.herdrCalls.map(call => call.argv.join(' ')).filter(line => line.startsWith('herdr agent prompt'))
 
+// contract: approve_unit runs its checks before it posts: a red the unit's records hold no run of before the diagnosis is refused with nothing posted or sent
 test('approve_unit refuses a red command other than the one recorded before the diagnosis', async ($, on) => {
   const world = await arrangeCoordinator(on, decision(`Approve ${diagnosis.url}.`, 'The red ./other fails.'))
   const result = await callModTool($, 'approve_unit', { ...message, red: './other' })
   expect(result.isError).toBe(true)
   expect(result.text).toContain('the unit\'s records hold no red run of `./other` before the diagnosis; the reds they hold before it are: ["./check"]')
+  expect(world.runs.filter(run => run.includes(' comment '))).toEqual([])
   expect(prompts(world)).toEqual([])
 })
 

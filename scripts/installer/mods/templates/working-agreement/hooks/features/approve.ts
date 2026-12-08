@@ -1,4 +1,5 @@
 import type { IssueComment } from '../../types'
+import { commentUrl } from '../domain/delegated-decision'
 import { findFlow, hasDiagnoseStep } from '../domain/flow-definitions'
 import { findEarliestRed, pinDiagnosedRed } from '../domain/records'
 import type { Identity, Session, Unit } from '../domain/records'
@@ -17,8 +18,6 @@ export interface ApprovePort {
   refresh: () => Promise<void>
   /** Runs a read-modify-write of the records under the store lock; the work must not refresh the pane, whose GitHub sync takes the lock too. */
   withLock: <T>(work: () => Promise<T>) => Promise<T>
-  /** Appends an event to the unit's transition log in the background. */
-  log: (session: Session, event: string, detail: Record<string, unknown>) => void
 }
 
 /** What `/flow approve` did: the reply for the user, and whether it stored an approval or only found the comment already approved. */
@@ -37,7 +36,7 @@ interface ApprovalOutcome {
 export async function applyApproval(port: ApprovePort, args: string): Promise<Result<ApprovalOutcome>> {
   // why: the cited text is trimmed like the rest of a typed command; a red whose argv ends in a space is cited by its argv JSON.
   const [, url = '', rest = ''] = /^\s*(\S*)\s*([\s\S]*?)\s*$/.exec(args) ?? []
-  if (!/^https:\/\/[^\s]+#issuecomment-[0-9]+$/.test(url)) return fail('Usage: /flow approve <comment-url> [red argv JSON].')
+  if (!commentUrl.test(url)) return fail('Usage: /flow approve <comment-url> [red argv JSON].')
   const cited = rest ? parseArgvJson(rest) ?? rest : undefined
   const result = await port.withLock(() => storeApproval(port, url, cited))
   if (result.isOk) await port.refresh()
@@ -74,7 +73,6 @@ async function storeApproval(port: ApprovePort, url: string, cited?: string[] | 
   const red = pin.red
   const approvedRed = { argv: red.argv, tree: red.tree, at: red.at, runId: red.runId }
   await port.updateUnits(session, unit => ({ ...unit, approval: url, approvedRed }))
-  port.log(session, 'approve', { comment: url })
   await port.updateSession(current => ({ ...current, info: Object.fromEntries(Object.entries(current.info).map(([issue, held]) => {
     const read = comments.get(Number(issue))
     return [issue, read && held && !('error' in held) ? { ...held, comments: read } : held]

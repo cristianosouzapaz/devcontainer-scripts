@@ -6,6 +6,7 @@ import { buildParentGraph, buildWriteCall, pushedCloseOut } from '../../support/
 import { readFlowStatus, readPromptContext, startSkill } from '../../support/helpers'
 import { createWorld } from '../../support/world'
 import type { Checkout, Options } from '../../support/world'
+import { parChild } from '../../support/parallel-worktrees'
 
 /** How a row's test moves the world: to where the step's evidence holds, then to where it lapses. */
 interface Moves { establish: () => Promise<void>; lapse: () => Promise<void> }
@@ -20,7 +21,14 @@ interface ContractRow { step: string; doneStep?: string; doneWhen: string; falls
 const refreshMs = 61000
 const rows: ContractRow[] = [
   {
-    step: 'Grill', doneWhen: 'the declared issue carries ready-for-agent', fallsBackWhen: 'the label is removed', next: 'Code',
+    step: 'Grill', doneWhen: 'grilling has started', fallsBackWhen: null, next: 'Spec',
+    start: ($, on) => {
+      createWorld(on, { branch: 'feat' }, { session: { info: { 1: { title: 'feat', labels: [] } } }, issueLabels: { 1: [] } })
+      return { establish: () => startSkill($, 'grilling'), lapse: async () => {} }
+    },
+  },
+  {
+    step: 'Spec', doneWhen: 'the declared issue carries ready-for-agent', fallsBackWhen: 'the label is removed', next: 'Code',
     start: (_$, on) => {
       const options: Options = { session: { info: { 1: { title: 'feat', labels: [] } } }, unit: { skills: ['grilling', 'to-spec'] }, issueLabels: { 1: [] } }
       const { clock } = createWorld(on, { branch: 'feat' }, options)
@@ -55,7 +63,7 @@ const rows: ContractRow[] = [
   {
     step: 'Tickets', doneWhen: 'the declared issue has a ready-for-agent sub-issue', fallsBackWhen: 'the sub-issue is removed', next: null,
     start: async ($, on) => {
-      const options: Options = { session: { flow: 'large-feature', info: { 1: { title: 'map', labels: ['wayfinder:map'], subIssues: [{ state: 'closed', labels: ['wayfinder:research'] }] } } }, issueLabels: { 1: ['wayfinder:map'] }, subIssues: { 1: [{ state: 'closed', labels: ['wayfinder:research'] }] } }
+      const options: Options = { session: { flow: 'large-feature', info: { 1: { title: 'map', labels: ['wayfinder:map'], subIssues: [{ number: 9, state: 'closed', labels: ['wayfinder:research'] }] } } }, issueLabels: { 1: ['wayfinder:map'] }, subIssues: { 1: [{ state: 'closed', labels: ['wayfinder:research'] }] } }
       const { clock } = createWorld(on, { branch: 'feat' }, options)
       // why: starting the skill alone never completes the step, so establish still has to land its sub-issues.
       await startSkill($, 'to-tickets')
@@ -89,7 +97,7 @@ const rows: ContractRow[] = [
     start: (_$, on) => {
       const graph = buildParentGraph()
       const git: Checkout = { branch: 'a', graph }
-      createWorld(on, git, { unit: { base: 'p1', baseBranch: 'par', skips: [{ step: 'code', reason: 'covered' }, { step: 'verify', reason: 'covered' }] } })
+      createWorld(on, git, parChild())
       return {
         establish: async () => { git.graph = { ...graph, refs: { ...graph.refs, par: 'ma' } } },
         lapse: async () => { git.graph = { ...git.graph!, commits: { ...graph.commits, a3: { parents: ['a2'], files: { 'src/a.ts': 'a3' } } }, refs: { ...git.graph!.refs, a: 'a3' } } },

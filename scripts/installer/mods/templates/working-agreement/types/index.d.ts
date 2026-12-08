@@ -1,10 +1,55 @@
-/** Holds the state and labels of a sub-issue that a flow follows. */
+/** A progress node's drawn state: one row of the precedence table, a container's own rule, or `?` with its reason. */
+export type ProgressState = 'merged' | 'closed' | 'delivered' | 'working' | 'ready' | 'in' | 'held' | 'blocked' | 'todo' | 'unknown' | 'container-done' | 'container-open'
+
+/** One drawn row of the progress model, in drawn order. */
+export interface ProgressNode {
+  number: number
+  section: 'trunk' | 'branch'
+  /** 0 on the trunk; a branch row's nesting below the trunk, from 1. */
+  depth: number
+  state: ProgressState
+  /** The state's leading word: `merged`, `blocked by`, `3 of 5 done`, `?`. */
+  word: string
+  /** The blockers the state names, each as `#n`, `#n (in #C)`, `#n (outside milestone)` or `#C: #a, #b`. */
+  blockers: string[]
+  /** What follows ` · `: `merge it`, a container's count, or the unfinished descendants it names. */
+  suffix: string | null
+  /** Why a `?` state cannot be proven. */
+  reason: string | null
+  /** The node's trunk position: the index of its merge on the trunk's first-parent chain, oldest first. */
+  position: number | null
+}
+
+/** Which open integration issue a progress model is of. */
+export type ProgressRoadmap = { kind: 'one'; number: number } | { kind: 'none' } | { kind: 'several'; candidates: number[] }
+
+/** The progress model of one observation. */
+export interface ProgressModel {
+  roadmap: ProgressRoadmap
+  /** The root's milestone title, null when it has none. */
+  milestone: string | null
+  root: number | null
+  trunk: string | null
+  observed_at: number
+  /** When the observation completed, in epoch ms: its age is judged from this, while `observed_at` is the time it shows. */
+  completed_at: number
+  done: number
+  total: number
+  /** Whether an open decision ticket sits directly under the root. */
+  decisionsOpen: boolean
+  nodes: ProgressNode[]
+}
+
+/** Holds the number, state and labels of a sub-issue that a flow follows. */
 export interface SubIssueInfo {
+  number: number
   state: string
   labels: string[]
+  /** The write id its body carries, null for none; absent when recorded before the body was read. */
+  writeId?: string | null
 }
-/** Holds a diagnosis comment's identity and creation time from GitHub. */
-export interface IssueComment { url: string; createdAt: string }
+/** Holds a diagnosis comment's identity and creation time from GitHub, and its body when a fresh read for an approval carries it. */
+export interface IssueComment { url: string; createdAt: string; body?: string }
 /** Holds an issue's title, labels and required facts as last read from GitHub. */
 export interface IssueRead {
   state?: string
@@ -13,6 +58,12 @@ export interface IssueRead {
   labels: string[]
   subIssues?: SubIssueInfo[] | ReadFailure
   comments?: IssueComment[] | ReadFailure
+  /** The issue's native parent as the issue sync last read it, null for none; absent while no sync recorded it. */
+  parent?: number | null
+  /** The issue's ancestor chain, nearest first, as the issue sync last read it complete; absent while no sync recorded it. */
+  ancestors?: number[]
+  /** Why the latest read of the ancestor chain failed, while the chain kept is the last one read complete; absent when that read succeeded. */
+  ancestorsFailure?: ReadFailure
 }
 /** Holds the error when GitHub could not read an issue. */
 export interface ReadFailure { error: string }
@@ -24,121 +75,88 @@ export type IssueInfo = IssueRead | ReadFailure
 export interface Blocked {
   edits: number
 }
-/** Marks a handoff still under way. */
+/**
+ * Marks a handoff still under way, as every module load reads it back: its key, whether the mod started it by itself, when it started,
+ * the document it expects (the path its /handoff arguments name), the last Markdown file under the temporary directory a Write, Edit or
+ * MultiEdit of its turn was heard on, its /handoff turn once bound,
+ * whether a load claimed it, whether it retries a failed one, the id of its /handoff prompt once recorded, and the kind of the API error a StopFailure of that
+ * prompt named while its turn ran.
+ */
 export interface HandoffRunning {
   state: 'running'
+  key: string
+  isAutomatic: boolean
+  startedAt: number
+  document: string
+  heard?: string
+  /** The events the run heard since it started, oldest first and bounded, which every failure of it words. */
+  trail?: string[]
+  turnId?: string
+  /** Set once a load claimed it at its turn end and before that load moved its carry-over to the process state and cleared it here. */
+  isClaimed?: true
+  isRetry?: true
+  promptId?: string
+  failure?: string
 }
-/** Marks a handoff that stopped before /clear, and says why. */
+/** Names the API error that ended a /handoff turn: the handoff's key, its /handoff prompt's id when recorded, and the error's kind once known. */
+export interface HandoffApiError { key: string; promptId?: string; kind?: string }
+/** Marks a handoff that stopped before /clear, and says why, whether it was a retry and the API error that ended its turn, if one did. */
 export interface HandoffFailed {
   state: 'failed'
   reason: string
+  isRetry?: true
+  apiError?: HandoffApiError
 }
 /** Names where the session's handoff stands. */
 export type HandoffState = HandoffRunning | HandoffFailed
+/**
+ * Marks a cleared session whose carry-over has not finished yet, by the handoff's key and document: the token the carrying load checks
+ * after /clear, and `isSubmitted` once its continuation was submitted, which a load taking over settles instead of failing.
+ */
+export interface HandoffNoticePending { kind: 'pending'; key: string; document: string; isAutomatic: boolean; isSubmitted?: true }
+/** Owes the coordinator the news that an automatic handoff continued in this session from its document; `mailId` is the id it is sent under, kept before the send so a retry never sends it twice. */
+export interface HandoffNoticeContinued { kind: 'continued'; key: string; document: string; mailId?: string }
+/** Owes the coordinator the news that a handoff failed, and why; a reason that words the outcome itself says whether it is retried. */
+export interface HandoffNoticeFailed { kind: 'failed'; key: string; reason: string; isOutcomeWorded?: true; mailId?: string }
+/** Owes the coordinator the late news that the API error which failed a handoff, keyed by that handoff, was of a transient kind. */
+export interface HandoffCorrection { key: string; kind: string; mailId?: string }
+/** The handoff notice a session owes its coordinator, each keyed by its handoff, so it is sent once; absent once sent or never owed. */
+export type HandoffNotice = HandoffNoticePending | HandoffNoticeContinued | HandoffNoticeFailed
 /** Names whether the gh CLI can reach GitHub as a signed-in user. */
 export type GithubStatus = 'connected' | 'unreachable' | 'unauth' | 'unknown'
 /** Identifies a unit within a repository independently of its chat and flow. */
 export interface Identity { branch: string; issues: number[] }
-/** Holds a chat's contribution to a repository unit. */
-export interface UnitEntry extends Unit { identity: Identity }
-/** Identifies the GitHub account behind a PR action. */
-export interface GithubActor { login: string }
-/** Counts a PR's reviews without carrying their contents. */
-export interface ReviewCount { totalCount: number }
-/** Names a PR's lifecycle state as GitHub reports it. */
-export type PrState = 'OPEN' | 'CLOSED' | 'MERGED'
-
-/** Holds the scalar auto-merge request fields and the requesting actor. */
-export interface AutoMergeFields {
-  authorEmail: string | null
-  commitBody: string | null
-  commitHeadline: string | null
-  enabledAt: string | null
-  enabledBy: GithubActor | null
-  mergeMethod: string
-}
-/** Holds the PR fields protected by the guarantee window. */
-export interface PrFields {
-  state: PrState
-  closedAt: string | null
-  autoMergeRequest: AutoMergeFields | null
-  isInMergeQueue: boolean
-  reviews: ReviewCount
-}
-/** Keeps the last fresh PR read in authoritative session state. */
-export interface PrSnapshot { unit: Identity; number: number; fields: PrFields }
-/** Holds the commits a call created outside the user's hands. */
-export interface CommitFact { shas: string[] }
-/** Holds the remote ref a call moved and its tips before and after. */
-export interface PushFact { ref: string; before: string | null; after: string }
-/** Holds a PR's protected fields before and after a call changed them. */
-export interface PrFact { number: number; before: PrFields; after: PrFields }
+/**
+ * Holds a chat's contribution to a repository unit, and the session this chat continues the unit's lifetime from, by a handoff or a
+ * re-declaration; the link is the entry's own, never merged across sessions.
+ */
+export interface UnitEntry extends Unit { identity: Identity; carriedFrom?: string }
 /** Holds the default-branch checkout whose tree a call changed. */
 export interface DefaultTreeFact { root: string; before: string; after: string }
-/** Names one reason a call's effects could not be checked: a read that failed, or commits or a push no slice could place. */
-export type UncheckedReason =
-  | 'refs read failed before' | 'refs read failed after'
-  | 'trees read failed before' | 'trees read failed after'
-  | 'PR read failed before' | 'PR read failed after'
-  | 'repository read failed before' | 'repository read failed after'
-  | 'commit reachability read failed' | 'commits or push could not be placed'
-/** Identifies a call whose effects the guarantees could not observe, with every reason it met; records kept before reasons existed have none. */
-export interface UncheckedFact { toolUseId: string; reasons?: UncheckedReason[] }
-/** Holds a checkout's branch as it stood when a commit was observed. */
-export interface CommitCheckout { root: string; branch: string | null }
-/** Reports commits a call created. */
-export interface CommitViolation {
-  kind: 'commit'
-  fact: CommitFact
-  /** Preserves checkouts at observation time without changing the shared fact identity. */
-  checkouts?: CommitCheckout[]
-}
-/** Reports a remote ref a call moved. */
-export interface PushViolation { kind: 'push'; fact: PushFact }
-/** Reports PR fields a call changed. */
-export interface PrViolation { kind: 'pr'; fact: PrFact }
-/** Reports a default-branch checkout a call changed. */
+/** Names why a turn's end could not be checked: the default branch's trees read failed at its start or its end, with git's words. */
+export type UncheckedReason = `trees read failed ${'before' | 'after'}: ${string}`
+/** Identifies a turn whose effects the turn-end check could not observe, with every reason it met. */
+export interface UncheckedFact { toolUseId: string; reasons: UncheckedReason[] }
+/** Reports a default-branch checkout that moved during a turn. */
 export interface DefaultTreeViolation { kind: 'default-tree'; fact: DefaultTreeFact }
-/** Reports a call the guarantees could not check. */
+/** Reports a turn the turn-end check could not check. */
 export interface UncheckedViolation { kind: 'unchecked'; fact: UncheckedFact }
 /** Identifies an observed guarantee fact independently of its call and session. */
-export type ViolationFact = CommitViolation | PushViolation | PrViolation | DefaultTreeViolation | UncheckedViolation
-/** Attributes one fact to every observing call in this session. */
+export type ViolationFact = DefaultTreeViolation | UncheckedViolation
+/** Attributes one fact to every turn of this session whose end observed it, each id carrying the turn prefix. */
 export interface ViolationAttribution {
   factId: string
-  /** Counts unchecked calls since the previous dismissal; an absent count means one. */
-  count?: number
   toolUseIds: string[]
-  agentIds?: string[]
   start: number
   end: number
   sessionId: string
 }
-/** An observed guarantee fact together with its attribution to the session's observing calls. */
-export type Violation = ViolationFact & ViolationAttribution
-/** Names how strongly the pane shows a violation note. */
-export type ViolationTone = 'error' | 'warn'
-/** Supplies a persistent pane note and its shared dismissal identity. */
-export interface ViolationNote { factId: string; text: string; tone: ViolationTone }
-/** One field of an audited issue that the `issues` config does not accept. */
-export interface AuditFinding { issue: number; field: string; expected: string; actual: string }
-/** Every audited issue read back and met the `issues` config. */
-export interface AuditCompliant { state: 'compliant' }
-/** At least one audited issue misses a required field. */
-export interface AuditViolations { state: 'violations'; findings: AuditFinding[] }
-/** The audit could not read GitHub or the config, or could not search, so it proves nothing either way; the findings it did establish are kept. */
-export interface AuditPending { state: 'pending'; reason: string; findings?: AuditFinding[] }
-/** Where the latest audit of the session's issues stands. */
-export type AuditResult = AuditCompliant | AuditViolations | AuditPending
-/** The issues the session wrote and the latest audit of them, with the window a handoff carried from the chat before it; absent before either. */
-export interface IssueAudit {
-  /** When the window of the chat a handoff came from opened, as `/clear` restarts this chat's own start; absent in a chat no handoff started. */
-  since?: number
-  issues: number[]
-  result?: AuditResult
-  /** Names a window before `since` that no audit searched, as a handoff that could read neither the start nor the declaration leaves; it holds nothing back. */
-  unsearched?: string
-}
+/** Counts the unchecked turns with the same reasons since the previous dismissal, at least one. */
+export interface UncheckedCount { count: number }
+/** An observed guarantee fact together with its attribution to the session's observing turns; an unchecked one also carries its count. */
+export type Violation = (DefaultTreeViolation & ViolationAttribution) | (UncheckedViolation & ViolationAttribution & UncheckedCount)
+/** A violation's pane row and the fact identity its recorded review names. */
+export interface ViolationNote extends FlowRow { factId: string }
 /** Holds the versioned, authoritative chat record and its disk mirror. */
 export interface SessionRecord {
   v: 1
@@ -150,12 +168,14 @@ export interface SessionRecord {
   gh: GithubStatus
   isLong: boolean
   handoff?: HandoffState
+  handoffNotice?: HandoffNotice
+  handoffCorrection?: HandoffCorrection
   skills?: string[]
+  /** The issues this session created before it declared a unit, by write id: the declaration carries them into its unit, as it does the skills. */
+  created?: CreatedIssue[]
   violations?: Violation[]
-  prSnapshot?: PrSnapshot
   /** Set only by the user's `/flow coordinate`: the session never writes in the repository. */
   role?: 'coordinator'
-  audit?: IssueAudit
   /** The cancels whose tool gate the user's `/flow lift` lifted in this unit, by message id; each is still owed its `done`. */
   liftedCancels?: string[]
 }
@@ -171,8 +191,12 @@ export interface DelegationScope {
   issues: number[]
   /** Set by a `/flow delegate` without numbers: each issue the coordinator creates joins `issues`. */
   coversCreated: boolean
+  /** The issues spawn admitted through an ancestor in `issues`, ascending, which judgements that never read GitHub count as covered; absent while none is. */
+  admitted?: number[]
   /** Set when `/flow delegate` found no GitHub ruleset requiring signed commits, so an unsigned push would not be refused. */
   isPushUnguarded?: true
+  /** Set instead when `/flow delegate` could not read whether a ruleset requires signed commits: the failed read, worded for display. */
+  pushRulesetFailure?: string
   /** The issues whose triage `/flow delegate triage` handed over, ascending; absent while none is. */
   triage?: number[]
   /** The free text each `/flow delegate` carried after its numbers, verbatim, in the order given; absent while none did. */
@@ -181,11 +205,34 @@ export interface DelegationScope {
   paneId?: string
   /** The coordinator's process, which tells a unit whether the coordinator still runs; absent where the host does not expose it. */
   host?: ProcessHost
+  /** The model this coordinator escalates its units to, as last published, or why its read failed; absent until the first publication. */
+  target?: EscalationTarget
 }
+/** The escalation target a coordinator publishes: the model it read, the account's default as `default`, or the read's failure. */
+export type EscalationTarget = { model: string } | { unknown: string }
 /** Holds a session's process identity: a pid means nothing outside its pid namespace and boot, and its start time tells a reused pid. */
 export interface ProcessHost { pidns: string; pid: number; pidStart: string; bootId: string }
 /** Holds the declaration shared by chats with the same identity. */
 export interface UnitRecord { v: 1; identity: Identity; flow: string; generation?: string }
+/** One child of a queued merge gate: its branch, the tip the call bound, its unit and the merge commit that stacks it. */
+export interface GateChild { branch: string; tip: string; unit: Identity; target: string; tree: string }
+/** The load that owns a gate record: its module load's token and its process, null where the host does not expose it. */
+export interface GateOwner { load: string; host: ProcessHost | null }
+/** How a gate ended, as its outcome message words it; `orphaned` is a gate no runner finished. */
+export type GateEnd = 'pass' | 'red' | 'not verified' | 'unknown' | 'orphaned'
+/**
+ * Holds one parent's merge gate, which the coordinator's tick runs in the background: `queued` until its owner's tick starts it,
+ * `running`, `finished` once its outcome is settled (its message owed), and `delivered` once the message is in the mailbox; the next
+ * merge_child on the parent consumes a finished or delivered record. `beat` is the owner load's last heartbeat.
+ */
+export interface MergeGateRecord {
+  v: 1; gateId: string; parent: string; parentTip: string; root: string; session: string; issue: number; startedAt: number
+  children: GateChild[]; owner: GateOwner; beat: number; mailId: string
+  state: 'queued' | 'running' | 'finished' | 'delivered'
+  outcome?: { end: GateEnd; text: string; to: string }
+  /** Why the outcome's message is still owed, kept for plan. */
+  sendError?: string
+}
 /** Holds the slice end of one lifetime of a child unit that one session last observed while its branch was readable. */
 export interface ObservedEndRecord { v: 1; identity: Identity; generation: string; end: string }
 /** Holds the pull request of a unit's branch as GitHub reports it. */
@@ -195,6 +242,18 @@ export interface PullRequest {
   /** The branch the PR merges into, when read from GitHub. */
   baseRefName?: string
 }
+/**
+ * An issue this unit created through issue_create, by the write id its body's marker carries; the number is absent for a claim the user
+ * released while its create's outcome was unknown, whose issue may still turn up carrying that id. `isProduced` marks the issue the unit's
+ * flow produced, which no second producing create may follow.
+ */
+export interface CreatedIssue { writeId: string; number?: number; isProduced?: true }
+/**
+ * The persisted intent of a producing create: the flow and step it produces for, the issue kind, the write id its body's marker carries,
+ * the call that owns it, when it was taken, the issues page a reader checks once its outcome is unknown, and the issue's number once the
+ * create returned one. A claim with no number whose call is no longer in flight is uncertain: its create may have landed.
+ */
+export interface ProducingClaim { flow: string; step: string; kind: string; writeId: string; call: string; at: number; page?: string; number?: number }
 /** Records an irrevocable user skip of a whole step. */
 export interface StepSkip { step: string; reason: string }
 /** A tool run is bound to immutable content and the commands selected for its base. */
@@ -206,8 +265,8 @@ export interface VerifyRecord {
   outcome: VerifyOutcome
   runId: string
   at: number
-  /** Where the run verified: a unit's own Verify, or the merge_child gate's; absent on a record written before stages existed. */
-  stage?: VerifyStage
+  /** Where the run verified: a unit's own Verify, or the merge_child gate's. */
+  stage: VerifyStage
 }
 /** Names where a Verify runs: a unit's own Verify, or the merge_child gate's on the merged tree. */
 export type VerifyStage = 'unit' | 'gate'
@@ -251,14 +310,27 @@ export interface Unit {
   verifyApproved?: Pick<VerifyRecord, 'tree' | 'base'>
   /** Separates a new lifetime from earlier chats sharing the same identity. */
   generation?: string
+  /** The issues this unit created through issue_create, with their write ids; carried through the attach and the hop as the skills are. */
+  created?: CreatedIssue[]
+  /** The producing create this unit claimed and has not bound yet. */
+  claim?: ProducingClaim
 }
 
-/** The color role of a row in the Flow pane. */
-export type FlowTone = 'text' | 'warn' | 'error' | 'inactive'
+/**
+ * What a pane row means, declared once per row kind in the row catalog (`rowKinds`):
+ * - `error`: a failure or broken guarantee that stays until a person acts; the row always names the act.
+ * - `warn`: off the normal path but resolving: the mod retries, a read repeats, or an idle unit waits on someone's routine step.
+ * - `info`: normal state, or an event with nothing left to do.
+ */
+export type Severity = 'info' | 'warn' | 'error'
 /** Where a flow step stands for the current unit of work. */
 export type FlowStepState = 'done' | 'current' | 'pending' | 'skipped'
-/** A labelled line of the Flow pane, such as the branch or a blocked-write count: its tone colours the key, and its value and suffix stay plain. */
-export interface FlowRow { key: string; value: string; tone: FlowTone; suffix?: string }
+/**
+ * A labelled line of the Flow pane, such as the branch or a blocked-write count, as `toFlowRow` publishes it: its kind names its entry of
+ * the row catalog, its severity colours the key, its value and suffix stay plain, `action` names the act an error row asks for, and
+ * `review` names what a review recorded with `d` removes.
+ */
+export interface FlowRow { kind: string; key: string; value: string; severity: Severity; action?: string; suffix?: string; review?: string }
 /**
  * One step of the declared flow with its inline status and symbol styling; `detail` is the pane's fact, at most `maxFactLength` characters; `fullDetail` is its full wording for `/flow status`, when that is longer.
  */
@@ -326,115 +398,59 @@ export interface FlowView {
   mergeCopy?: MergeCopy
   openFailure?: OpenFailure
   hasRunLog?: boolean
+  /** Whether the Flow view offers the Progress view, which only a coordinator's does. */
+  hasProgress?: boolean
   selectedRunId?: string
-  /** The notices this view shows, each by its id and revision, which a completed render that shows it acknowledges. */
-  notices?: string[]
 }
 
-/** A published view: the number of the load that painted it, kept beside the view so a view of none carries it too, and the view. */
-export interface ViewEnvelope { seq: number; view: FlowView | null }
 
-/** The main loop's running turn, from its `turn.start` to the `turn.complete` that names its id; an empty id is a turn carried over from a module that recorded none. */
-export interface ProcessTurn { id: string; hasSent: boolean; isInformOnly: boolean; isEmptyDoorbell: boolean }
-/** A prompt that entered (its UserPromptSubmit) and has not started its turn yet, with what its turn inherits; `isClaim` marks the idle window a start delivery took before its prompt entered. */
-export interface EnteredPrompt { enteredAt: number; isInformOnly: boolean; isEmptyDoorbell: boolean; isClaim?: boolean }
-/** A start kept for the current step, whose prompt is composed when it is taken. */
-export interface StepStart { kind: 'step'; lead: string }
-/** A start kept for a new coordinator, with the user's words. */
-export interface CoordinateStart { kind: 'coordinate'; text: string }
-/** A start kept for a delegation, with its issues and the user's instructions. */
-export interface DelegateStart { kind: 'delegate'; issues: number[]; instructions: string }
-/** A start prompt kept while the session was busy, as data, since the host holds only JSON. */
-export type PendingStart = StepStart | CoordinateStart | DelegateStart
-/** A start in the session's keeping, with the id its command delivers it by; it stays kept until an attempt to submit it is known to have entered, or ends with a notice. */
-export interface KeptStart { id: string; start: PendingStart }
-/** Which of the mod's own prompts an attempt submits: a kept start, the Verify approval wake, or the mailbox doorbell. */
-export type AttemptRoute = 'start' | 'wake' | 'doorbell'
 /**
- * What is known of an attempt's submit: still pending in the load that made it, unknown with why, entered, or dropped by the engine with
- * why; entered and dropped are established and never change again, and unknown changes only to one of them.
- */
-export type AttemptStatus = { kind: 'pending' } | { kind: 'unknown'; cause: string } | { kind: 'entered' } | { kind: 'dropped'; cause: string }
-/**
- * One submit of one of the mod's own prompts, written before the engine is called, owned by the load that made it: its id, the load,
- * the route and what it submits (the kept start's id, the wake's config blob, or the doorbell), how to name it, when its claim took the
- * idle window, at which turn epoch, and what is known of it. Any load may record a receipt on it by id; only the recorded load settles it
- * or releases it.
- */
-export interface Attempt {
-  id: string; owner: string; route: AttemptRoute; subject: string; kind: PendingStart['kind']; label: string; at: number; epoch: number; status: AttemptStatus
-  /** A digest of the prompt it submits, by which the prompt's own entry is told from a prompt the user typed; absent from an attempt an earlier version wrote. */
-  digest?: string
-}
-/**
- * An obligation the mod ended without knowing it entered, or with nothing to start, which the pane shows until a completed render of
- * its Flow view drew it: its id (the attempt's, the start's, or an overflow's, new at each fold), what it was for (the kept start's id,
- * the wake's config blob, or the doorbell), its route, kind and name, and why it ended and what to do.
- */
-export interface Notice {
-  id: string; subject: string; route: AttemptRoute; kind: PendingStart['kind']; label: string; cause: string
-  /** The outcome its submit's answer established after the notice was written, which the pane then shows in place of an unknown one. */
-  outcome?: 'entered' | 'dropped'
-  /** Names this content of the notice, new at each change, so a render acknowledges only the content it drew; absent from a notice an earlier version wrote. */
-  rev?: string
-  /** For an overflow notice, how many of the notices it folded had their outcome established as entered or dropped. */
-  established?: { entered: number; dropped: number }
-}
-/** An established answer for an attempt that had already ended: its id and what it was for, and the outcome the engine answered. */
-export interface Receipt { id: string; subject: string; route: AttemptRoute; kind: PendingStart['kind']; label: string; outcome: 'entered' | 'dropped' }
-/**
- * What the records an earlier version of the mod left said when this process state was seeded, each kept once read so a later write over
- * the record never replaces it: the process the host record named (null for none), and whether the activity record held a turn and at
- * which epoch; a field still `unread` could not be read yet, and while any is, whether a turn runs is unknown.
- */
-export interface LegacyEvidence { host: ProcessHost | null | 'unread'; activity: { isTurn: boolean; epoch: number } | 'unread' }
-/**
- * What this process knows of its session's turn and its waits, held by the host so it outlives a reload of the mod and starts empty in
- * a new process; `shape` names this version, and a value of another shape reads as none.
+ * What this process keeps of its session across a reload of the mod, held by the host for the session (`$.state`: "Named values held by
+ * the host for the session", in the pinned engine typings): empty in a new process, and in the session /clear starts, from a moment the
+ * host does not name; `shape` names this version, and a value of another shape reads as none.
  */
 export interface ProcessState {
   shape: 'v2'
   /** Names this process, so a session mirror written by a module of another process is never judged older than one of this. */
   generation: string
-  /** Counts the turn starts and ends this session's processes saw, rising across processes; the activity record carries the value it was written from, so an older observation never replaces a newer one. */
-  epoch: number
-  turn: ProcessTurn | null
-  prompt: EnteredPrompt | null
-  /** The single start a state written before the queue kept; it is taken first, and every write leaves it null. */
-  pendingStart: PendingStart | null
-  /** The starts kept while the session was busy, oldest first; absent from a state written before the queue. */
-  pendingStarts?: KeptStart[]
-  /** Every submit of the mod's own prompts not settled yet, oldest first; absent from a state written before attempts were kept. */
-  attempts?: Attempt[]
-  /** What an earlier version's records said, kept while whether a turn runs is not settled from them; absent once settled. */
-  legacy?: LegacyEvidence
-  /** The obligations the mod ended without knowing they entered, or with nothing to start, until a render showed them; absent while none. */
-  notices?: Notice[]
-  /** Established answers whose attempt had ended, which any load leaves here and the recorded load turns into notices; absent while none. */
-  receipts?: Receipt[]
-  /** The turns whose end was written, newest last, so a start heard after its own end never sets its turn running again; absent while none. */
-  endedTurns?: string[]
-  /** The mod load that last started in this process, so a delivery a reload interrupted submits nothing; absent from a state written before it was kept. */
-  loadId?: string
-  /** A heartbeat an earlier version of the mod wrote for the recorded load; read as nothing, and dropped by the next load that records itself. */
-  loadBeat?: number
   /** The config blob this session's Verify call was last refused for, unapproved: the unit then waits for its approval. */
   verifyAskedBlob: string | null
-  /** The unapproved config blob this session's unit last waited on, until its approval is followed up. */
-  approvalWait: string | null
-  /** The approved config blobs this delegated session was prompted to verify, each once. */
-  wokenBlobs: string[]
-  /** The approved config blob whose wake is claimed and not yet known to have entered, so a reload that cancels the deferred submit does not lose it. */
-  pendingWake: string | null
   /** The latest states a delegated unit's turn end asked a message for, so each asks once even across a reload. */
   turnEndKeys: string[]
-  /** Why the last turn-end audit's result was not written to each chat's session record, by session id, until a later audit writes one; absent while none failed. */
-  auditUnrecorded?: Record<string, string>
+  /** The handoff a load claimed and has not yet carried past /clear, null when none: a reload in between finds it here; past /clear the cleared session's pending notice holds it. */
+  handoffCarry: HandoffCarry | null
+}
+
+/**
+ * A claimed handoff's carry-over intent: its key, its document, whether the mod started it by itself, whether its continuation was
+ * submitted, and whether a load heard that continuation enter.
+ */
+export interface HandoffCarry { key: string; document: string; isAutomatic: boolean; isSubmitted?: true; isEntered?: true }
+
+/** A failed Progress read, labelled by the source that failed: GitHub, git, or the mod's records. */
+export interface ProgressReadError { source: 'gh' | 'git' | 'records'; reason: string }
+
+/** The observation running now: when it started, and how many of its node steps are done of the total. */
+export interface ProgressUpdating { startedAt: number; done: number; total: number }
+
+/**
+ * What the Progress view draws: the model of the last complete observation and the attempt that took it, with the failures since
+ * then: the read that failed, and the write of the persisted model that failed.
+ */
+export interface ProgressSnapshot {
+  model: ProgressModel | null
+  attempt: number
+  readError: ProgressReadError | null
+  publishError: string | null
+  /** The observation running now, null when none runs. */
+  updating: ProgressUpdating | null
+  /** When the slot was last written, in epoch ms: the time the model's age is told against. */
+  checkedAt: number
 }
 
 declare module 'claude-code' {
   interface PluginState {
     // why: the validator reads this shape in place, so it stays inline.
-    'working-agreement': { view: ViewEnvelope | null; liveRun: RunView | null; paneView: 'flow' | 'run-log'; session: SessionRecord; process: ProcessState; loadSeq: number }
+    'working-agreement': { view: FlowView | null; liveRun: RunView | null; paneView: 'flow' | 'run-log' | 'progress'; progress: ProgressSnapshot | null; session: SessionRecord; process: ProcessState }
   }
 }

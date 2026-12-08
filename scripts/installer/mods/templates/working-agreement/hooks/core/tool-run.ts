@@ -1,19 +1,25 @@
 import { executeProcess } from '../lib/process'
 import { formatErrorLine } from '../lib/result'
+import { describeReadFailure } from '../domain/read-direction'
+import type { Judgement } from '../lib/read'
 import type { Identity, Unit, UnitEntry } from '../../types'
 import type { CommandRun, RunRequest } from './run-command'
 import type { EnginePort } from './engine-port'
 import type { CallFacts } from './command-calls'
-import { readCommonDir, readDeclarationStrict, readUnit, updateSession, replaceUnitEntry, recordsPath } from './record-store'
-import { closeCommandLog, runCommand } from './run-command'
-import { formatExit, updateRunCommand } from './run-view'
+import { readUnit, replaceUnitEntry } from './branch-units'
+import { readDeclaration } from './record-declarations'
+import { updateSession } from './session-records'
+import { readCommonDir, recordsPath } from './record-paths'
+import { SpawnError, closeCommandLog, runCommand, startFactOf } from './run-command'
+import { updateRunCommand } from './run-view'
+import { formatExit } from '../domain/process-exit'
 import { withRecordLock } from './session-memory'
-import { createEmptyUnit, sameIdentity } from '../domain/records'
+import { createEmptyUnit, parseSession, sameIdentity } from '../domain/records'
 import { moduleState } from '../lib/module-state'
 
 interface RunLog { runId: string; log: string }
 interface RunRefusal { error: string }
-interface CommandExecution { run: CommandRun; status: string; duration: string; tail: string }
+export interface CommandExecution { run: CommandRun; status: string; duration: string; tail: string }
 
 /** How a unit's lifetime ended while a command tool ran: its declaration deleted, replaced by a new generation, or unreadable. */
 type EndedLifetime = 'concluded' | 're-declared' | 'unreadable'
@@ -77,8 +83,11 @@ export async function prepareRunLog(port: EnginePort, sid: string): Promise<RunL
   const platform = await executeProcess(port.processes, ['uname', '-s'])
   // why: the POSIX sh wrapper relies on mkfifo and tail -c provided by Linux and macOS.
   if (!['Linux', 'Darwin'].includes(platform.stdout.trim())) return { error: 'Command runs require Linux or macOS.' }
-  const common = await readCommonDir(port)
-  if (!common) return { error: 'Cannot locate the repository metadata.' }
+  const read = await readCommonDir(port)
+  // read site: tool-run.prepareRunLog
+  if (read.kind === 'unreadable') return { error: `Cannot make the command log: ${describeReadFailure(read.failure)}; nothing was run or recorded.` }
+  if (read.kind === 'absent') return { error: 'Cannot locate the repository metadata.' }
+  const common = read.value
   const runId = `${await port.now()}-${++runs.sequence}-${sid}`
   const directory = recordsPath(common, 'runs')
   const mkdir = await executeProcess(port.processes, ['mkdir', '-p', '--', directory])
@@ -91,23 +100,25 @@ export async function prepareRunLog(port: EnginePort, sid: string): Promise<RunL
  * @param port - The engine calls.
  * @param sid - The guarded session.
  * @param index - The command's display index.
+ * @param count - How many commands the call runs.
  * @param request - The command and its execution context.
  * @param minutes - The timeout displayed when the deadline expires.
  * @param facts - The call's ledger facts, which hear of the command's start and end.
  * @returns The process result, status, duration text and output tail; a request stopped before its spawn closes no log and has no tail.
  */
-export async function executeCommand(port: EnginePort, sid: string, index: number, request: RunRequest, minutes: number,
+export async function executeCommand(port: EnginePort, sid: string, index: number, count: number, request: RunRequest, minutes: number,
   facts?: Pick<CallFacts, 'command' | 'commandEnded'>): Promise<CommandExecution> {
-  // why: a throw may come after the spawn, so it counts as a command that ran; only a request stopped before its spawn started none.
-  const run = await runCommand(port, { ...request, ...facts?.command(request.log) }).catch((error: unknown) => { facts?.commandEnded(true); throw error })
-  facts?.commandEnded(run.start !== 'unspawned')
+  // why: a throw may come after the spawn, so it counts as a command that may have run; only the engine's "cannot start" and a request stopped before its spawn started none.
+  const run = await runCommand(port, { ...request, ...facts?.command(request.log, index, count) }).catch((error: unknown) => { facts?.commandEnded(!(error instanceof SpawnError)); throw error })
+  facts?.commandEnded(startFactOf(run) !== 'none')
   const status = run.kind === 'timeout' ? `timed out after ${minutes} min` : run.kind === 'cancelled' ? 'cancelled' : formatExit(run.code, run.signal)
   const duration = `${Math.round(run.duration * 10) / 10}s`
   if (run.start === 'unspawned') return { run, status, duration, tail: '' }
   // why: a command whose wrapper never said it started wrote no log to close, and its status is no outcome of the command.
   if (run.start === 'unstarted') {
     if (run.kind === 'cancelled') return { run, status, duration, tail: '' }
-    throw new Error(`the command did not start (${status})`)
+    // why: only a stream that ended with no token proves nothing started; a deadline before the token may have passed after the wrapper started the command.
+    throw new Error(run.kind === 'ended' ? `the command did not start (${status})` : `the command's start was not seen before the deadline (${status})`)
   }
   const tail = await closeCommandLog(port, request.log, `${status}; duration: ${duration}`)
   if (run.start === 'unconfirmed') throw new Error(`its command ended (${status}) with no start confirmed`)
@@ -173,7 +184,7 @@ const writeToolRun = (port: EnginePort, identity: Identity, unit: Unit, signal: 
  * @returns How it ended, `unreadable` when the declaration could not be read, or null when it still runs under the same generation.
  */
 export async function readLifetimeEnd(port: EnginePort, identity: Identity, unit: Unit): Promise<EndedLifetime | null> {
-  const declaration = await readDeclarationStrict(port, identity).then(read => read, () => 'invalid' as const)
+  const declaration = await readDeclaration(port, identity).then(read => read, () => 'invalid' as const)
   // why: a declaration that cannot be read, or holds no valid record, proves neither a conclusion nor a new generation.
   if (declaration === 'invalid') return 'unreadable'
   // why: a concluded unit's declaration is deleted, while a re-declared one holds a new generation.
@@ -189,21 +200,28 @@ export async function readLifetimeEnd(port: EnginePort, identity: Identity, unit
  * @returns Written with the mirror error, not written, or unknown when the session state cannot be read.
  */
 async function readBackRecord(port: EnginePort, runId: string, error: string): Promise<RecordOutcome> {
-  const isWritten = await findRecordedRun(port, runId)
-  if (isWritten === null) return { kind: 'unknown', error }
-  return isWritten ? { kind: 'written', mirrorError: error } : { kind: 'failed', error }
+  const found = await findRecordedRun(port, runId)
+  if (found.kind === 'unreadable') return { kind: 'unknown', error: `${error}; ${describeReadFailure(found.failure)}` }
+  return found.kind === 'yes' ? { kind: 'written', mirrorError: error } : { kind: 'failed', error }
 }
 
 /**
  * Looks up a run's record in the session state by its run id.
  * @param port - The engine calls.
  * @param runId - The run's id.
- * @returns Whether the record is there, or null when the session state cannot be read.
+ * @returns Yes when the record is there, no when it is not, or unreadable, with its cause, when the session state cannot be read, is malformed or was never written.
  */
-export async function findRecordedRun(port: EnginePort, runId: string): Promise<boolean | null> {
-  const saved = await port.readSessionState().then(state => state.value, () => undefined)
-  if (!saved) return null
-  return saved.units.some(entry => entry.runs.some(run => run.runId === runId) || entry.verifyRuns.some(run => run.runId === runId))
+export async function findRecordedRun(port: EnginePort, runId: string): Promise<Judgement> {
+  const unreadable = (error: string): Judgement => ({ kind: 'unreadable', failure: { what: "the run's record in the session state", error, check: '/flow status' } })
+  // read site: tool-run.findRecordedRun
+  try {
+    const saved = (await port.readSessionState()).value
+    if (!saved) return unreadable('the session state holds no value')
+    // why: a value that does not parse proves neither a record nor its absence, so it is never searched.
+    const session = parseSession(saved)
+    if (!session) return unreadable('the session state holds a malformed value')
+    return { kind: session.units.some(entry => entry.runs.some(run => run.runId === runId) || entry.verifyRuns.some(run => run.runId === runId)) ? 'yes' : 'no' }
+  } catch (error) { return unreadable(`the session-state read failed or holds a malformed value (${formatErrorLine(error)})`) }
 }
 
 /**

@@ -1,7 +1,7 @@
 import { facts } from '../domain/facts'
 import type { EnginePort } from './engine-port'
 import { locatePosition } from './position'
-import { readSession } from './record-store'
+import { readSession } from './session-records'
 import { changedPaths } from './verify-config'
 
 /**

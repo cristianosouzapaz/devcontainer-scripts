@@ -32,6 +32,13 @@ export const unknown = (error: string, check: string): Unknown => ({ isOk: false
 export const isStopped = (result: Result<unknown>): boolean => 'isStopped' in result && result.isStopped === true
 
 /**
+ * Tells whether a failed call did not finish, with the check to read before retrying.
+ * @param result - The call's result.
+ * @returns Whether it did not finish.
+ */
+export const isUnfinished = (result: Result<unknown>): result is Unknown => 'isUnknown' in result && result.isUnknown === true && 'check' in result && typeof result.check === 'string'
+
+/**
  * Words a call that did not finish, where the mod cannot establish what changed, as a generic catch must.
  * @param name - The call's name.
  * @param error - Why it did not finish.

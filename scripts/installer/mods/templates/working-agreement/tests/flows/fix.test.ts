@@ -2,8 +2,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { diagnosisComment, noFlow, verifyFile } from '../support/builders'
-import { declareFlow, readCurrentStep, readFlowStatus, readPaneCurrentStep, readPromptContext, runFlowCommand, startSkill } from '../support/helpers'
-import { completeDelivery } from '../support/delivery'
+import { completeDelivery, declareFlow, readCurrentStep, readFlowStatus, readPaneCurrentStep, readPromptContext, runFlowCommand, startSkill } from '../support/helpers'
 import { createWorld, linearGraph } from '../support/world'
 import type { Checkout, Options } from '../support/world'
 

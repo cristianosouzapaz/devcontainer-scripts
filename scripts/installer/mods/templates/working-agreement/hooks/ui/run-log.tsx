@@ -207,9 +207,11 @@ function commandBlock(elements: PaneElements, command: RunCommandView, run: RunV
  * @param columns - The pane body width.
  * @param select - Changes the selected run.
  * @param openFlow - Returns to the Flow pane.
+ * @param unavailable - The failed read that left the recorded history out, null when none did.
  * @returns The Run log pane.
  */
-export function renderRunLog(elements: PaneElements, runs: RunView[], selectedRunId: string | undefined, columns: number, select: (id: string) => void, openFlow: () => void): RenderElement {
+export function renderRunLog(elements: PaneElements, runs: RunView[], selectedRunId: string | undefined, columns: number, select: (id: string) => void, openFlow: () => void,
+  unavailable: string | null): RenderElement {
   const { Box, Text, Button } = elements
   const selected = runs.find(run => run.runId === selectedRunId) ?? runs[0]
   const keyed = (key: KeyLabel, value: string, color: ThemeKey = 'text', wrap: TextWrap = 'wrap') => <Box>
@@ -217,9 +219,12 @@ export function renderRunLog(elements: PaneElements, runs: RunView[], selectedRu
     <Text color={color} wrap={wrap}>{value}</Text>
   </Box>
   const fill = { width: columns, paddingX: panePadding.x, paddingTop: panePadding.top }
-  if (!selected) return <Box {...fill}><Text color="inactive">No run yet.</Text></Box>
+  // why: an unread history is never drawn as no run, so its failure stands above whatever this chat still holds.
+  const history = unavailable ? keyed('Records', `recorded runs unreadable: ${unavailable}`, 'error') : null
+  if (!selected) return <Box flexDirection="column" {...fill}>{history}{!history && <Text color="inactive">No run yet.</Text>}</Box>
   const outcome = runOutcome(selected)
   return <Box flexDirection="column" {...fill}>
+    {history}
     {runs.length > 1 && <Box flexDirection="column">
       {runs.map((run, index) => <Box gap={1}>
         <Box flexGrow={1} minWidth={0}>

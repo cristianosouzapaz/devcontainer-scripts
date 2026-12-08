@@ -1,21 +1,30 @@
 import { cleanOutput } from './run-command'
 import { executeProcess } from '../lib/process'
+import type { ProcessOutput } from '../lib/process'
 import { formatErrorLine } from '../lib/result'
 import type { Identity, RecordedRunStatus, RunCommandView, RunView, VerifyRecord } from '../../types'
 import { bestEffort } from './best-effort'
 import type { EnginePort } from './engine-port'
+import type { CallReads } from './call-reads'
 import { refreshView } from './pane-view'
-import { atomicReplace, readCommonDir, readSession, readUnit, recordsPath } from './record-store'
+import { atomicReplace } from './record-store'
+import { readUnit } from './branch-units'
+import { readSession } from './session-records'
+import { readCommonDir, recordsPath } from './record-paths'
 import { sameIdentity } from '../domain/records'
-import { readRunDisplay, sessionMemory } from './session-memory'
+import { holdError, readRunDisplay, readUnrecordedRunDisplay, sessionMemory } from './session-memory'
+import { describeReadFailure } from '../domain/read-direction'
 import { readJson } from '../lib/json'
 import { isFiniteNumber, isRecord, isStringArray } from '../lib/guards'
+import { formatExit } from '../domain/process-exit'
 
 type FinishedRunStatus = RecordedRunStatus | 'cancelled'
 interface FinishedRunPatch { status: FinishedRunStatus; kind?: RunView['kind'] }
 interface ChangedRunPatch { status: 'tree changed'; changed: string[]; kind?: RunView['kind'] }
 interface EndedRunPatch { status: 'ended'; label: string; kind?: RunView['kind'] }
 type RunViewPatch = FinishedRunPatch | ChangedRunPatch | EndedRunPatch
+/** The Run log's runs, and the failed read that left its stored history out, null when none did. */
+export interface RunLog { runs: RunView[]; unavailable: string | null }
 
 const tailTimeoutMs = 5000
 
@@ -30,6 +39,15 @@ function runningDuration(commands: RunCommandView[], elapsed: number): number {
 }
 
 /**
+ * Previews a tail's last four lines; a cut tail kept a prefix, never the trailing output, so it shows only the cut marker.
+ * @param tail - The tail run's output.
+ * @returns The preview.
+ */
+function previewTail(tail: ProcessOutput): string {
+  return tail.isStdoutTruncated ? '… (cut)' : cleanOutput(tail.stdout).split('\n').slice(-4).join('\n')
+}
+
+/**
  * Publishes live progress once per second, clearing it even when work throws.
  * @param port - Engine calls.
  * @param sid - The guarded session.
@@ -39,10 +57,11 @@ function runningDuration(commands: RunCommandView[], elapsed: number): number {
  * @param signal - The dispatch's cancellation signal.
  * @param work - The dispatch, which updates display data separately from evidence.
  * @param base - The slice base a Verify run starts on.
+ * @param reads - What the call already read, which the refresh before the work takes instead of reading again; given, the refresh after the work is left to the caller's hold end.
  * @returns The tool's normal result.
  */
 export async function withRunView(port: EnginePort, sid: string, identity: Identity, generation: string | undefined, initial: RunView, signal: AbortSignal,
-  work: () => Promise<string>, base: string | null = null): Promise<string> {
+  work: () => Promise<string>, base: string | null = null, reads?: CallReads): Promise<string> {
   const control = new AbortController()
   sessionMemory.runViews.set(sid, { identity, generation, live: initial, published: initial, last: null, base })
   const paint = async (): Promise<void> => {
@@ -52,7 +71,11 @@ export async function withRunView(port: EnginePort, sid: string, identity: Ident
       const live = sessionMemory.runViews.get(sid)?.live
       if (!live) return
       const current = live.commands.find(command => command.status === 'running')
-      const tail = current ? await bestEffort(port, 'run tail read', () => executeProcess(port.processes, ['tail', '-n', '4', '--', `${live.log}.output`], { timeoutMs: tailTimeoutMs }), null) : null
+      const tail = current ? await bestEffort(port, 'run tail read', () => executeProcess(port.processes, ['tail', '-n', '4', '--', `${live.log}.output`], {
+        timeoutMs: tailTimeoutMs,
+        // why: a preview only, so a final line past the cap is shown as cut rather than failing the read.
+        isCutAccepted: true,
+      }), null) : null
       if (control.signal.aborted) return
       const now = await port.now()
       const latest = sessionMemory.runViews.get(sid)?.live
@@ -60,7 +83,7 @@ export async function withRunView(port: EnginePort, sid: string, identity: Ident
       const next = { ...latest, duration: (now - initial.at) / 1000,
         commands: latest.commands.map(command => command.status === 'running' ? { ...command,
           duration: runningDuration(latest.commands, (now - initial.at) / 1000),
-          ...(command === current && tail?.exitCode === 0 ? { output: cleanOutput(tail.stdout).split('\n').slice(-4).join('\n') } : {}),
+          ...(command === current && tail?.exitCode === 0 ? { output: previewTail(tail) } : {}),
         } : command) }
       updateRunView(sid, next)
       const memory = sessionMemory.runViews.get(sid)
@@ -74,7 +97,7 @@ export async function withRunView(port: EnginePort, sid: string, identity: Ident
   const polling = { task: Promise.resolve() }
   const failure: { error?: string } = {}
   try {
-    await bestEffort(port, 'run view refresh', () => refreshView(port, { isQuiet: true, isSynced: true }), undefined)
+    await bestEffort(port, 'run view refresh', () => refreshView(port, { isQuiet: true, isSynced: true, ...reads ? { reads: reads.before() } : {} }), undefined)
     await bestEffort(port, 'live run start', () => port.writeLiveRun(initial), undefined)
     polling.task = bestEffort(port, 'run view paint', paint, undefined)
     return await work()
@@ -91,7 +114,8 @@ export async function withRunView(port: EnginePort, sid: string, identity: Ident
     }
     const memory = sessionMemory.runViews.get(sid)
     if (memory) sessionMemory.runViews.set(sid, { ...memory, live: null })
-    await bestEffort(port, 'final run view refresh', () => refreshView(port, { isQuiet: true, isSynced: true }), undefined)
+    // why: a call that hands its reads down ends its queue hold right after this, and the hold's end paints the finished run with the same reads, so a refresh here would only repeat it.
+    if (!reads) await bestEffort(port, 'final run view refresh', () => refreshView(port, { isQuiet: true, isSynced: true }), undefined)
     await bestEffort(port, 'live run clear', () => port.writeLiveRun(null), undefined)
   }
 }
@@ -118,7 +142,8 @@ export function updateRunCommand(sid: string, index: number, patch: Partial<RunC
 }
 
 /**
- * Saves a display-only sidecar atomically; display failures cannot invalidate evidence.
+ * Saves a display-only sidecar atomically; display failures cannot invalidate evidence, and one, a failed read of the common directory
+ * included, is held where the pane shows record errors.
  * @param port - Engine calls.
  * @param sid - The guarded session.
  * @param patch - The final run outcome.
@@ -134,21 +159,35 @@ export async function finishRunView(port: EnginePort, sid: string, patch: RunVie
     ? { ...command, status: 'cancelled' as const, outcome: stop, duration: runningDuration(live.commands, elapsed) } : command)
   const last: RunView = { ...live, ...patch, commands, duration: commands.reduce((total, command) => total + command.duration, 0) }
   sessionMemory.runViews.set(sid, { ...memory, live: last, last })
-  const common = await bestEffort(port, 'run common directory read', () => readCommonDir(port), null)
+  const read = await readCommonDir(port)
+  // read site: run-view.finishRunView
+  if (read.kind === 'unreadable') {
+    if (!signal.aborted) sessionMemory.recordError = holdError(sessionMemory.recordError, `the run sidecar ${last.runId}.json: ${describeReadFailure(read.failure)}`, await port.now())
+    return
+  }
   // why: atomicReplace already holds the error in sessionMemory.recordError unless the run was cancelled, so the rejection is dropped.
-  if (common) await atomicReplace(port, recordsPath(common, 'runs', `${last.runId}.json`), JSON.stringify(last), signal).catch(() => {})
+  if (read.kind === 'found') await atomicReplace(port, recordsPath(read.value, 'runs', `${last.runId}.json`), JSON.stringify(last), signal).catch(() => {})
 }
 
 /**
  * Reads the latest display of each kind, falling back to authoritative record summaries.
  * @param port - Engine calls.
- * @returns Newest first, including an unrecorded run from this session.
+ * @returns Newest first, including an unrecorded run from this session; while the common directory cannot be read, only this chat's
+ * own display, with the failed read naming the stored history left out.
  */
-export async function readRunLog(port: EnginePort): Promise<RunView[]> {
+export async function readRunLog(port: EnginePort): Promise<RunLog> {
+  const read = await readCommonDir(port)
+  // read site: run-view.readRunLog
+  if (read.kind === 'unreadable') {
+    const held = await port.readSessionState()
+    const display = await readUnrecordedRunDisplay(port, held.value?.unit)
+    const own = display?.live?.status === 'running' ? display.published : display?.last ?? null
+    return { runs: own ? [own] : [], unavailable: describeReadFailure(read.failure) }
+  }
   const session = await readSession(port)
-  if (!session.unit) return []
+  if (!session.unit) return { runs: [], unavailable: null }
   const unit = await readUnit(port, session.unit)
-  const common = await readCommonDir(port)
+  const common = read.kind === 'found' ? read.value : null
   const display = await readRunDisplay(port, session.unit, unit.generation)
   const records = [
     ...unit.verifyRuns.map(record => ({ record, kind: 'Verify' as const })),
@@ -169,7 +208,7 @@ export async function readRunLog(port: EnginePort): Promise<RunView[]> {
   }
   const extra = display?.live?.status === 'running' ? display.published
     : display?.last && !records.some(({ record }) => record.runId === display.last?.runId) ? display.last : null
-  return extra ? [extra, ...runs] : runs
+  return { runs: extra ? [extra, ...runs] : runs, unavailable: null }
 }
 
 /**
@@ -204,11 +243,3 @@ function isRunView(value: unknown): value is RunView {
     && Array.isArray(value.commands) && value.commands.every(command => isRecord(command) && isStringArray(command.argv) && command.argv.length > 0 && ['waiting', 'passed', 'failed', 'timeout', 'cancelled'].includes(String(command.status))
       && isFiniteNumber(command.duration) && command.duration >= 0 && typeof command.outcome === 'string' && typeof command.output === 'string')
 }
-
-/**
- * Formats the signal when present, otherwise the exact exit code.
- * @param code - The process exit code.
- * @param signal - The process termination signal.
- * @returns The short exit description.
- */
-export const formatExit = (code: number | null, signal: string | null): string => signal ? `signal ${signal}` : `exit ${code}`

@@ -4,13 +4,12 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { recordObservedEnd } from '../../hooks/core/child-end'
 import type { EnginePort } from '../../hooks/core/engine-port'
-import { readGit } from '../../hooks/core/repository'
 import { readUnitSlice } from '../../hooks/core/unit-slice'
 import type { UnitSlice } from '../../hooks/domain/step-states'
 import { noFlow } from '../support/builders'
-import { declareFlow, endTurn, readPaneCurrentStep, runFlowCommand, startSkill } from '../support/helpers'
+import { declareFlow, endTurn, readFoundGit, readPaneCurrentStep, runFlowCommand, startSkill } from '../support/helpers'
 import { buildChildEntry, observedEndFile, parentCheckout, readObservedEndFile, seedChildren, seedObservedEnd, withCommit } from '../support/parallel-worktrees'
-import { createTestPort, createWorld, records, root } from '../support/world'
+import { createGate, createTestPort, createWorld, records, root } from '../support/world'
 import type { Checkout, Gate, Options, World } from '../support/world'
 import { parseSession } from '../../hooks/domain/records'
 import type { SessionRecord, UnitEntry } from '../../hooks/domain/records'
@@ -47,8 +46,8 @@ function readLabels(world: World): string[] {
 }
 
 test('a fact written during a run survives in the record and on the pane after the run ends', async ($, on) => {
-  const gate: Gate = {}
-  const options: Options = { session: noFlow, issueLabels: { 1: ['needs-triage'] }, spawnGate: new Promise(resolve => { gate.open = resolve }) }
+  const gate = createGate()
+  const options: Options = { session: noFlow, issueLabels: { 1: ['needs-triage'] }, spawnGate: gate.promise }
   const world = createWorld(on, { branch: 'fix', isDirty: true, tree: 'red' }, options)
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
   await declareFlow($, 'fix', [1])
@@ -59,7 +58,7 @@ test('a fact written during a run survives in the record and on the pane after t
   await $.tool.call({ tool: 'Bash', command: 'gh issue edit 1 --remove-label needs-triage --add-label ready-for-agent' })
   await world.clock.settle()
   expect(readLabels(world)).toEqual(['ready-for-agent'])
-  gate.open?.()
+  gate.open()
   await pending
   await world.clock.settle()
   expect(readLabels(world)).toContain('ready-for-agent')
@@ -67,36 +66,36 @@ test('a fact written during a run survives in the record and on the pane after t
 })
 
 test('two overlapping writers both keep their facts in the record', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const options: Options = { session: noFlow, issueLabels: { 1: ['needs-triage'] } }
   const world = createWorld(on, { branch: 'fix' }, options)
   await declareFlow($, 'fix', [1])
   await world.clock.advance(60000)
   options.issueLabels = { 1: ['ready-for-agent'] }
-  options.issueGate = new Promise(resolve => { gate.open = resolve })
+  options.issueGate = gate.promise
   // why: the turn's full refresh reads the session, then waits on the issue read before it writes.
   const turn = endTurn($)
   await world.clock.settle()
   await startSkill($, 'diagnosing-bugs')
   expect(readUnitSkills(world)).toEqual(['diagnosing-bugs'])
-  gate.open?.()
+  gate.open()
   await turn
   expect(readLabels(world)).toContain('ready-for-agent')
   expect(readUnitSkills(world)).toContain('diagnosing-bugs')
 })
 
 test('a /flow command shows its new state over a refresh that read the session before it', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const options: Options = { session: noFlow, issueLabels: { 1: ['needs-triage'] } }
   const world = createWorld(on, { branch: 'fix' }, options)
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
   await declareFlow($, 'fix', [1])
   expect(readPaneCurrentStep(world.views)).toBe('Triage')
-  options.issueGate = new Promise(resolve => { gate.open = resolve })
+  options.issueGate = gate.promise
   await world.clock.advance(60000)
   await runFlowCommand($, 'skip triage labelled elsewhere')
   expect(readPaneCurrentStep(world.views)).toBe('Diagnose')
-  gate.open?.()
+  gate.open()
   await world.clock.settle()
   expect(readPaneCurrentStep(world.views)).toBe('Diagnose')
 })
@@ -110,8 +109,9 @@ test('a /flow command shows its new state over a refresh that read the session b
  */
 async function observeChild(world: World, sessionId = 'sid', entry: UnitEntry = childB): Promise<UnitSlice> {
   const port = { ...createTestPort(world), readSessionId: async () => sessionId }
-  const git = (await readGit(port))!
-  const slice = await readUnitSlice(port, entry.identity, entry, git)
+  const git = await readFoundGit(port)
+  const read = await readUnitSlice(port, entry.identity, entry, git)
+  const slice = read.isOk ? read.value : null
   if (!slice) throw new Error('the child slice is unreadable')
   // why: The read never waits for its write; the same observation queued behind it settles once that write has.
   await recordObservedEnd(port, entry.identity, entry, git, slice, false)
@@ -126,13 +126,13 @@ async function observeChild(world: World, sessionId = 'sid', entry: UnitEntry = 
  */
 function holdProcess(world: World, isHeld: (argv: string[]) => boolean): [EnginePort, Gate, Promise<void>] {
   const base = createTestPort(world)
-  const gate: Gate = {}
-  const held = new Promise<void>(resolve => { gate.open = resolve })
-  const arrival: Gate = {}
-  const reached = new Promise<void>(resolve => { arrival.open = resolve })
+  const gate = createGate()
+  const held = gate.promise
+  const arrival = createGate()
+  const reached = arrival.promise
   const state = { isHeld: false }
   const run: EnginePort['processes']['run'] = async (argv, options) => {
-    if (!state.isHeld && isHeld(argv)) { state.isHeld = true; arrival.open?.(); await held }
+    if (!state.isHeld && isHeld(argv)) { state.isHeld = true; arrival.open(); await held }
     return base.processes.run(argv, options)
   }
   return [{ ...base, processes: { ...base.processes, run } }, gate, reached]
@@ -171,13 +171,15 @@ test('a slower observation never moves the cached end backward, judged against t
   const [world, checkout] = await createChildRecords(on, 'b1')
   // why: The slower judgement has read the tip, then waits on its worktree listing while the user commits and a newer judgement caches its end.
   const [port, gate, reached] = holdProcess(world, argv => argv.includes('worktree'))
-  const git = (await readGit(port))!
+  const git = await readFoundGit(port)
   const slow = readUnitSlice(port, childB.identity, childB, git)
   await reached
   checkout.graph = withCommit(checkout.graph!, 'b3', ['b1'], 'b')
   await observeChild(world)
-  gate.open?.()
-  const stale = (await slow)!
+  gate.open()
+  const read = await slow
+  if (!read.isOk || !read.value) throw new Error('the child slice is unreadable')
+  const stale = read.value
   expect(stale.end).toBe('b1')
   await recordObservedEnd(port, childB.identity, childB, git, stale, false)
   expect(await readObservedEndFile(world, childB.identity, 'sid')).toBe('b3')
@@ -186,10 +188,10 @@ test('a slower observation never moves the cached end backward, judged against t
 test('a judgement never waits for the end it caches', async (_$, on) => {
   const [world] = await createChildRecords(on, 'b1')
   const [port, gate] = holdProcess(world, argv => argv[0] === 'mv')
-  const git = (await readGit(port))!
-  expect((await readUnitSlice(port, childB.identity, childB, git))?.end).toBe('b1')
+  const git = await readFoundGit(port)
+  expect(await readUnitSlice(port, childB.identity, childB, git)).toEqual({ isOk: true, value: expect.objectContaining({ end: 'b1' }) })
   expect(await readObservedEndFile(world, childB.identity, 'sid')).toBeUndefined()
-  gate.open?.()
+  gate.open()
   await observeChild(world)
   expect(await readObservedEndFile(world, childB.identity, 'sid')).toBe('b1')
 })
@@ -210,6 +212,26 @@ test('an end the rewritten branch no longer reaches is replaced by the new one, 
   expect(await readObservedEndFile(world, childB.identity, 'sid')).toBe('b1')
 })
 
+for (const [read, base, tip] of [['whether the new end precedes the stored one', 'b1', 'b3'], ['whether the live tip still reaches the stored end', 'b3', 'b1']]) {
+  test(`a cached end stays intact when ${read} cannot be read`, async (_$, on) => {
+    const checkout = parentCheckout({ b: 'b1' })
+    const options: Options = { session: noFlow }
+    const world = createWorld(on, checkout, options)
+    await world.ready
+    await seedChildren(world, [childB])
+    checkout.graph = withCommit(checkout.graph!, 'b3', ['b1'], 'b')
+    await observeChild(world)
+    const path = await observedEndFile(childB.identity, 'sid')
+    const stored = world.files.get(path)
+    expect(await readObservedEndFile(world, childB.identity, 'sid')).toBe('b3')
+    checkout.graph = { ...checkout.graph, refs: { ...checkout.graph.refs, b: 'b1' } }
+    options.failRun = argv => argv.includes('--is-ancestor') && argv.at(-2) === base && argv.at(-1) === tip
+      ? { exitCode: 128, stderr: 'fatal: unable to read tree' } : undefined
+    await observeChild(world)
+    expect(world.files.get(path)).toBe(stored)
+  })
+}
+
 test("a new lifetime of the unit replaces the cached end, even with an older one", async (_$, on) => {
   const [world, checkout] = await createChildRecords(on, 'b1')
   const slow = await observeChild(world, 'x')
@@ -217,7 +239,7 @@ test("a new lifetime of the unit replaces the cached end, even with an older one
   await observeChild(world)
   const port = createTestPort(world)
   const renewed = { ...childB, generation: 'sid:2:1' }
-  await recordObservedEnd(port, childB.identity, renewed, (await readGit(port))!, slow, false)
+  await recordObservedEnd(port, childB.identity, renewed, await readFoundGit(port), slow, false)
   expect(world.files.get(await observedEndFile(childB.identity, 'sid'))).toBe(JSON.stringify({ v: 1, identity: childB.identity, generation: 'sid:2:1', end: 'b1' }))
 })
 
@@ -234,8 +256,8 @@ test("one session's overlapping observations of a child leave the newest end, wh
   const [world, checkout] = await createChildRecords(on, 'b1')
   const slow = await observeChild(world, 'x')
   checkout.graph = withCommit(checkout.graph!, 'b3', ['b1'], 'b')
-  const gate: Gate = {}
-  const held = new Promise<void>(resolve => { gate.open = resolve })
+  const gate = createGate()
+  const held = gate.promise
   const path = await observedEndFile(childB.identity, 'sid')
   const reads = { held: false }
   const base = createTestPort(world)
@@ -246,11 +268,11 @@ test("one session's overlapping observations of a child leave the newest end, wh
     if (text === null) throw new Error(`no such file: ${file}`)
     return text
   } } }
-  const git = (await readGit(port))!
+  const git = await readFoundGit(port)
   const older = recordObservedEnd(port, childB.identity, childB, git, slow, false)
   const newer = recordObservedEnd(port, childB.identity, childB, git, { ...slow, end: 'b3' }, false)
   await Promise.race([newer, world.clock.settle()])
-  gate.open?.()
+  gate.open()
   await Promise.all([older, newer])
   expect(await readObservedEndFile(world, childB.identity, 'sid')).toBe('b3')
 })

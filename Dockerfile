@@ -18,6 +18,10 @@ ENV PNPM_HOME=/root/.local/share/pnpm \
 # wrapper even in terminals where VS Code overrides BROWSER.
 ENV GH_BROWSER=/usr/local/bin/devcontainer-browser
 
+# Docker reads its config from this kit-owned dir instead of ~/.docker, which VS Code rewrites at
+# every connect; image-bootstrap.sh writes the config there that names docker-credential-devcontainer.
+ENV DOCKER_CONFIG=/root/.config/devcontainer/docker
+
 ENV CLAUDE_CONFIG_DIR=/root/.claude \
     CODEX_HOME=/root/.codex \
     PI_CODING_AGENT_DIR=/root/.pi/agent

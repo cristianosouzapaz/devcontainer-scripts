@@ -2,8 +2,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, buildWriteCall, noFlow, verifyFile } from '../support/builders'
-import { declareFlow, readCurrentStep, readFlowStatus, runFlowCommand } from '../support/helpers'
-import { completeDelivery } from '../support/delivery'
+import { completeDelivery, declareFlow, readCurrentStep, readFlowStatus, runFlowCommand } from '../support/helpers'
 import { buildRoundPullRequest, withCommit } from '../support/parallel-worktrees'
 import { createWorld, linearGraph } from '../support/world'
 import type { Checkout, Options } from '../support/world'
@@ -43,7 +42,7 @@ const followUpChildCheckout = (graph = buildParentGraph()): Checkout => ({ branc
 
 test("a Follow-up child is integrated by the user's merge and its issue is required by the parent's Close out", async ($, on) => {
   const checkout = followUpChildCheckout()
-  const options: Options = { session: noFlow, closingPrs: { 1: [parentClosing] } }
+  const options: Options = { session: noFlow, closingPrs: { 1: [parentClosing] }, parents: { 1: 60 }, holders: { 60: 'par' } }
   const world = createWorld(on, checkout, options)
   expect((await runFlowCommand($, 'follow-up #1')).text).toContain('base from par (branch reflog)')
   await runFlowCommand($, 'skip verify covered by the parent')

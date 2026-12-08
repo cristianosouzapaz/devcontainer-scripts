@@ -1,17 +1,20 @@
-import type { DelegationScope, FlowView, GithubFailure } from '../../types'
-import type { KeyedRow } from './theme'
+import type { DelegationScope, FlowRow, FlowView, GithubFailure } from '../../types'
+import { describePushRuleset } from '../domain/delegation'
+import { rowKinds, toFlowRow } from '../domain/rows'
+import { describeReadFailure } from '../domain/read-direction'
 import type { Session } from '../domain/records'
 import { formatLocalTime } from '../lib/time'
 import { firstLineOf } from '../lib/result'
-import { formatStepLabel, isUnitFinished, listDeclaredLabels, markStep, projectDisplayStates } from '../domain/step-states'
+import { checkoutOf, formatStepLabel, isUnitFinished, listDeclaredLabels, markStep, projectDisplayStates } from '../domain/step-states'
 import type { Position } from '../domain/step-states'
+import type { Judgement } from '../lib/read'
 import { facts } from '../domain/facts'
-import { describeAuditNote } from '../domain/issue-audit'
+import { readPending } from '../domain/pending'
 import { symbol } from './symbols'
 import { pluralize } from '../domain/messages'
 
-/** Holds the user's open questions, the answers not yet recorded on their issues, the dead letters, and those whose notice was not delivered. */
-interface InboxCounts { open: number; unrecorded: number; deadLetters: number; untold: number }
+/** Holds the user's open questions, the answers not yet recorded on their issues, the dead letters, null when they cannot be read, and those with a notice owed or unknown. */
+interface InboxCounts { open: number; unrecorded: number; deadLetters: number | null; untold: number }
 
 /**
  * Lists issue numbers, a run of three or more consecutive ones as a range, so a wide scope stays a few pane lines.
@@ -31,10 +34,9 @@ function formatIssueRanges(issues: number[]): string {
  * @param scope - The coordinator's scope.
  * @returns The Delegating row, and a Triage row while triage is handed over.
  */
-export function scopeRows(scope: DelegationScope): KeyedRow[] {
-  const value = [formatIssueRanges(scope.issues), scope.coversCreated ? 'issues it creates' : '', scope.isPushUnguarded ? 'no signed-commit ruleset' : ''].filter(Boolean).join(' · ')
-  return [{ key: 'Delegating', value, tone: 'text' },
-    ...scope.triage?.length ? [{ key: 'Triage' as const, value: formatIssueRanges(scope.triage), tone: 'text' as const }] : []]
+export function scopeRows(scope: DelegationScope): FlowRow[] {
+  const value = [formatIssueRanges(scope.issues), scope.coversCreated ? 'issues it creates' : '', describePushRuleset(scope)].filter(Boolean).join(' · ')
+  return [toFlowRow({ kind: 'delegating', value }), ...scope.triage?.length ? [toFlowRow({ kind: 'triage', value: formatIssueRanges(scope.triage) })] : []]
 }
 
 /**
@@ -43,11 +45,11 @@ export function scopeRows(scope: DelegationScope): KeyedRow[] {
  * @param counts - The open questions, the unrecorded comments, the dead letters and those with an undelivered notice.
  * @returns The Inbox row.
  */
-export function inboxRow(counts: InboxCounts): KeyedRow {
+export function inboxRow(counts: InboxCounts): FlowRow {
   const value = [`${pluralize(counts.open, 'open question')} for you`, ...counts.open ? ['/flow inbox'] : [],
-    ...counts.unrecorded ? [`${counts.unrecorded} not recorded on the issue`] : [], ...counts.deadLetters ? [pluralize(counts.deadLetters, 'dead letter')] : [],
+    ...counts.unrecorded ? [`${counts.unrecorded} not recorded on the issue`] : [], ...counts.deadLetters === null ? ['dead letters unreadable · /flow status'] : counts.deadLetters ? [pluralize(counts.deadLetters, 'dead letter')] : [],
     ...counts.untold ? [`${counts.untold} with a notice not delivered · /flow status`] : []].join(' · ')
-  return { key: 'Inbox', value, tone: counts.open || counts.unrecorded || counts.deadLetters ? 'warn' : 'text' }
+  return toFlowRow(counts.open || counts.unrecorded || counts.deadLetters !== 0 ? { kind: 'inbox-waiting', value } : { kind: 'inbox', value })
 }
 
 /**
@@ -55,26 +57,12 @@ export function inboxRow(counts: InboxCounts): KeyedRow {
  * @param session - The current session.
  * @returns The failure note, or no notes after success.
  */
-export function handoffNotes(session: Session): KeyedRow[] {
-  return session.handoff?.state === 'failed' ? [{ key: 'Handoff', value: `not completed · ${session.handoff.reason}`, tone: 'error' }] : []
-}
-
-/**
- * Lists every finding of the session's issue audit, or why the audit is pending, so a non-compliant issue is never hidden; while the
- * record may lack the last audit's result, a note says so above what the record holds.
- * @param session - The current session.
- * @returns One note per finding, one for a pending audit, which keeps the findings it established, one for a result not on the record,
- * one for a window a handoff left unsearched, or none.
- */
-export function auditNotes(session: Session): KeyedRow[] {
-  const result = session.audit?.result
-  const unrecorded: KeyedRow[] = session.auditNote ? [{ key: 'Issue audit', value: describeAuditNote(session.auditNote), tone: 'error' }] : []
-  // why: the unsearched window is told, never held: no later read can search it, so it names the search to run by hand instead.
-  const unsearched: KeyedRow[] = session.audit?.unsearched ? [{ key: 'Issue audit', value: session.audit.unsearched, tone: 'warn' }] : []
-  const pending: KeyedRow[] = result?.state === 'pending' ? [{ key: 'Issue audit', value: `pending · ${result.reason}`, tone: 'warn' }] : []
-  const findings = result?.state === 'violations' || result?.state === 'pending' ? result.findings ?? [] : []
-  return [...unrecorded, ...unsearched, ...pending,
-    ...findings.map((finding): KeyedRow => ({ key: `Issue #${finding.issue}`, value: `${finding.field}: expected ${finding.expected}, has ${finding.actual}`, tone: 'error' }))]
+export function handoffNotes(session: Session): FlowRow[] {
+  if (session.handoff?.state !== 'failed') return []
+  // why: the row shows its action itself, so a reason that ends in that action, as the coordinator's notice needs, shows it once.
+  const tail = `; ${rowKinds.handoff.action}`
+  const reason = session.handoff.reason.endsWith(tail) ? session.handoff.reason.slice(0, -tail.length) : session.handoff.reason
+  return [toFlowRow({ kind: 'handoff', value: `not completed · ${reason}` })]
 }
 
 /**
@@ -93,32 +81,44 @@ function formatGithubFailure(failure: GithubFailure): string {
  * @param position - The unit's position.
  * @param githubFailure - Why the latest GitHub read failed, null while GitHub answers.
  * @param isTreeChanged - Whether the last Verify run changed the tree and so left no record.
+ * @param delegated - Whether the unit is delegated, which makes its merge the coordinator's.
  * @returns The pane's view.
  */
-export function buildView(session: Session, position: Position, githubFailure: GithubFailure | null, isTreeChanged: boolean): FlowView {
-  const meta: KeyedRow[] = []
-  const notes: KeyedRow[] = []
-  if (session.unit || position.git) {
-    const state = position.slice?.isRewritten ? { suffix: 'rewritten', tone: 'error' as const }
-      : position.integration?.state === 'unknown-end' || position.integration?.state === 'deleted-unmerged' ? { suffix: 'deleted', tone: 'warn' as const }
-      : position.slice?.isFrozen ? { suffix: 'frozen', tone: 'inactive' as const } : { tone: 'text' as const }
-    meta.push({ key: 'Branch', value: session.unit?.branch ?? position.git?.branch ?? '', ...state })
+export function buildView(session: Session, position: Position, githubFailure: GithubFailure | null, isTreeChanged: boolean, delegated: Judgement = { kind: 'no' }): FlowView {
+  const meta: FlowRow[] = []
+  const notes: FlowRow[] = []
+  const git = checkoutOf(position)
+  if (session.unit || git) {
+    const value = session.unit?.branch ?? git?.branch ?? ''
+    // why: an ancestry git could not answer leaves the history unknown, never rewritten, so the row names the read and asks for no re-declare.
+    meta.push(toFlowRow(position.sliceFailure?.read === 'ancestry' ? { kind: 'branch-history', value, suffix: 'history unreadable' }
+      : position.slice?.isRewritten ? { kind: 'branch-rewritten', value, suffix: 'rewritten' }
+      // why: an end left unknown by a failed ancestry read says nothing about the branch, so only a deleted one paints it deleted.
+      : position.integration?.state === 'unknown-end' && position.integration.end.kind !== 'unreadable' || position.integration?.state === 'deleted-unmerged' ? { kind: 'branch-deleted', value, suffix: 'deleted' }
+      : position.slice?.isFrozen ? { kind: 'branch-frozen', value, suffix: 'frozen' } : { kind: 'branch', value }))
   }
-  if (session.unit && position.git && session.unit.branch !== position.git.branch) {
-    notes.push({ key: 'Checkout', value: `${position.git.branch}, not this unit's branch`, tone: 'warn' })
+  if (session.unit && git && session.unit.branch !== git.branch) {
+    notes.push(toFlowRow({ kind: 'checkout', value: `${git.branch}, not this unit's branch` }))
   }
-  if (githubFailure) meta.push({ key: 'GitHub', value: formatGithubFailure(githubFailure), tone: 'warn' })
+  if (githubFailure) meta.push(toFlowRow({ kind: 'github', value: formatGithubFailure(githubFailure) }))
   const { edits } = session.blocked
-  if (edits) {
-    notes.push({ key: 'Blocked', value: pluralize(edits, 'edit'), tone: 'error' })
-  }
-  const merge = position.current?.step.observe === 'integrated' && position.integration?.state === 'pending' ? position.integration.command : undefined
-  if (merge) notes.push({ key: 'Merge', value: merge, tone: 'text' })
-  // why: a queued call waits only for another session's call or for CI, so nobody has to act and it keeps the plain tone.
-  if (position.verify.queued) notes.push({ key: 'Queue', value: position.verify.queued.pane, tone: 'text' })
+  if (edits) notes.push(toFlowRow({ kind: 'blocked', value: pluralize(edits, 'edit') }))
+  // why: a held unit's merge is the one the hierarchy refuses, so its command is never offered.
+  const pendingMerge = position.current?.step.observe === 'integrated' && position.integration?.state === 'pending' && !position.hierarchyHold ? position.integration.command : undefined
+  // why: a delegated unit's merge is its coordinator's, run behind its Verify gate, so its command is never offered; an unread delegation keeps it, as an unread fact never reads as a no.
+  if (pendingMerge && delegated.kind === 'yes') notes.push(toFlowRow({ kind: 'merge-coordinator', value: 'merge by the coordinator' }))
+  // why: the merge is someone's routine step, so it warns only once the idle unit waits on it, as an approval does.
+  else if (pendingMerge) notes.push(toFlowRow(position.isWorking ? { kind: 'merge', value: pendingMerge } : { kind: 'merge-waiting', value: pendingMerge }))
+  // why: a queued call waits only for another session's call or for CI, so nobody has to act and it stays info; a queue that cannot be read is no wait, so it warns.
+  const queued = position.verify.queued
+  if (queued) notes.push(toFlowRow({ kind: queued.kind === 'waiting' ? 'queue' : 'queue-unreadable', value: queued.pane }))
+  // why: an unread delegation or record sets Verify aside nowhere, so the note names the read whatever Verify's state, current or pending.
+  const unread = position.verify.unread
+  if (unread) notes.push(toFlowRow({ kind: 'verify-unread', value: `not set aside: ${describeReadFailure(unread)}` }))
   // why: the approval is the user's, in their own terminal, so the note names the command and warns once the unit waits for it.
-  if (position.verify.approval) notes.push({ key: 'Approve', value: position.verify.approval, tone: position.verify.isWaitingApproval && !position.isWorking ? 'warn' : 'text' })
-  notes.push(...handoffNotes(session), ...auditNotes(session))
+  const approval = position.verify.approval
+  if (approval) notes.push(toFlowRow(position.verify.isWaitingApproval && !position.isWorking ? { kind: 'approve-waiting', value: approval } : { kind: 'approve', value: approval }))
+  notes.push(...handoffNotes(session))
   const isFinished = !position.slice?.isRewritten && isUnitFinished(position)
   const states = projectDisplayStates(position.states)
   // why: every step before the current one is settled and none after it has been reached, so the current index counts the settled steps.
@@ -131,7 +131,7 @@ export function buildView(session: Session, position: Position, githubFailure: G
       const info = session.info[issueNumber]
       return info && 'title' in info ? { number: issueNumber, title: info.title, url: info.url ?? '' } : { number: issueNumber, title: '', url: '' }
     }),
-    pending: !session.issues.length && position.flow.issue === 'produced' ? 'issue not yet created' : null,
+    pending: readPending(session, position.unit, position.isClaimInFlight === true),
     meta,
     labels: listDeclaredLabels(session),
     steps: states.map(entry => {

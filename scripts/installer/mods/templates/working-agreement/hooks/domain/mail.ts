@@ -34,10 +34,13 @@ export interface Envelope {
  */
 export type StepTerms = { kind: 'shown'; url: string; choice: string } | { kind: 'unread'; url: string; error: string } | { kind: 'changed'; url: string }
 
+/** What a unit's address names: its issue, and the mail epoch of the unit's lifetime. */
+export interface UnitAddressParts { issue: number; epoch: string }
+
 /** The kinds a message may have; a step carries a user's step a coordinator relays from a delegated decision, and authorises nothing by itself. */
 const mailKinds = ['assign', 'inform', 'question', 'answer', 'blocked', 'done', 'cancel', 'step'] as const
 const mailAuthors = ['agent', 'mod', 'user'] as const
-/** The envelope version every send writes; a reader also takes version 1, which had no options. */
+/** The envelope version every send writes and every reader requires. */
 export const envelopeVersion = 2
 /** The user's mailbox: never one of a session's own, so no model is ever given its mail; only `/flow inbox` writes from it. */
 export const userAddress = 'user'
@@ -45,11 +48,13 @@ export const userAddress = 'user'
 export const bodyLimit = 8000
 /** The mailbox directories: being written, delivered and unseen, seen by the model, and failed validation. */
 export const mailBoxes = ['tmp', 'new', 'cur', 'bad'] as const
-/** The prompt a session's own doorbell submits; the mail itself comes with it as context. */
-export const doorbellText = markForAgent('Checking this session\'s mailbox; any mail comes with this prompt.')
-/** The context of a doorbell prompt that enters with no mail: an earlier injection point already delivered what it rang for. */
+/** The context of a wake prompt that starts a turn with no mail: an earlier injection point already delivered what it woke the session for. */
 export const emptyDoorbell = markForAgent('No mail is waiting: an earlier prompt or turn end already delivered what this prompt rang for. It asks for nothing, '
   + 'whatever step reminder came with it: do not resume work, call no tool and send nothing; end the turn with one short line.')
+
+/** The context a wake that starts a turn gets while a handoff holds the mail: no injection point takes it until the continuation. */
+export const handoffHeldMail = markForAgent('A handoff is under way, so the mod holds any mail for this session until the handoff\'s continuation enters: '
+  + 'do not resume work, call no tool and send nothing; end the turn with one short line.')
 
 // why: GitHub's own comment limit, so the clip never cuts a Choice a real decision can hold, whatever its relay allowed.
 const termsChars = 65536
@@ -57,11 +62,32 @@ const envelopeKeys = ['v', 'id', 'kind', 'from', 'to', 'issue', 'in_reply_to', '
 const optionLetters = 'abcdefghijklmnopqrstuvwxyz'
 
 /**
- * Names a unit's mailbox.
+ * Names a unit's mailbox for one lifetime of the unit: a completed retirement removes the spawn record that holds the epoch, so the next
+ * spawn draws another, and no mail made for one lifetime reaches the next.
  * @param issue - The unit's issue.
- * @returns The address: the issue number.
+ * @param epoch - The mail epoch its spawn record holds.
+ * @returns The address, `<issue>_<epoch>`.
  */
-export const unitAddress = (issue: number): string => String(issue)
+export const unitAddress = (issue: number, epoch: string): string => `${issue}_${epoch}`
+
+/**
+ * Reads a unit's address back into its parts.
+ * @param address - A mailbox address.
+ * @returns The issue and epoch, or null for any other address, a coordinator's or the user's.
+ */
+export function parseUnitAddress(address: string): UnitAddressParts | null {
+  const match = /^(\d+)_([0-9a-f]{16})$/.exec(address)
+  const issue = Number(match?.[1])
+  return match && isIssueNumber(issue) ? { issue, epoch: match[2] ?? '' } : null
+}
+
+/**
+ * Draws a new mail epoch: 16 random lowercase hex characters, inside the id alphabet, so ids derived from an address stay valid.
+ * @returns The epoch.
+ */
+export function drawMailEpoch(): string {
+  return [...crypto.getRandomValues(new Uint8Array(8))].map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
 
 /**
  * Names a coordinator session's mailbox.
@@ -88,14 +114,12 @@ export function parseEnvelope(name: string, text: string, address: string): Enve
   const parsed = parseJson(text)
   const value = parsed.isOk ? parsed.value : null
   if (!isRecord(value)) return null
-  // why: version 1 had no options, so a message written before the upgrade still reads, and any other version fails validation loudly.
-  const keys = value.v === 1 ? envelopeKeys : [...envelopeKeys, 'options']
+  const keys = [...envelopeKeys, 'options']
   if (Object.keys(value).length !== keys.length || !keys.every(key => key in value)) return null
-  const { v, id, kind, from, to, issue, in_reply_to: inReplyTo, seq, created_at: createdAt, expects, attempt, body, refs, author } = value
-  const options = value.v === 1 ? [] : value.options
+  const { v, id, kind, from, to, issue, in_reply_to: inReplyTo, seq, created_at: createdAt, expects, attempt, body, refs, author, options } = value
   const isText = (field: unknown): field is string => typeof field === 'string'
   const known = mailKinds.find(each => each === kind)
-  if ((v !== 1 && v !== envelopeVersion) || !isText(id) || !/^[\w-]+$/.test(id) || !known || !isText(from) || !from || to !== address) return null
+  if (v !== envelopeVersion || !isText(id) || !/^[\w-]+$/.test(id) || !known || !isText(from) || !from || to !== address) return null
   if (!isIssueNumber(issue) || !isText(inReplyTo) || !isSafeInteger(seq) || seq < 1 || !isText(createdAt) || !isText(expects)) return null
   const writer = mailAuthors.find(each => each === author)
   if (!isSafeInteger(attempt) || attempt < 1 || !isText(body) || !isStringArray(refs) || !writer || name !== mailFileName({ id, attempt })) return null

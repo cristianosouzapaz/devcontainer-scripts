@@ -1,5 +1,5 @@
 import type { FlowRow, FlowStep, FlowView } from '../../types'
-import { drawRule } from './pane-layout'
+import { drawRule, formatAction } from './pane-layout'
 import type { KeyLabel } from './theme'
 import { inlineGap, keyWidth, pillGap, sectionGap, statusColumns } from './theme'
 
@@ -14,13 +14,14 @@ export function keyedLine(key: KeyLabel, value: string): string {
 }
 
 /**
- * Includes a pane row's suffix in its plain status line.
+ * Includes a pane row's suffix in its plain status line, and its action on a line of its own under the value.
  * @param row - The pane row.
- * @returns The aligned row including its optional suffix.
+ * @returns The aligned row including its optional suffix and action.
  */
-function rowLine(row: FlowRow): string {
+export function rowLine(row: FlowRow): string {
   // why: the view's contract types a key as a string, so the row is padded as keyedLine pads, without narrowing it to KeyLabel.
-  return `${row.key.padEnd(keyWidth)}${row.value}${row.suffix ? ` · ${row.suffix}` : ''}`
+  const line = `${row.key.padEnd(keyWidth)}${row.value}${row.suffix ? ` · ${row.suffix}` : ''}`
+  return row.action ? `${line}\n${' '.repeat(keyWidth)}${formatAction(row.action)}` : line
 }
 
 /**

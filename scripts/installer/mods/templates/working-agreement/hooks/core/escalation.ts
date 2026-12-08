@@ -1,35 +1,59 @@
 import { fail, formatErrorLine, settle, succeed } from '../lib/result'
-import { describeOutcome, isStopped, stop, unknown } from '../domain/outcome'
+import { describeOutcome, isStopped, isUnfinished, stop, unknown } from '../domain/outcome'
 import type { Result } from '../lib/result'
-import { judgeEscalator, readOwnScope } from './delegation'
+import { readOwnScope } from './delegation'
+import { publishTarget } from './delegation-write'
+import { judgeEscalator } from './delegation-liveness'
+import type { Publication } from './delegation-write'
+import type { EscalationTarget } from '../../types'
 import type { Unit } from '../domain/records'
 import type { EnginePort } from './engine-port'
 import { coordinatorAddress, userAddress } from '../domain/mail'
 import { logFailure } from './best-effort'
 import { UnansweredRenameError } from './host-lock'
 import { sendMail } from './mailbox'
-import { readCommonDir, readSession, readSessionMirrors, readUnit } from './record-store'
+import { readUnit } from './branch-units'
+import { readSession } from './session-records'
+import { readCommonDir, readRecordsCommonDir } from './record-paths'
 import { sessionMemory } from './session-memory'
 import { outsideHerdr } from './herdr-worktrees'
+import { describeUnfinished } from './retire'
 import { readUnitHost } from './unit-host'
-import { busyWaitMs, describeMessage, describeUnsent, escalateUnit, isTopLevel, isUnitIdle, progressPath, readProgressFile, readSpawnProgress, withSpawnLock,
-  writeProgress } from './spawn'
-import type { Escalation, SessionSeen } from './spawn'
+import { describeMessage, describeUnsent } from './spawn'
+import { busyWaitMs, escalateUnit } from './unit-escalate'
+import { judgeUnitSession } from './unit-session'
+import { describeLevel, isTopLevel } from './unit-level'
+import { withSpawnLock } from './spawn-record'
+import { progressPath, readProgressFile, readSpawnRecord, readUnitSession, writeProgress } from './spawn-record'
+import type { Escalation } from './unit-escalate'
+import type { Progress, UnitLevel } from './spawn-record'
+import { matchJudgement, matchRead } from '../lib/read'
+import type { Judgement } from '../lib/read'
+import { describeReadFailure } from '../domain/read-direction'
 
-/** What the sweep did for one unit: its notice, and whether the escalation went through. */
-interface Escalated { issue: number; notice: string; isOk: boolean }
+/**
+ * What the sweep did for one unit, with its notice: escalated it; told an outcome that changed nothing, such as a failed read or a
+ * refusal, which never goes on a record; or kept an outcome that changed something, such as a stop or a failed resume.
+ */
+interface Escalated { kind: 'escalated' | 'told' | 'kept'; issue: number; notice: string }
 
 /** Verify refused so a live coordinator's sweep can escalate the unit once its turn ends. */
 interface EscalationRefusal { kind: 'refused'; text: string }
 
-/** Verify runs, and its result carries why no escalation is awaited. */
-interface EscalationNote { kind: 'note'; text: string }
+/** Verify runs: its answer leads with the facts the mod could not read, and ends with why no escalation is awaited. */
+interface EscalationNote { kind: 'note'; leading: string[]; trailing: string[] }
 
-/** What two red Verifies below the top level mean for this session's next Verify. */
+/** What two red Verifies below the escalation target mean for this session's next Verify. */
 export type EscalationStop = EscalationRefusal | EscalationNote
 
 /** What a write through the spawn lock's fenced rename established: written, or unknown when its rename went unanswered. */
 type FencedWrite = { kind: 'written' } | { kind: 'unknown'; error: string }
+
+/** A unit found already at the escalation target, with its recorded level. */
+interface Raised { kind: 'raised'; level: UnitLevel }
+
+/** Why a request was not recorded: a retirement marks the unit, with its text; no started unit is left; or the unit is already at the target. */
+type Unrequested = { kind: 'retiring'; text: string } | { kind: 'gone' } | Raised
 
 /** The signal two red Verifies in a row give. */
 const redSignal = 'two consecutive red Verifies'
@@ -37,38 +61,49 @@ const redSignal = 'two consecutive red Verifies'
 const idleWaitMs = 5000
 
 /**
- * Judges this session's Verify once the unit was spawned below the top level and its last two own Verify calls ran red: refused while
- * a live coordinator's sweep can escalate it, which it does only for an idle unit; otherwise Verify runs, with a note saying why no
- * escalation is awaited.
+ * Judges this session's Verify once the unit was spawned below its coordinator's escalation target and its last two own Verify calls ran
+ * red: refused while a live coordinator's sweep can escalate it, which it does only for an idle unit; otherwise Verify runs, with a note
+ * saying why no escalation is awaited. The target is the one the live coordinators covering the unit published in their scopes.
  * @param port - The engine calls.
- * @returns The refusal or the note, or null when the unit is not red below the top level.
+ * @returns The refusal or the note, or null when the unit is not red below the target.
  */
 export async function describeEscalationStop(port: EnginePort): Promise<EscalationStop | null> {
   const identity = (await readSession(port)).unit
   if (!identity?.issues.length || !isRed(await readUnit(port, identity))) return null
-  const signal = `${redSignal} below the top level`
   const unknowns: string[] = []
+  const targets: string[] = []
   const unescalated: number[] = []
+  const unread: string[] = []
+  const common = await readRecordsCommonDir(port)
   for (const issue of identity.issues) {
-    const progress = await readSpawnProgress(port, issue)
-    if (!progress?.isStarted || isTopLevel(progress)) continue
+    // read site: escalation.describeEscalationStop
+    const progress = matchRead(common.kind === 'unreadable' ? common : await readSpawnRecord(port, common.value, issue), { found: record => record, absent: () => null,
+      unreadable: failure => { unread.push(`Note: whether #${issue} runs below the escalation target is unknown — ${describeReadFailure(failure)}.`); return null } })
+    if (!progress?.isStarted) continue
     const escalator = await judgeEscalator(port, issue)
     if (escalator.liveness === 'live') {
-      return { kind: 'refused', text: `Verify refused: ${signal}. End the turn now: the coordinator's mod will try to resume this session on the user's `
-        + 'default model with effort high, keeping the conversation. If it cannot, the coordinator is told, not this session: while this '
-        + 'session stays below the top level and that coordinator runs, its next Verify is refused again.' }
+      if ('unknown' in escalator.target) {
+        targets.push(`#${issue}: ${escalator.target.unknown}`)
+        continue
+      }
+      if (isTopLevel(progress, escalator.target)) continue
+      // why: an issue read before this one may have failed, and the refusal still says so, since its unit's level stays unknown.
+      return { kind: 'refused', text: [...unread, `Verify refused: ${redSignal} below the escalation target (${describeTarget(escalator.target.model)}). End the turn now: `
+        + 'the coordinator\'s mod will try to resume this session on that model, keeping the conversation. If it cannot, the coordinator is told, not this session: while this '
+        + 'session stays below the target and that coordinator runs, its next Verify is refused again.'].join('\n') }
     }
     if (escalator.liveness === 'unknown') unknowns.push(escalator.why)
     else unescalated.push(issue)
   }
-  if (unknowns.length) {
-    return { kind: 'note', text: `Note: ${signal}, but the mod cannot tell whether a coordinator is running (${unknowns.join('; ')}), so it does not wait for an escalation.` }
-  }
-  if (!unescalated.length) return null
+  const trailing = [...targets.length ? [`Note: ${redSignal}, but whether this session runs below its coordinator's escalation target is unknown (${targets.join('; ')}), `
+    + 'so it does not wait for an escalation.'] : [],
+  ...unknowns.length ? [`Note: ${redSignal}, but the mod cannot tell whether a coordinator is running (${unknowns.join('; ')}), so it does not wait for an escalation.`] : []]
+  if (trailing.length) return { kind: 'note', leading: unread, trailing }
+  if (!unescalated.length) return unread.length ? { kind: 'note', leading: unread, trailing: [] } : null
   const commands = unescalated.map(issue => `\`escalate_unit ${issue}\``).join(' or ')
-  return { kind: 'note', text: `Note: ${signal}, but no live coordinator can escalate this session. Tell the user, who can run \`/flow coordinate\`, then `
+  return { kind: 'note', leading: unread, trailing: [`Note: ${redSignal}, but no live coordinator can escalate this session. Tell the user, who can run \`/flow coordinate\`, then `
     + `\`/flow delegate ${unescalated.join(' ')}\` there, then ${commands} (its sweep also escalates this session on its own while two Verifies are red), `
-    + 'or resume this session on a stronger model.' }
+    + 'or resume this session on a stronger model.'] }
 }
 
 /**
@@ -80,55 +115,141 @@ export async function describeEscalationStop(port: EnginePort): Promise<Escalati
 export async function escalateIdleUnits(port: EnginePort): Promise<Escalated[]> {
   const scope = await readOwnScope(port)
   const notices: Escalated[] = []
-  for (const issue of [...scope?.issues ?? []].sort((a, b) => a - b)) {
-    const progress = await readSpawnProgress(port, issue)
-    if (!progress?.isStarted) continue
-    if (isTopLevel(progress)) {
-      // why: a request left on a unit already at the top level would raise it again if it were later respawned lower.
-      const cleared = progress.escalation ? await clearEscalation(port, issue) : null
-      // why: a request left on the record would raise a later lower respawn, so a clear not proven reaches the coordinator; the next sweep clears it again.
-      if (cleared && !cleared.isOk) notices.push({ issue, isOk: false, notice: `#${issue} is at the top level, but its escalation request could not be cleared `
-        + `(${cleared.error}); the next sweep tries again; check the escalation field of its spawn record` })
-      if (cleared?.isOk && cleared.value) notices.push({ issue, isOk: false, notice: `#${issue} is at the top level, and whether its escalation request was cleared `
-        + `is unknown (${cleared.value}); the next sweep clears it again if it remains; check the escalation field of its spawn record` })
+  const common = await readRecordsCommonDir(port)
+  // why: the target is published before it is judged, so a unit judges against the target this sweep judges against.
+  const published: Publication = scope ? await publishTarget(port) : { kind: 'unchanged' }
+  // why: a unit spawn admitted through an ancestor waits on this sweep as one the scope lists does, and the sweep reads no GitHub.
+  for (const issue of [...new Set([...scope?.issues ?? [], ...scope?.admitted ?? []])].sort((a, b) => a - b)) {
+    if (common.kind === 'unreadable') {
+      notices.push({ kind: 'told', issue, notice: `#${issue}: ${describeReadFailure(common.failure)}; not escalated` })
       continue
     }
-    const signal = progress.escalation ? coordinatorSignal(progress.escalation) : await hasTwoRedVerifies(port, issue) ? redSignal : null
-    if (!signal) continue
-    // why: without a host the unit is never seen idle, so a silent skip would leave a refused unit waiting on an attempt never made.
-    if (!await readUnitHost(port)) {
-      notices.push({ issue, notice: `#${issue} not escalated (${signal}): ${outsideHerdr}, so the mod cannot see whether its session is idle or `
-        + 'restart it. Run this coordinator inside herdr, or have the user resume that session on a stronger model.', isOk: false })
-      continue
-    }
-    if (!await isUnitIdle(port, issue, idleWaitMs)) continue
-    const done = await escalateUnit(port, issue, signal)
-    if (!done.isOk) {
-      // why: a close that did not end changed the session, so only a plain refusal says the unit was not escalated.
-      const notice = isStopped(done) || 'isUnknown' in done ? describeOutcome(`#${issue}'s escalation`, done) : `#${issue} not escalated: ${done.error}`
-      notices.push({ issue, notice, isOk: false })
-      continue
-    }
-    // why: a prompt's sweep and the tick's can both see the unit idle; the one that runs second finds it already raised, which is no failure.
-    if (!done.value) continue
-    notices.push({ issue, notice: describeEscalation(issue, signal, done.value), isOk: isResumed(done.value) })
+    // why: a throw while sweeping one unit stops only that unit; its notice reaches the coordinator and the sweep goes on to the next.
+    notices.push(...await sweepIssue(port, common.value, issue, published).catch((error: unknown) => [{ kind: 'told' as const, issue,
+      notice: `#${issue}: the escalation sweep could not finish for it (${formatErrorLine(error)}); not escalated` }]))
   }
   return notices
 }
 
 /**
- * Runs the escalation sweep on the coordinator's tick, where no prompt carries its notices: a failure goes to the coordinator's own
- * mailbox once until another failure takes its place, sent again at each tick until a send succeeds, and a success needs no word, since
- * the unit's pane shows its restart.
+ * Sweeps one unit of the scope: escalates it when it has a signal and is idle now, or says why not.
  * @param port - The engine calls.
- * @returns Once every failure was kept and every kept one sent, or left for the next tick.
+ * @param common - The git common directory.
+ * @param issue - The issue.
+ * @param published - Whether this sweep's publication of the escalation target landed, or why not.
+ * @returns The unit's notices, none when it needs no word.
+ * @throws When a read the sweep makes throws, such as the host's environment.
+ */
+async function sweepIssue(port: EnginePort, common: string, issue: number, published: Publication): Promise<Escalated[]> {
+  const notices: Escalated[] = []
+  // read site: escalation.escalateIdleUnits
+  const progress = matchRead(await readSpawnRecord(port, common, issue), { found: record => record, absent: () => null,
+    unreadable: failure => { notices.push({ kind: 'told', issue, notice: `#${issue}: ${describeReadFailure(failure)}; not escalated` }); return null } })
+  if (!progress?.isStarted) return notices
+  // why: a close still unconfirmed is retried only by the tool that dispatched it, so the sweep leaves the unit, its request and its notice as they stand.
+  if (progress.closeDispatched) return notices
+  // read site: escalation.escalateIdleUnits.red
+  const readSignal = async (): Promise<string | null> => progress.escalation ? coordinatorSignal(progress.escalation)
+    : matchJudgement(await judgeTwoRedVerifies(port, common, issue), { yes: () => redSignal, no: () => null,
+      unreadable: failure => { notices.push({ kind: 'told', issue, notice: `#${issue}: ${describeReadFailure(failure)}; not escalated` }); return null } })
+  const target = await judgeTarget(port, issue, published)
+  if ('unknown' in target) {
+    const unjudged = await readSignal()
+    if (unjudged) notices.push({ kind: 'told', issue, notice: `#${issue} not escalated (${unjudged}): ${target.unknown}, so whether it runs below the escalation target is unknown` })
+    return notices
+  }
+  if (isTopLevel(progress, target)) {
+    // why: a request left on a unit already at the target would raise it again if it were later respawned lower.
+    const cleared = progress.escalation ? await clearEscalation(port, issue) : null
+    // why: a request left on the record would raise a later lower respawn, so a clear not proven reaches the coordinator; the next sweep clears it again.
+    if (cleared && !cleared.isOk) notices.push({ kind: 'told', issue, notice: `#${issue} is at the escalation target, but its escalation request could not be cleared `
+      + `(${cleared.error}); the next sweep tries again; check the escalation field of its spawn record` })
+    if (cleared?.isOk && cleared.value) notices.push({ kind: 'kept', issue, notice: `#${issue} is at the escalation target, and whether its escalation request was cleared `
+      + `is unknown (${cleared.value}); the next sweep clears it again if it remains; check the escalation field of its spawn record` })
+    return notices
+  }
+  const signal = await readSignal()
+  if (!signal) return notices
+  // why: without a host the unit is never seen idle, so a silent skip would leave a refused unit waiting on an attempt never made.
+  if (!await readUnitHost(port)) {
+    notices.push({ issue, notice: `#${issue} not escalated (${signal}): ${outsideHerdr}, so the mod cannot see whether its session is idle or `
+      + 'restart it. Run this coordinator inside herdr, or have the user resume that session on a stronger model.', kind: 'told' })
+    return notices
+  }
+  // read site: escalation.escalateIdleUnits.idle
+  const isIdle = matchJudgement(await judgeUnitSession(port, issue, idleWaitMs, 'idle'), { yes: () => true, no: () => false,
+    unreadable: failure => { notices.push({ kind: 'told', issue, notice: `${describeReadFailure(failure)}; not escalated` }); return false } })
+  if (!isIdle) return notices
+  const done = await escalateUnit(port, issue, signal, target.model, false)
+  if (!done.isOk) {
+    // why: a close that did not end changed the session, so only a plain refusal says the unit was not escalated.
+    const isChanged = isStopped(done) || 'isUnknown' in done
+    notices.push({ kind: isChanged ? 'kept' : 'told', issue, notice: isChanged ? describeOutcome(`#${issue}'s escalation`, done) : `#${issue} not escalated: ${done.error}` })
+    return notices
+  }
+  // why: a prompt's sweep and the tick's can both see the unit idle; the one that runs second finds it already raised, which is no failure.
+  if ('raised' in done.value) return notices
+  notices.push({ kind: isResumed(done.value) ? 'escalated' : 'kept', issue, notice: describeEscalation(issue, signal, done.value) })
+  return notices
+}
+
+/**
+ * Judges whether a unit waits for its coordinator's sweep to escalate it, by that sweep's own predicate short of idleness: a started unit
+ * with a coordinator request or its last two Verify runs red, below the escalation target the live coordinators covering it publish.
+ * @param port - The engine calls.
+ * @param common - The git common directory.
+ * @param issue - The unit's issue.
+ * @returns Yes when it waits; no when it has no signal, is at the target, or the target is unknown, since no sweep escalates it then;
+ * unreadable, naming the read, when its spawn record or its Verify runs cannot be read.
+ */
+export async function judgeAwaitingEscalation(port: EnginePort, common: string, issue: number): Promise<Judgement> {
+  const progress = await readSpawnRecord(port, common, issue)
+  // read site: escalation.judgeAwaitingEscalation
+  if (progress.kind === 'unreadable') return progress
+  if (progress.kind === 'absent' || !progress.value.isStarted) return { kind: 'no' }
+  const signal = progress.value.escalation ? { kind: 'yes' as const } : await judgeTwoRedVerifies(port, common, issue)
+  if (signal.kind !== 'yes') return signal
+  const target = await judgeTarget(port, issue, { kind: 'unchanged' })
+  return 'unknown' in target || isTopLevel(progress.value, target) ? { kind: 'no' } : { kind: 'yes' }
+}
+
+/**
+ * Runs the escalation sweep on the coordinator's tick, where no prompt carries its notices, and a success needs no word, since the unit's
+ * pane shows its restart. An outcome that changed something is kept on the unit's spawn record and sent to the coordinator's own mailbox
+ * once until another takes its place; one that changed nothing goes straight to that mailbox, told once per load, never kept on a record
+ * nor told to the user, since the record may be the very one that could not be read.
+ * @param port - The engine calls.
+ * @returns Once every notice was told or kept and every kept one sent, or left for the next tick.
  */
 export async function escalateIdleUnitsOnTick(port: EnginePort): Promise<void> {
-  const common = await readCommonDir(port)
-  if (!common) return
-  for (const { issue, notice } of (await escalateIdleUnits(port)).filter(each => !each.isOk)) await keepNotice(port, common, issue, notice)
+  const read = await readCommonDir(port)
+  // read site: escalation.escalateIdleUnitsOnTick
+  if (read.kind !== 'found') return
+  const common = read.value
+  const escalated = await escalateIdleUnits(port)
   const to = coordinatorAddress(await port.readSessionId())
-  for (const issue of (await readOwnScope(port))?.issues ?? []) await sendKeptNotice(port, common, issue, to)
+  for (const { issue, notice } of escalated.filter(each => each.kind === 'kept')) await keepNotice(port, common, issue, notice)
+  const told = new Map(escalated.filter(each => each.kind === 'told').map(each => [each.issue, each.notice]))
+  // why: a unit the sweep tells nothing about now read and ran cleanly, so a later recurrence of its notice is news again.
+  for (const issue of sessionMemory.escalationTold.keys()) if (!told.has(issue)) sessionMemory.escalationTold.delete(issue)
+  for (const [issue, notice] of told) await tellNotice(port, issue, notice, to)
+  const own = await readOwnScope(port)
+  for (const issue of [...own?.issues ?? [], ...own?.admitted ?? []]) await sendKeptNotice(port, common, issue, to)
+}
+
+/**
+ * Tells the coordinator's mailbox a sweep notice of an outcome that changed nothing, unless this load already told that text for the unit.
+ * @param port - The engine calls.
+ * @param issue - The issue.
+ * @param notice - The notice.
+ * @param to - The coordinator's address.
+ * @returns Once it is told, or its send left for the next tick.
+ */
+async function tellNotice(port: EnginePort, issue: number, notice: string, to: string): Promise<void> {
+  if (sessionMemory.escalationTold.get(issue) === notice) return
+  const sent = await sendMail(port, { kind: 'inform', author: 'mod', to, issue, body: notice })
+  logFailure(port, 'escalation notice', sent)
+  if (sent.isOk) sessionMemory.escalationTold.set(issue, notice)
 }
 
 /**
@@ -143,7 +264,7 @@ export async function escalateIdleUnitsOnTick(port: EnginePort): Promise<void> {
 async function keepNotice(port: EnginePort, common: string, issue: number, notice: string): Promise<void> {
   // why: the tick retries a failed escalation every period, so each failure is told once, until another takes its place.
   if (sessionMemory.escalationNotices.get(issue)?.notice === notice) return
-  const progress = await settle(readProgressFile(port, common, issue, true))
+  const progress = await settle(readProgressFile(port, common, issue))
   if (progress.isOk && (progress.value.escalationFailure === notice || progress.value.escalationUndelivered === notice)) {
     sessionMemory.escalationNotices.set(issue, { notice, isRecorded: true, isSent: progress.value.escalationFailure === notice, isWarned: false })
     return
@@ -163,8 +284,9 @@ async function keepNotice(port: EnginePort, common: string, issue: number, notic
 async function recordNotice(port: EnginePort, common: string, issue: number): Promise<void> {
   const kept = sessionMemory.escalationNotices.get(issue)
   if (!kept || kept.isRecorded || kept.isSent) return
-  const written = await withSpawnLock(port, async () => {
-    await writeProgress(port, common, issue, { ...await readProgressFile(port, common, issue, true), escalationUndelivered: kept.notice })
+  const written = await withSpawnLock(port, async (_common, _root, held) => {
+    // read site: escalation.recordNotice
+    await writeProgress(port, common, issue, { ...await readProgressFile(port, common, issue), escalationUndelivered: kept.notice }, held, `#${issue}'s escalation failure notice in its spawn record`)
     return succeed(undefined)
   })
   if (written.isOk) {
@@ -173,8 +295,10 @@ async function recordNotice(port: EnginePort, common: string, issue: number): Pr
   }
   logFailure(port, 'escalation failure notice record', written)
   if (kept.isWarned) return
-  const warned = await sendMail(port, { kind: 'inform', author: 'mod', to: userAddress, issue, body: `The coordinator could not record #${issue}'s `
-    + `escalation failure notice on its spawn record (${written.error}). It retries at each tick; until the notice is recorded or sent, it lives `
+  // why: a write whose rename went unanswered may have landed, so the user is told it is unknown, never that it could not be recorded.
+  const opening = 'isUnknown' in written ? `Whether the coordinator recorded #${issue}'s escalation failure notice on its spawn record ${progressPath(common, issue)} is unknown`
+    : `The coordinator could not record #${issue}'s escalation failure notice on its spawn record`
+  const warned = await sendMail(port, { kind: 'inform', author: 'mod', to: userAddress, issue, body: `${opening} (${written.error}). It retries at each tick; until the notice is recorded or sent, it lives `
     + `only in this session's memory and is lost if the session ends. Check ${progressPath(common, issue)}. The notice: ${kept.notice}` })
   logFailure(port, 'escalation failure notice warning', warned)
   if (warned.isOk) sessionMemory.escalationNotices.set(issue, { ...kept, isWarned: true })
@@ -191,7 +315,7 @@ async function recordNotice(port: EnginePort, common: string, issue: number): Pr
  */
 async function sendKeptNotice(port: EnginePort, common: string, issue: number, to: string): Promise<void> {
   await recordNotice(port, common, issue)
-  const progress = await settle(readProgressFile(port, common, issue, true))
+  const progress = await settle(readProgressFile(port, common, issue))
   const remembered = sessionMemory.escalationNotices.get(issue)
   const notice = (progress.isOk ? progress.value.escalationUndelivered : undefined) ?? (remembered && !remembered.isSent ? remembered.notice : undefined)
   if (!notice) return
@@ -201,45 +325,120 @@ async function sendKeptNotice(port: EnginePort, common: string, issue: number, t
     if (!sent.isOk) return
     sessionMemory.escalationNotices.set(issue, { notice, isRecorded: true, isWarned: false, ...remembered?.notice === notice ? remembered : {}, isSent: true })
   }
-  const cleared = await withSpawnLock(port, async () => {
-    const { escalationUndelivered, ...rest } = await readProgressFile(port, common, issue, true)
+  const cleared = await withSpawnLock(port, async (_common, _root, held) => {
+    // read site: escalation.sendKeptNotice
+    const { escalationUndelivered, ...rest } = await readProgressFile(port, common, issue)
     // why: a later notice kept while this one was sent stays for its own send.
     const later = escalationUndelivered && escalationUndelivered !== notice ? { escalationUndelivered } : {}
-    await writeProgress(port, common, issue, { ...rest, ...later, escalationFailure: notice })
+    await writeProgress(port, common, issue, { ...rest, ...later, escalationFailure: notice }, held, `#${issue}'s told escalation failure notice in its spawn record`)
     return succeed(undefined)
   })
+  // why: an unanswered clear may have landed; memory keeps the notice told, so it is never sent again, and the next tick clears it again.
   logFailure(port, 'escalation failure notice record', cleared)
 }
 
 /**
- * Raises a unit to the user's default model with effort high, now when it is idle, else once it is.
+ * Raises a unit to the escalation target, now when it is idle, else once it is; the target is published in this coordinator's scope
+ * first, so the unit judges against it too.
  * @param port - The engine calls.
  * @param issue - The issue number.
  * @param reason - Why the coordinator raises the unit.
  * @returns The escalation, the recorded request, or the refusal.
  */
 export async function escalateOrRequest(port: EnginePort, issue: number, reason: string): Promise<Result<string>> {
-  const progress = await readSpawnProgress(port, issue)
-  if (!progress?.isStarted) return fail(`#${issue} has no unit spawn started`)
-  if (isTopLevel(progress)) return fail(alreadyRaised(issue))
-  const signal = coordinatorSignal(reason)
-  if (!await isUnitIdle(port, issue, busyWaitMs)) {
-    const requested = await requestEscalation(port, issue, reason)
-    if (!requested.isOk) return fail(`#${issue}'s unit works, and its escalation request was not recorded: ${requested.error}; nothing was changed, so run escalate_unit again`)
-    if (requested.value.kind === 'raised') return fail(alreadyRaised(issue))
-    if (requested.value.kind === 'gone') {
-      return fail(`#${issue} has no unit spawn started any more: its spawn record was removed, or no longer names a started unit, since escalate_unit first `
-        + 'read it, so no escalation request was recorded; check it with plan')
-    }
-    if (requested.value.kind === 'unknown') {
-      return unknown(`#${issue}'s unit works, and whether its escalation request was recorded is unknown: its write was not answered (${requested.value.error})`,
-        'the escalation field of its spawn record, then run escalate_unit again if it is missing')
-    }
-    return succeed(`#${issue}'s unit works, so the escalation is recorded and applied once it is idle, at one of this session's next prompts.`)
+  const published = await publishTarget(port)
+  // why: the publication rewrote what every unit judges its escalation against, so what follows it is never a refusal that changed nothing.
+  const judged = await settle(escalatePublished(port, issue, reason, published))
+  return mergePublication(judged.isOk ? judged.value : fail(judged.error), published)
+}
+
+/**
+ * Words an escalate_unit outcome with its publication of the escalation target: an outcome that stopped or did not finish keeps its kind
+ * and names the publication; a refusal after a written publication stops, and after an unknown one did not finish; an unchanged or
+ * unwritten publication leaves the outcome as it is.
+ * @param outcome - What the escalation did.
+ * @param published - What its publication did.
+ * @returns The outcome.
+ */
+function mergePublication(outcome: Result<string>, published: Publication): Result<string> {
+  if (outcome.isOk || published.kind === 'unchanged' || published.kind === 'not written') return outcome
+  const scope = `this coordinator's delegation scope ${published.path ?? ''}`.trimEnd()
+  if (published.kind === 'written') {
+    const clause = `before that, escalate_unit published the escalation target ${published.target} in ${scope}`
+    if (isUnfinished(outcome)) return unknown(`${outcome.error}; ${clause}`, outcome.check)
+    return stop(`${outcome.error}; ${clause}`)
   }
-  const done = await escalateUnit(port, issue, signal)
+  const clause = `whether escalate_unit published the escalation target${published.target ? ` ${published.target}` : ''} in ${scope} is unknown (${published.error})`
+  if (isUnfinished(outcome)) return unknown(`${outcome.error}; ${clause}`, `${outcome.check}, and ${published.path ?? 'its delegation scope file'}`)
+  if (isStopped(outcome)) return stop(`${outcome.error}; ${clause}; check ${published.path ?? 'its delegation scope file'}`)
+  return unknown(`${outcome.error}; ${clause}`, published.path ?? 'its delegation scope file')
+}
+
+/**
+ * Raises a unit to the escalation target once its publication was tried.
+ * @param port - The engine calls.
+ * @param issue - The issue number.
+ * @param reason - Why the coordinator raises the unit.
+ * @param published - What the publication did.
+ * @returns The escalation, the recorded request, or the refusal.
+ */
+async function escalatePublished(port: EnginePort, issue: number, reason: string, published: Publication): Promise<Result<string>> {
+  const common = await readRecordsCommonDir(port)
+  // read site: escalation.escalateOrRequest
+  const read = matchRead<Progress, Result<Progress>>(common.kind === 'unreadable' ? common : await readSpawnRecord(port, common.value, issue), { found: succeed,
+    absent: () => fail(`#${issue} has no unit spawn started`), unreadable: failure => fail(`${describeReadFailure(failure)}; nothing escalated`) })
+  if (!read.isOk) return read
+  const progress = read.value
+  // why: only a fast refusal; the locked reads of escalateUnit and requestEscalation are what keep a marked unit unescalated.
+  if (progress.retiring && common.kind === 'found') return fail(`${await describeUnfinished(port, common.value, issue, progress)}\nNothing was escalated.`)
+  if (!progress.isStarted) return fail(`#${issue} has no unit spawn started`)
+  const target = await judgeTarget(port, issue, published)
+  if ('unknown' in target) return fail(`${target.unknown}, so whether #${issue} is below the escalation target is unknown; nothing escalated`)
+  if (isTopLevel(progress, target)) return fail(alreadyRaised(issue, progress))
+  const signal = coordinatorSignal(reason)
+  // read site: escalation.escalateOrRequest.idle
+  // why: only a session that works gets a request; an idle one or none goes to escalateUnit, whose locked read refuses a session that does not run.
+  return matchJudgement<Promise<Result<string>>>(await judgeUnitSession(port, issue, busyWaitMs, 'working'), {
+    yes: () => requestWhileWorking(port, issue, reason, target.model), no: () => escalateNow(port, issue, signal, target.model),
+    unreadable: failure => Promise.resolve(fail(`${describeReadFailure(failure)}; nothing escalated`)) })
+}
+
+/**
+ * Records the escalation request of a unit that works, for the sweep to apply once it is idle.
+ * @param port - The engine calls.
+ * @param issue - The issue number.
+ * @param reason - Why the coordinator raises the unit.
+ * @param target - The escalation target's model.
+ * @returns The recorded request, or why it was not or may not be recorded.
+ */
+async function requestWhileWorking(port: EnginePort, issue: number, reason: string, target: string): Promise<Result<string>> {
+  const requested = await requestEscalation(port, issue, reason, target)
+  if (!requested.isOk) return fail(`#${issue}'s unit works, and its escalation request was not recorded: ${requested.error}; nothing was changed, so run escalate_unit again`)
+  if (requested.value.kind === 'retiring') return fail(requested.value.text)
+  if (requested.value.kind === 'raised') return fail(alreadyRaised(issue, requested.value.level))
+  if (requested.value.kind === 'gone') {
+    return fail(`#${issue} has no unit spawn started any more: its spawn record was removed, or no longer names a started unit, since escalate_unit first `
+      + 'read it, so no escalation request was recorded; check it with plan')
+  }
+  if (requested.value.kind === 'unknown') {
+    return unknown(`#${issue}'s unit works, and whether its escalation request was recorded is unknown: its write was not answered (${requested.value.error})`,
+      'the escalation field of its spawn record, then run escalate_unit again if it is missing')
+  }
+  return succeed(`#${issue}'s unit works, so the escalation is recorded and applied once it is idle, at one of this session's next prompts.`)
+}
+
+/**
+ * Raises a unit that does not work now.
+ * @param port - The engine calls.
+ * @param issue - The issue number.
+ * @param signal - What triggered the escalation.
+ * @param target - The escalation target's model.
+ * @returns The escalation, a stop or an unfinished resume, or the refusal.
+ */
+async function escalateNow(port: EnginePort, issue: number, signal: string, target: string): Promise<Result<string>> {
+  const done = await escalateUnit(port, issue, signal, target, true)
   if (!done.isOk) return done
-  if (!done.value) return fail(alreadyRaised(issue))
+  if ('raised' in done.value) return fail(alreadyRaised(issue, done.value.raised))
   // why: a resume whose outcome is not established did not finish, with its check, which the answer then names once; any other incomplete resume stopped part-way, never refused.
   const check = readCheck(done.value.resumed)
   const notice = describeEscalation(issue, signal, done.value, !!check)
@@ -254,14 +453,18 @@ export async function escalateOrRequest(port: EnginePort, issue: number, reason:
  * @param port - The engine calls.
  * @param issue - The issue.
  * @param reason - Why the coordinator raises the unit.
- * @returns Written; gone when the record no longer holds a started unit; raised when it is already at the top level, which the sweep would
- * clear unapplied; unknown when the rename went unanswered; a failure when the lock, the read or the write failed before the record was replaced.
+ * @param target - The escalation target's model.
+ * @returns Written; retiring, with the retirement text, when a retirement marks the unit; gone when the record no longer holds a started
+ * unit; raised, with its level, when it is already at the target, which the sweep would clear unapplied; unknown when the rename went
+ * unanswered; a failure when the lock, the read or the write failed before the record was replaced.
  */
-function requestEscalation(port: EnginePort, issue: number, reason: string): Promise<Result<FencedWrite | { kind: 'gone' | 'raised' }>> {
-  return withSpawnLock(port, async (common, _root, lock): Promise<Result<FencedWrite | { kind: 'gone' | 'raised' }>> => {
-    const progress = await readProgressFile(port, common, issue, true)
+function requestEscalation(port: EnginePort, issue: number, reason: string, target: string): Promise<Result<FencedWrite | Unrequested>> {
+  return withSpawnLock(port, async (common, _root, lock): Promise<Result<FencedWrite | Unrequested>> => {
+    // read site: escalation.requestEscalation
+    const progress = await readProgressFile(port, common, issue)
+    if (progress.retiring) return succeed({ kind: 'retiring', text: `${await describeUnfinished(port, common, issue, progress)}\nNothing was escalated.` })
     if (!progress.isStarted) return succeed({ kind: 'gone' })
-    if (isTopLevel(progress)) return succeed({ kind: 'raised' })
+    if (isTopLevel(progress, { model: target })) return succeed({ kind: 'raised', level: progress })
     return judgeFencedWrite(writeProgress(port, common, issue, { ...progress, escalation: reason }, lock))
   })
 }
@@ -276,7 +479,8 @@ function requestEscalation(port: EnginePort, issue: number, reason: string): Pro
  */
 async function clearEscalation(port: EnginePort, issue: number): Promise<Result<string | null>> {
   const cleared = await withSpawnLock(port, async (common, _root, lock): Promise<Result<FencedWrite>> => {
-    const { escalation, ...rest } = await readProgressFile(port, common, issue, true)
+    // read site: escalation.clearEscalation
+    const { escalation, ...rest } = await readProgressFile(port, common, issue)
     return escalation ? judgeFencedWrite(writeProgress(port, common, issue, rest, lock)) : succeed({ kind: 'written' })
   })
   return cleared.isOk ? succeed(cleared.value.kind === 'unknown' ? cleared.value.error : null) : fail(cleared.error)
@@ -305,56 +509,77 @@ function coordinatorSignal(reason: string): string {
 }
 
 /**
- * Words the refusal of an escalation whose unit already runs at the top level.
+ * Words the refusal of an escalation whose unit already runs at the target.
  * @param issue - The issue.
+ * @param level - The unit's recorded level.
  * @returns The refusal.
  */
-function alreadyRaised(issue: number): string {
-  return `#${issue} already runs on the user's default model and effort, so it is not escalated`
+function alreadyRaised(issue: number, level: UnitLevel): string {
+  return `#${issue}'s recorded level (${describeLevel(level)}) is already the escalation target, which every start of it passes, so it is not escalated`
+}
+
+/**
+ * Words an escalation target's model.
+ * @param model - The model, `default` for the account's default.
+ * @returns Such as `model opus` or `the account's default model`.
+ */
+function describeTarget(model: string): string {
+  return model === 'default' ? 'the account\'s default model' : `model ${model}`
+}
+
+/**
+ * Publishes this coordinator's escalation target in its scope through the given outcome, then reads the target an issue's unit is
+ * judged against: the one every live coordinator covering it published.
+ * @param port - The engine calls.
+ * @param issue - The issue.
+ * @param published - Whether the publication landed, or why not.
+ * @returns The target's model, or why it is unknown: a failed publication, a failed read, a conflict, or no live covering coordinator.
+ */
+async function judgeTarget(port: EnginePort, issue: number, published: Publication): Promise<EscalationTarget> {
+  if (published.kind === 'not written') return { unknown: `the escalation target could not be published in this coordinator's delegation scope (${published.error})` }
+  if (published.kind === 'unknown') return { unknown: `whether the escalation target was published in this coordinator's delegation scope is unknown (${published.error})` }
+  const escalator = await judgeEscalator(port, issue)
+  if (escalator.liveness === 'live') return escalator.target
+  return { unknown: escalator.liveness === 'unknown' ? escalator.why : `no live coordinator's delegation scope covers #${issue}` }
 }
 
 /**
  * Words the notice of an escalation.
  * @param issue - The issue.
  * @param signal - What triggered it.
- * @param escalated - The escalation: the model its resume passed, null for the account's default, whether it closed the session, and how the resume ended.
+ * @param escalated - The escalation: the level it recorded, how the resume ended and the session seen then.
  * @param isCheckNamed - Whether the answer around the notice names a resume's check already, as escalate_unit's did-not-finish answer does.
- * @returns The notice, which says whether the unit resumed and whether a message told it of the escalation.
+ * @returns The notice, which says whether the unit resumed, what a later spawn does, and whether a message told it of the escalation.
  */
 function describeEscalation(issue: number, signal: string, escalated: Escalation, isCheckNamed = false): string {
-  const { model, isClosed, isLevelRecorded, resumed, seen } = escalated
-  const level = `${model ? `model ${model}` : 'the account\'s default model'} with effort high`
+  const { level, isLevelRecorded, resumed, seen } = escalated
+  // why: the notice names the signal already, which the level's reason repeats.
+  const { reason, ...bare } = level
+  const words = describeLevel(bare)
   if (!resumed.isOk && !isLevelRecorded) {
-    return `#${issue}'s ${isClosed ? 'session was closed for its escalation' : 'escalation found no session running'} (${signal}), but its new level could not be recorded: `
+    return `#${issue}'s session was closed for its escalation (${signal}), but its new level could not be recorded: `
       + `${resumed.error}. \`spawn ${issue}\` resumes it on its old level; run escalate_unit for #${issue} again to raise it.`
   }
   // why: a resume that stopped only on an unread mailbox, its session seen running, resumed; any other failure, an unresolved start included, did not.
-  const shown = resumed.isOk ? resumed.value : 'spawned' in resumed && seen.kind === 'runs' ? resumed.spawned : null
+  const shown = resumed.isOk ? resumed.value : 'spawned' in resumed && (seen.kind === 'runs' || seen.kind === 'unproven') ? resumed.spawned : null
   if (!shown) {
     const failure = resumed.isOk ? '' : resumed.error
     const check = readCheck(resumed)
-    return check ? `#${issue}'s escalation to ${level} was recorded (${signal}), but its resume did not finish, and its session ${describeSeen(seen)}: ${failure}. `
-      + `${isCheckNamed ? 'Then' : `Check ${check}, then`} run \`spawn ${issue}\` to resume it.`
-      : `#${issue}'s escalation to ${level} was recorded (${signal}), but its session ${describeSeen(seen)}: ${failure}. Run \`spawn ${issue}\` to resume it.`
+    const head = `#${issue}'s escalation to ${words} was recorded (${signal}), but`
+    const first = check && !isCheckNamed ? `Check ${check} first; then ` : ''
+    const reuses = `Check unit_read ${issue}; \`spawn ${issue}\` reuses the live session and does not restart it.`
+    if (seen.kind === 'unproven') return `${head} its resume attempted --model ${level.model}; a session is seen running, but its start is unproven: ${failure}. ${reuses}`
+    if (seen.kind === 'runs') return `${head} its resume started a session with --model ${level.model}, but the start did not finish: ${failure}. ${reuses}`
+    if (seen.kind === 'unknown') {
+      return `${head} whether a session runs is unknown (${describeReadFailure(seen.failure)}): ${failure}. ${first}Check unit_read ${issue}: if none runs, `
+        + `\`spawn ${issue}\` restarts it on ${words}; if one runs, \`spawn ${issue}\` reuses it and does not restart it.`
+    }
+    return `${head} its session ${seen.kind === 'closed' ? 'was closed' : 'is not running'}: ${failure}. ${first}\`spawn ${issue}\` restarts it on ${words}.`
   }
-  const { disposition, unprovenStart } = shown
-  // why: only the resume inform names the new level; a start assignment carries the issue's work, not the escalation.
-  const mail = disposition.kind === 'sent' && disposition.message.kind === 'inform' ? `, and its ${describeMessage(disposition.message)} told it so`
-    : disposition.kind === 'sent' ? `; its ${describeMessage(disposition.message)} was sent, which does not name the escalation`
-    : disposition.kind === 'unknown' ? `${unprovenStart ? ';' : ', but'} ${disposition.detail}` : `; ${describeUnsent(disposition)}`
-  // why: a host start that failed with nothing after it proving the session runs leaves the resume unproven, so it is not said to have resumed.
-  const started = unprovenStart ? `Its resume on ${level} may not run (the host's start said: ${unprovenStart})` : `It resumed on ${level}`
-  return `#${issue} escalated: ${signal}. ${started}${mail}.`
-}
-
-/**
- * Words the session an escalation's failed resume left, as the mod saw it.
- * @param seen - What was seen.
- * @returns The predicate, such as `was closed`.
- */
-function describeSeen(seen: SessionSeen): string {
-  if (seen.kind === 'unknown') return `is in a state that could not be read (${seen.reason})`
-  return seen.kind === 'closed' ? 'was closed' : seen.kind === 'runs' ? 'runs' : 'is not running'
+  const { disposition } = shown
+  // why: no start message names the level, since a later resume may reuse it unread, so the notice never says the unit was told.
+  const mail = disposition.kind === 'sent' ? `; its ${describeMessage(disposition.message)} was sent, which does not name the escalation` : `; ${describeUnsent(disposition)}`
+  return `#${issue} escalated: ${signal}. It resumed on ${words}${mail}.`
 }
 
 /**
@@ -372,19 +597,24 @@ function readCheck(resumed: Escalation['resumed']): string | null {
  * @returns Whether the resume completed, proved its session runs and knows its mailbox state.
  */
 function isResumed(escalated: Escalation): boolean {
-  return escalated.resumed.isOk && escalated.resumed.value.disposition.kind !== 'unknown' && !escalated.resumed.value.unprovenStart
+  return escalated.resumed.isOk
 }
 
 /**
- * Tells whether an issue's unit ran its own Verify red twice in a row since its last pass.
+ * Judges whether an issue's unit ran its own Verify red twice in a row since its last pass.
  * @param port - The engine calls.
+ * @param common - The git common directory.
  * @param issue - The issue.
- * @returns Whether it did; false without a declared unit.
+ * @returns Yes when it did; no without a declared unit; unreadable, naming the read, when its spawn record, session record or unit entries could not be read.
  */
-async function hasTwoRedVerifies(port: EnginePort, issue: number): Promise<boolean> {
-  const identity = (await readSessionMirrors(port)).map(mirror => mirror.session.unit).find(unit => unit?.issues.includes(issue))
-  if (!identity) return false
-  return isRed(await readUnit(port, identity))
+async function judgeTwoRedVerifies(port: EnginePort, common: string, issue: number): Promise<Judgement> {
+  const read = await settle((async () => {
+    const resolved = await readUnitSession(port, issue)
+    return resolved.isOk && isRed(await readUnit(port, resolved.value.unit))
+  })())
+  if (read.isOk) return { kind: read.value ? 'yes' : 'no' }
+  return { kind: 'unreadable', failure: { what: `#${issue}'s Verify evidence`, error: read.error,
+    check: `its spawn record ${progressPath(common, issue)} and the session record it names` } }
 }
 
 /**

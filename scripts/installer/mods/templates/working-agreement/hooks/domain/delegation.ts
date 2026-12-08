@@ -1,12 +1,18 @@
-import type { DelegationScope } from '../../types'
+import type { DelegationScope, EscalationTarget } from '../../types'
 
 import { hasOnlyKeys, isNonEmptyString, isRecord, isSafeInteger } from '../lib/guards'
+import { matchJudgement } from '../lib/read'
+import type { Judgement, ReadFailure } from '../lib/read'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import { appendInstructions, formatIssueReferences, modToolPrefix } from './messages'
 import { parseHost } from './process-host'
+import { describeReadFailure } from './read-direction'
 
 export type { DelegationScope } from '../../types'
+
+/** A scope's ruleset keys: none when signed commits are required, `isPushUnguarded` without such a ruleset, or the failed read. */
+type PushRuleset = Pick<DelegationScope, 'isPushUnguarded' | 'pushRulesetFailure'>
 
 /**
  * What `/flow delegate` asks: revoke the scope, or add the named issues (none names the issues the coordinator creates),
@@ -22,19 +28,20 @@ export type DelegationLookup = { kind: 'scope'; scope: DelegationScope }
   | { kind: 'other-session'; issue: number; path: string; recorded: string; current: string }
   | { kind: 'no-record'; issues: number[]; paths: string[] }
   | { kind: 'no-scope'; issues: number[] }
-  | { kind: 'unreadable'; error: string; path: string }
+  | { kind: 'unreadable'; failure: ReadFailure }
 
 /**
  * What a handoff's rebind established for one of the unit's issues: its record now names the new session; it names neither session
  * or does not exist, so it was left alone; it named the previous session and was not changed; or whether it names the new one is unknown.
  */
-export type IssueRebind = { issue: number; path: string } & ({ kind: 'rebound' } | { kind: 'unrelated' | 'unchanged'; reason: string } | { kind: 'unknown'; error: string })
+export type IssueRebind = { issue: number; path: string } & ({ kind: 'rebound' } | { kind: 'unrelated' | 'unchanged'; reason: string } | { kind: 'unknown'; failure: ReadFailure }
+  | { kind: 'retiring'; stamp: string })
 
 /**
  * What a handoff's rebind established: no record named the previous session and no scope covers the unit; or each issue's outcome, with
  * the scope read's failure when no record named the previous session and whether a scope covers the unit could not be told.
  */
-export type RebindOutcome = { kind: 'undelegated' } | { kind: 'checked'; issues: IssueRebind[]; scopeError?: string }
+export type RebindOutcome = { kind: 'undelegated' } | { kind: 'checked'; issues: IssueRebind[]; scopeError?: ReadFailure }
 
 /** The mod tool that proposes `/flow delegate` in the prompt box. */
 export const suggestDelegateTool = `${modToolPrefix}suggest_delegate`
@@ -51,15 +58,32 @@ const userOnlyTriage = ['ready-for-human', 'wontfix']
 export function parseScope(value: unknown): DelegationScope | null {
   if (!isRecord(value)) return null
   const host = value.host === undefined ? undefined : parseHost(value.host)
-  return hasOnlyKeys(value, ['v', 'sessionId', 'issues', 'coversCreated', 'isPushUnguarded', 'triage', 'instructions', 'paneId', 'host']) && value.v === 1 && isNonEmptyString(value.sessionId)
+  const target = value.target === undefined ? undefined : parseTarget(value.target)
+  return hasOnlyKeys(value, ['v', 'sessionId', 'issues', 'coversCreated', 'isPushUnguarded', 'pushRulesetFailure', 'triage', 'instructions', 'paneId', 'host', 'target', 'admitted'])
+    && value.v === 1 && isNonEmptyString(value.sessionId)
     && Array.isArray(value.issues) && value.issues.every(issue => isSafeInteger(issue) && issue > 0) && typeof value.coversCreated === 'boolean'
     && (value.isPushUnguarded === undefined || value.isPushUnguarded === true)
+    && (value.pushRulesetFailure === undefined || isNonEmptyString(value.pushRulesetFailure) && value.isPushUnguarded === undefined)
     && (value.triage === undefined || Array.isArray(value.triage) && value.triage.length > 0 && value.triage.every(issue => isSafeInteger(issue) && issue > 0))
     && (value.instructions === undefined || Array.isArray(value.instructions) && value.instructions.length > 0 && value.instructions.every(isNonEmptyString))
-    && (value.paneId === undefined || isNonEmptyString(value.paneId)) && host !== null
+    && (value.admitted === undefined || Array.isArray(value.admitted) && value.admitted.length > 0 && value.admitted.every(issue => isSafeInteger(issue) && issue > 0))
+    && (value.paneId === undefined || isNonEmptyString(value.paneId)) && host !== null && target !== null
     ? { v: 1, sessionId: value.sessionId, issues: value.issues as number[], coversCreated: value.coversCreated, ...(value.isPushUnguarded ? { isPushUnguarded: true as const } : {}),
+      ...(isNonEmptyString(value.pushRulesetFailure) ? { pushRulesetFailure: value.pushRulesetFailure } : {}),
       ...(value.triage ? { triage: value.triage as number[] } : {}), ...(value.instructions ? { instructions: value.instructions as string[] } : {}),
-      ...(value.paneId ? { paneId: value.paneId } : {}), ...(host ? { host } : {}) } : null
+      ...(value.paneId ? { paneId: value.paneId } : {}), ...(host ? { host } : {}), ...(target ? { target } : {}),
+      ...(value.admitted ? { admitted: value.admitted as number[] } : {}) } : null
+}
+
+/**
+ * Validates a scope's escalation target: exactly a model or exactly the read's failure.
+ * @param value - The decoded JSON.
+ * @returns The target, or null.
+ */
+function parseTarget(value: unknown): EscalationTarget | null {
+  if (!isRecord(value)) return null
+  if (hasOnlyKeys(value, ['model']) && isNonEmptyString(value.model)) return { model: value.model }
+  return hasOnlyKeys(value, ['unknown']) && isNonEmptyString(value.unknown) ? { unknown: value.unknown } : null
 }
 
 /**
@@ -76,23 +100,53 @@ export function parseDelegateRequest(text: string): Result<DelegateRequest> {
 }
 
 /**
+ * Records what the push guard read established in a scope's keys: nothing when a ruleset requires signed commits.
+ * @param guard - Whether a ruleset requires signed commits, or the read that failed.
+ * @returns The scope's ruleset keys.
+ */
+export function recordPushGuard(guard: Judgement): PushRuleset {
+  return matchJudgement<PushRuleset>(guard, { yes: () => ({}), no: () => ({ isPushUnguarded: true }), unreadable: failure => ({ pushRulesetFailure: describeReadFailure(failure) }) })
+}
+
+/**
+ * Keeps a scope's own ruleset answer, in whichever of its three states it is.
+ * @param scope - The scope, or null before the first `/flow delegate`.
+ * @returns The scope's ruleset keys.
+ */
+function keepPushRuleset(scope: DelegationScope | null): PushRuleset {
+  return { ...scope?.isPushUnguarded ? { isPushUnguarded: true as const } : {}, ...scope?.pushRulesetFailure ? { pushRulesetFailure: scope.pushRulesetFailure } : {} }
+}
+
+/**
+ * Words a scope's ruleset answer where it is not the safe one.
+ * @param scope - The scope.
+ * @returns `no signed-commit ruleset`, `signed-commit ruleset unknown: <reason>`, or empty when signed commits are required.
+ */
+export function describePushRuleset(scope: DelegationScope): string {
+  return scope.pushRulesetFailure ? `signed-commit ruleset unknown: ${scope.pushRulesetFailure}` : scope.isPushUnguarded ? 'no signed-commit ruleset' : ''
+}
+
+/**
  * Widens a scope by a request; a request without numbers makes it cover the issues the coordinator creates from then on.
  * @param scope - The current scope, or null before the first `/flow delegate`.
  * @param sessionId - The coordinator session.
  * @param issues - The issues to add.
- * @param isPushUnguarded - Whether no ruleset requires signed commits; the scope's own answer when omitted.
+ * @param ruleset - Whether a ruleset requires signed commits, as the scope records it; the scope's own answer when omitted.
  * @param isTriage - Whether the issues' triage is handed over too.
  * @param instructions - The user's free text, recorded after the scope's earlier ones; empty records none.
  * @param paneId - The coordinator's herdr pane; the scope's own when omitted.
  * @returns The widened scope.
  */
-export function widenScope(scope: DelegationScope | null, sessionId: string, issues: number[], isPushUnguarded = scope?.isPushUnguarded ?? false, isTriage = false,
+export function widenScope(scope: DelegationScope | null, sessionId: string, issues: number[], ruleset = keepPushRuleset(scope), isTriage = false,
   instructions = '', paneId = scope?.paneId): DelegationScope {
   const triage = mergeIssues(scope?.triage ?? [], isTriage ? issues : [])
   const recorded = [...scope?.instructions ?? [], ...instructions ? [instructions] : []]
+  // why: an issue the user now delegates itself is in the scope by its own number, so it leaves the admitted ones.
+  const admitted = (scope?.admitted ?? []).filter(issue => !issues.includes(issue))
   return { v: 1, sessionId, issues: mergeIssues(scope?.issues ?? [], issues), coversCreated: (scope?.coversCreated ?? false) || !issues.length,
-    ...isPushUnguarded ? { isPushUnguarded: true as const } : {}, ...triage.length ? { triage } : {}, ...recorded.length ? { instructions: recorded } : {},
-    ...paneId ? { paneId } : {}, ...scope?.host ? { host: scope.host } : {} }
+    ...ruleset, ...triage.length ? { triage } : {}, ...recorded.length ? { instructions: recorded } : {},
+    ...paneId ? { paneId } : {}, ...scope?.host ? { host: scope.host } : {}, ...scope?.target ? { target: scope.target } : {},
+    ...admitted.length ? { admitted } : {} }
 }
 
 /**
@@ -107,7 +161,8 @@ export function composeDelegatePrompt(issues: number[], instructions: string): s
     'and an issue another one blocks only once its blocker\'s unit has a commit, so its unit starts from that branch. Spawn refuses an issue that is not ready-for-agent: leave it until it is. ' +
     'Give each unit its rules in spawn\'s instructions, so its first turn starts with them: a unit_prompt sent after spawn waits behind that turn. ' +
     `Answer each unit's question through the delegated-decision path: post the decision on its issue with ${modToolPrefix}issue_comment ` +
-    `in a body whose first line is "## Delegated decision", then send the choice to the unit with ${modToolPrefix}send, an answer in reply to its question.`, instructions)
+    `in a body whose first line is "## Delegated decision" (a required decision the user reviews), then send the choice to the unit with ${modToolPrefix}send, an answer in reply to its question. ` +
+    'An approval, skip, follow-up or retirement goes through its own tool, which records its decision itself.', instructions)
 }
 
 /**
@@ -119,20 +174,52 @@ export function composeDelegatePrompt(issues: number[], instructions: string): s
 const mergeIssues = (kept: number[], added: number[]): number[] => [...new Set([...kept, ...added])].sort((a, b) => a - b)
 
 /**
- * Judges a triage label change by the coordinator or a delegated unit: `ready-for-human` and `wontfix` stay the user's,
+ * Judges a triage label change on an existing issue by the coordinator or a delegated unit: `ready-for-human` and `wontfix` stay the user's,
  * and `ready-for-agent` is set or removed only where the user handed the triage over.
- * @param from - The issue's triage label now, undefined for a new issue.
+ * @param from - The issue's triage label now, undefined for an issue that has none.
  * @param to - The triage label asked for.
- * @param isHandedOver - Whether the user handed this issue's triage over, or, for a new issue, any triage.
- * @returns The refusal, or undefined when the change is allowed.
+ * @param isHandedOver - Whether the user handed this issue's triage over.
+ * @returns The refusal, naming what it refuses, or undefined when the change is allowed.
  */
 export function judgeTriageChange(from: string | undefined, to: string, isHandedOver: boolean): string | undefined {
   if (from === to) return undefined
   const reserved = [from, to].find(label => label !== undefined && userOnlyTriage.includes(label))
-  if (reserved) return `${reserved} stays the user's to set or remove, even with triage handed over: propose it in a delegated decision and leave the issue as it is.`
-  const isAllowed = isHandedOver || (from === undefined ? to === 'needs-triage' : from !== 'ready-for-agent' && to !== 'ready-for-agent')
-  return isAllowed ? undefined : `triage stays the user's: without /flow delegate triage, ${from === undefined ? 'an issue is created as needs-triage' : 'only needs-info or needs-triage may be set'}.`
+  if (reserved) return refuseUserOnly(reserved)
+  if (isHandedOver || isTriageAllowedUnhanded(from, to)) return undefined
+  const refused = to === 'ready-for-agent' ? 'setting ready-for-agent stays the user\'s'
+    : from === 'ready-for-agent' ? 'removing ready-for-agent stays the user\'s' : 'an issue with no triage label takes needs-triage first'
+  return `triage stays the user's: ${refused}; the user may hand this issue's triage to the coordinator with /flow delegate triage. ` +
+    'Until then leave the triage as it is and propose the change: a coordinator in a delegated decision, a unit in a question to its coordinator.'
 }
+
+/**
+ * Judges the triage label a new issue is created with by the coordinator: `ready-for-human` and `wontfix` stay the user's,
+ * and anything but `needs-triage` needs triage handed over.
+ * @param to - The triage label asked for.
+ * @param isHandedOver - Whether the user handed any triage over.
+ * @returns The refusal, or undefined when the label is allowed.
+ */
+export function judgeTriageCreate(to: string, isHandedOver: boolean): string | undefined {
+  if (userOnlyTriage.includes(to)) return refuseUserOnly(to)
+  return isHandedOver || isTriageAllowedUnhanded(undefined, to) ? undefined : 'triage stays the user\'s: without /flow delegate triage, an issue is created as needs-triage.'
+}
+
+/**
+ * Refuses a `ready-for-human` or `wontfix` change, which stays the user's even with triage handed over.
+ * @param label - The reserved label.
+ * @returns The refusal.
+ */
+const refuseUserOnly = (label: string): string =>
+  `${label} stays the user's to set or remove, even with triage handed over: propose it in a delegated decision and leave the issue as it is.`
+
+/**
+ * Tells whether a triage change needs no hand-over: an unlabeled or new issue takes only `needs-triage`, and `ready-for-agent` is never set or removed.
+ * @param from - The issue's triage label now, undefined for none.
+ * @param to - The triage label asked for.
+ * @returns Whether the change is allowed without the hand-over.
+ */
+const isTriageAllowedUnhanded = (from: string | undefined, to: string): boolean =>
+  from === undefined ? to === 'needs-triage' : from !== 'ready-for-agent' && to !== 'ready-for-agent'
 
 /**
  * Tells whether a scope delegates a unit: every issue the unit resolves must be in it, so a unit with none is never delegated.
@@ -143,6 +230,21 @@ export function judgeTriageChange(from: string | undefined, to: string, isHanded
 export const coversIssues = (scope: DelegationScope, issues: number[]): boolean => issues.length > 0 && issues.every(issue => scope.issues.includes(issue))
 
 /**
+ * Tells whether a scope holds an issue or admitted it through an ancestor, which is what a judgement that never reads GitHub can know.
+ * @param scope - The scope.
+ * @param issue - The issue.
+ * @returns Whether the scope's issues or its admitted issues hold it.
+ */
+export const holdsIssue = (scope: DelegationScope, issue: number): boolean => scope.issues.includes(issue) || (scope.admitted ?? []).includes(issue)
+
+/**
+ * Lists the issues a scope holds: its own and those spawn admitted through an ancestor, ascending.
+ * @param scope - The scope.
+ * @returns The issues.
+ */
+export const listHeldIssues = (scope: DelegationScope): number[] => [...new Set([...scope.issues, ...scope.admitted ?? []])].sort((a, b) => a - b)
+
+/**
  * Names what a scope delegates, as the coordinator's pane and status show it.
  * @param scope - The scope.
  * @param isRulesetShown - Whether the missing ruleset is named too.
@@ -151,7 +253,7 @@ export const coversIssues = (scope: DelegationScope, issues: number[]): boolean 
 export function describeScope(scope: DelegationScope, isRulesetShown = true): string {
   const named = formatIssueReferences(scope.issues, ' ')
   const triage = scope.triage && formatIssueReferences(scope.triage, ' ')
-  return [named, scope.coversCreated ? 'issues it creates' : '', triage ? `triage ${triage}` : '', isRulesetShown && scope.isPushUnguarded ? 'no signed-commit ruleset' : ''].filter(Boolean).join(' · ')
+  return [named, scope.coversCreated ? 'issues it creates' : '', triage ? `triage ${triage}` : '', isRulesetShown ? describePushRuleset(scope) : ''].filter(Boolean).join(' · ')
 }
 
 /**
@@ -161,6 +263,15 @@ export function describeScope(scope: DelegationScope, isRulesetShown = true): st
  */
 export function describeEmptyScope(scope: DelegationScope | null | undefined): string {
   return scope?.coversCreated ? 'This coordinator delegates the issues it creates; none yet.' : 'This coordinator delegates no issue.'
+}
+
+/**
+ * Words a coordinator's own scope that cannot be read, as its Delegating row on the pane and in `/flow status`.
+ * @param failure - The failed read.
+ * @returns The row's text, which says the sweeps stop until the scope reads.
+ */
+export function describeUnreadableScope(failure: ReadFailure): string {
+  return `unreadable · ${describeReadFailure(failure)}; its units are not checked for stalls, escalated or closed until it reads`
 }
 
 /**
@@ -176,5 +287,5 @@ export function describeNoDelegation(lookup: Exclude<DelegationLookup, { kind: '
   if (lookup.kind === 'no-scope') {
     return `not delegated · no coordinator's scope covers ${formatIssueReferences(lookup.issues, ', ')}; check delegation/ under working-agreement in git rev-parse --git-common-dir`
   }
-  return `unknown · the delegation could not be read (${lookup.error}); check ${lookup.path}`
+  return `unreadable · ${describeReadFailure(lookup.failure)}`
 }

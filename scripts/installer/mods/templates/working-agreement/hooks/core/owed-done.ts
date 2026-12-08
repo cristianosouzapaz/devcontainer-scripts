@@ -1,4 +1,4 @@
-import { bodyLimit, clipText, unitAddress } from '../domain/mail'
+import { bodyLimit, clipText } from '../domain/mail'
 import type { Envelope } from '../domain/mail'
 import { deriveReplyId } from '../domain/mail-reply'
 import { markForAgent } from '../domain/messages'
@@ -9,15 +9,18 @@ import { fail, formatErrorLine, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
 import { hasMessage, readOwnAddresses, sendMail } from './mailbox'
-import { atomicReplace, readCommonDir, recordsPath } from './record-store'
+import { atomicReplace } from './record-store'
+import { readCommonDir, recordsPath } from './record-paths'
+import { describeReadFailure } from '../domain/read-direction'
 import { withRecordLock } from './session-memory'
 import { moduleState } from '../lib/module-state'
 
 /**
- * A step's done the mod owes, as `owed/<step id>.json` holds it; the sender is the unit's address for the issue. `attempts` counts the
- * failed resends, `error` keeps the last one, and `isTold` says whether a prompt already named it as stuck.
+ * A step's done the mod owes, as `owed/<step id>.json` holds it; `from` is the exact unit address the step reached, which owes it, so a
+ * later lifetime of the unit never sends it or counts it as its own. `attempts` counts the failed resends, `error` keeps the last one, and
+ * `isTold` says whether a prompt already named it as stuck.
  */
-interface OwedDone { step: string; replyId: string; to: string; issue: number; outcome: string; attempts: number; error: string; isTold: boolean }
+interface OwedDone { step: string; replyId: string; from: string; to: string; issue: number; outcome: string; attempts: number; error: string; isTold: boolean }
 
 /** An owed record as read from its file: the done, or why it cannot be read. */
 type OwedRead = { path: string; owed: OwedDone } | { path: string; error: string }
@@ -37,9 +40,9 @@ const outcomeChars = bodyLimit - 100
  */
 function parseOwedDone(value: unknown): OwedDone | null {
   if (!isRecord(value) || typeof value.issue !== 'number' || typeof value.attempts !== 'number' || typeof value.error !== 'string' || typeof value.isTold !== 'boolean') return null
-  const { step, replyId, to, outcome } = value
-  return isNonEmptyString(step) && isNonEmptyString(replyId) && isNonEmptyString(to) && isNonEmptyString(outcome)
-    ? { step, replyId, to, issue: value.issue, outcome, attempts: value.attempts, error: value.error, isTold: value.isTold } : null
+  const { step, replyId, from, to, outcome } = value
+  return isNonEmptyString(step) && isNonEmptyString(replyId) && isNonEmptyString(from) && isNonEmptyString(to) && isNonEmptyString(outcome)
+    ? { step, replyId, from, to, issue: value.issue, outcome, attempts: value.attempts, error: value.error, isTold: value.isTold } : null
 }
 
 /**
@@ -50,10 +53,11 @@ function parseOwedDone(value: unknown): OwedDone | null {
  */
 async function sendOwedDone(port: EnginePort, owed: OwedDone): Promise<Result<string>> {
   const sent = await sendMail(port, { kind: 'done', author: 'mod', to: owed.to, issue: owed.issue, body: markForAgent(owed.outcome),
-    reply: { inReplyTo: owed.step, id: owed.replyId, from: unitAddress(owed.issue) } }).catch((error: unknown) => fail(formatErrorLine(error)))
+    reply: { inReplyTo: owed.step, id: owed.replyId, from: owed.from } }).catch((error: unknown) => fail(formatErrorLine(error)))
   if (sent.isOk) return sent
-  const common = await readCommonDir(port)
-  return common && await hasMessage(port, common, owed.to, owed.replyId) ? succeed(owed.replyId) : sent
+  const read = await readCommonDir(port)
+  // read site: owed-done.sendOwedDone
+  return read.kind === 'found' && await hasMessage(port, read.value, owed.to, owed.replyId) ? succeed(owed.replyId) : sent
 }
 
 /**
@@ -74,16 +78,18 @@ const tellUser = (owed: OwedDone, why: string): string =>
  * @returns The sentence the model reads about the done.
  */
 export async function replyStepDone(port: EnginePort, envelope: Envelope, outcome: string): Promise<string> {
-  const owed: OwedDone = { step: envelope.id, replyId: deriveReplyId(envelope.id, unitAddress(envelope.issue)), to: envelope.from, issue: envelope.issue,
+  const owed: OwedDone = { step: envelope.id, replyId: deriveReplyId(envelope.id, envelope.to), from: envelope.to, to: envelope.from, issue: envelope.issue,
     outcome: clipText(outcome, outcomeChars), attempts: 0, error: '', isTold: false }
   const sent = await sendOwedDone(port, owed)
   if (sent.isOk) return 'The mod already replied done to the coordinator: send nothing about it.'
-  const common = await readCommonDir(port)
-  const kept = common ? await atomicReplace(port, recordsPath(common, bucket, `${owed.step}.json`), JSON.stringify({ ...owed, error: sent.error }))
-    .then(() => null, (error: unknown) => formatErrorLine(error)) : 'this session is not inside a git repository, which holds the records'
+  const read = await readCommonDir(port)
+  // read site: owed-done.replyStepDone
+  const kept = read.kind === 'found' ? await atomicReplace(port, recordsPath(read.value, bucket, `${owed.step}.json`), JSON.stringify({ ...owed, error: sent.error }))
+    .then(() => null, (error: unknown) => formatErrorLine(error))
+    : read.kind === 'absent' ? 'this session is not inside a git repository, which holds the records' : `${describeReadFailure(read.failure)}, so the done was not kept`
   if (kept === null) return `The mod tried to reply done to the coordinator, but the done was not sent (${sent.error}); this session's mod resends it at its next prompt; nothing to do.`
-  // why: inside a repository the step stays claimed and owed in cur/, so the next injection point closes it again from its decision's record.
-  if (common) return `The mod tried to reply done to the coordinator, but the done was not sent and cannot be kept for a resend; the step stays claimed, so this session's mod `
+  // why: inside a repository, even one whose common directory failed to read now, the step stays claimed and owed in cur/, so the next injection point closes it again from its decision's record.
+  if (read.kind !== 'absent') return `The mod tried to reply done to the coordinator, but the done was not sent and cannot be kept for a resend; the step stays claimed, so this session's mod `
     + `tries its done again at the next prompt, Stop or denied call. ${tellUser(owed, `${sent.error}; ${kept}`)}`
   return `The mod tried to reply done to the coordinator, but the done was not sent and cannot be kept for a resend, so the mod will not retry it. ${tellUser(owed, `${sent.error}; ${kept}`)}`
 }
@@ -92,10 +98,14 @@ export async function replyStepDone(port: EnginePort, envelope: Envelope, outcom
  * Names the steps whose done this session's mod keeps for a resend, which {@link resendOwedDones} sends rather than a recovery.
  * @param port - The engine calls.
  * @returns The step ids, none outside a repository.
+ * @throws When the git common directory cannot be read: which dones are kept is then unknown.
  */
 export async function listOwedSteps(port: EnginePort): Promise<string[]> {
-  const common = await readCommonDir(port)
-  if (!common) return []
+  const read = await readCommonDir(port)
+  // read site: owed-done.listOwedSteps
+  if (read.kind === 'unreadable') throw new Error(describeReadFailure(read.failure))
+  if (read.kind === 'absent') return []
+  const common = read.value
   // why: the bucket exists only once a done was kept.
   return (await port.files.list(recordsPath(common, bucket)).catch(() => [])).map(({ name }) => /^(.+)\.json$/.exec(name)?.[1] ?? '').filter(Boolean)
 }
@@ -118,15 +128,20 @@ async function readOwedRecord(port: EnginePort, path: string): Promise<OwedRead 
  * Reads the dones this session's mod owes, and every owed record that cannot be read, whose owner is unknown.
  * @param port - The engine calls.
  * @returns Each record this session owes and each unreadable one, or none outside a repository.
+ * @throws When the git common directory cannot be read: which dones are owed is then unknown.
  */
 async function readOwedDones(port: EnginePort): Promise<OwedRead[]> {
-  const common = await readCommonDir(port)
-  if (!common) return []
+  const commonRead = await readCommonDir(port)
+  // read site: owed-done.readOwedDones
+  if (commonRead.kind === 'unreadable') throw new Error(describeReadFailure(commonRead.failure))
+  if (commonRead.kind === 'absent') return []
+  const common = commonRead.value
   const own = await readOwnAddresses(port)
   // why: the bucket exists only once a done was owed, so a failed listing reads as empty.
   const names = (await port.files.list(recordsPath(common, bucket)).catch(() => [])).filter(({ name }) => name.endsWith('.json'))
   const reads = await Promise.all(names.map(({ name }) => readOwedRecord(port, recordsPath(common, bucket, name))))
-  return reads.filter((read): read is OwedRead => read !== null && ('error' in read || own.includes(unitAddress(read.owed.issue))))
+  // why: a record of an obsolete address is kept on disk, never sent from the successor nor counted as its own.
+  return reads.filter((read): read is OwedRead => read !== null && ('error' in read || own.includes(read.owed.from)))
 }
 
 /**

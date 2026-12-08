@@ -1,14 +1,11 @@
 import type { StepSkip } from '../../types'
 import type { Identity, UnitEntry } from '../../hooks/domain/records'
 import { buildParentGraph, buildParentPullRequest, coordinator } from './builders'
-import { buildScope, configBlob, declarationFile, delegatedFile, hashIdentity, records, scopeFile } from './world'
+import { buildScope, configBlob, declarationFile, delegatedFile, hashIdentity, markSpawned, records, scopeFile } from './world'
 import type { Checkout, Graph, Options, World } from './world'
 
 /** A gated checkout with two finished children, and the world options whose gate command fails on chosen trees. */
 export interface TwoChildren { live: Checkout; options: Options }
-
-/** A child unit cut from parent, as the declaration caches it. */
-export const childUnit: Options = { unit: { base: 'p0', baseBranch: 'parent' } }
 
 /** A Close out on issue 1 with Verify skipped, awaiting only its PR. */
 export const roundCloseOut: Options = {
@@ -17,6 +14,9 @@ export const roundCloseOut: Options = {
 
 /** The Verify config every commit of a gated checkout carries: one command, which every merged tree runs. */
 const gateConfig ='{"always":[["./check"]]}'
+
+/** The issue whose unit branch is `par` in a child's world, which GitHub answers as the child's native parent. */
+const parIssue = 60
 
 /** Approves the gated checkout's config, so merge_child's Verify runs its command. */
 export const gateOptions: Options = { verifyFile: gateConfig, approvedConfig: gateConfig }
@@ -29,27 +29,6 @@ export const tipB = `b1${'0'.repeat(38)}`
 
 /** The child tips the delegation workflow renames to full SHAs. */
 const fullTips: Record<string, string> = { a2: tipA, b1: tipB }
-
-/**
- * Builds the parallel workflow: main, a parent branch cut from it, the session's child with one slice commit, and a sibling.
- * @param refs - Refs that replace or add to the defaults.
- * @returns The history before the call.
- */
-const parallelGraph = (refs: Record<string, string>): Graph => ({
-  commits: { m0: { parents: [], files: {} }, p0: { parents: ['m0'], files: { p: '0' } }, c1: { parents: ['p0'], files: { p: '0', c: '1' } } },
-  refs: { main: 'm0', 'origin/main': 'm0', parent: 'p0', child: 'c1', sibling: 'p0', ...refs },
-})
-
-/**
- * Places the session's own worktree (`/repo`) on child, the main worktree on parent and the sibling in its own worktree.
- * @param worktrees - Worktrees that replace or add to the defaults.
- * @param refs - Refs that replace or add to the defaults.
- * @returns The checkout before the call.
- */
-export const parallelCheckout = (worktrees: Checkout['worktrees'] = {}, refs: Record<string, string> = {}): Checkout => ({
-  branch: 'child', graph: parallelGraph(refs),
-  worktrees: { '/repo': { branch: 'child' }, '/main': { branch: 'parent' }, '/sibling': { branch: 'sibling' }, ...worktrees },
-})
 
 /**
  * Adds a commit to a history and moves a branch onto it.
@@ -226,7 +205,8 @@ export async function seedUnit(world: World, sessionId: string, identity: Identi
 }
 
 /**
- * Seeds the child's and the parent's unit sessions, the coordinator's scope over the issues, and the child's delegated commits.
+ * Seeds the child's and the parent's unit sessions, their spawn records, the coordinator's scope over the issues, the child's delegated commits,
+ * and GitHub's answer that the child's issue 2 is a sub-issue of the parent's issue 1.
  * @param world - The world.
  * @param issues - The issues the scope delegates.
  */
@@ -236,6 +216,21 @@ export async function seedDelegatedChild(world: World, issues = [1, 2]): Promise
   await seedUnit(world, 'parent', { branch: 'par', issues: [1] }, { skips: coveredSkips() })
   world.files.set(scopeFile('sid'), buildScope('sid', issues))
   for (const sha of ['a1', tipA]) world.files.set(delegatedFile(sha), JSON.stringify({ v: 1, key: sha, sha, branch: 'a' }))
+  // why: a merge binds to the child's and its declared parent's unit lifetimes, which only a spawn records.
+  markSpawned(world, [2], 'child')
+  markSpawned(world, [1], 'parent')
+  world.nativeParents[2] = 1
+}
+
+/**
+ * Seeds the delegated child and its parent as the unit sessions spawn started for issues 2 and 1, as a coordinator reads them.
+ * @param world - The world.
+ * @param issues - The issues the scope delegates.
+ */
+export async function seedSpawnedChild(world: World, issues?: number[]): Promise<void> {
+  await seedDelegatedChild(world, issues)
+  markSpawned(world, [1], 'parent')
+  markSpawned(world, [2], 'child')
 }
 
 /**
@@ -256,11 +251,12 @@ export function coveredSkips(): StepSkip[] {
 
 /**
  * Builds the options of child `a`, cut from `par` in the reference workflow, past Commit: its base and base branch as the declaration
- * caches them, with Code and Verify skipped.
+ * caches them, with Code and Verify skipped; its issue is a sub-issue of the issue whose spawned unit holds `par`.
  * @returns The world options, fresh for each test.
  */
 export function parChild(): Options {
-  return { unit: { base: 'p1', baseBranch: 'par', skips: [{ step: 'code', reason: 'covered' }, { step: 'verify', reason: 'covered' }] } }
+  return { unit: { base: 'p1', baseBranch: 'par', skips: [{ step: 'code', reason: 'covered' }, { step: 'verify', reason: 'covered' }] },
+    parents: { 1: parIssue }, holders: { [parIssue]: 'par' } }
 }
 
 /**
@@ -283,4 +279,6 @@ export async function seedTwoChildren(world: World): Promise<void> {
   await seedDelegatedChild(world, [1, 2, 3])
   await seedUnit(world, 'child-b', { branch: 'b', issues: [3] }, { skips: coveredSkips(), base: 'p1', baseBranch: 'par' })
   world.files.set(delegatedFile(tipB), JSON.stringify({ v: 1, key: tipB, sha: tipB, branch: 'b' }))
+  markSpawned(world, [3], 'child-b')
+  world.nativeParents[3] = 1
 }

@@ -5,11 +5,11 @@ import { isUnitOnBase } from '../domain/step-states'
 import type { UnitSlice } from '../domain/step-states'
 import type { GitState } from '../lib/git'
 import type { ClosingPullRequest } from '../lib/github'
-import { fail, succeed, unwrapOr } from '../lib/result'
+import { fail, settle, succeed, unwrapOr } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
 import { composeCutCommand, readBranchChildren } from './integration'
-import { readBranchUnitsStrictly } from './record-store'
+import { readBranchUnits } from './branch-units'
 import { sameIdentity } from '../domain/records'
 import { readCandidates, readDeclaredConclusion } from './unit-github'
 
@@ -109,7 +109,7 @@ async function readParentUnits(port: EnginePort, parent: string, git: GitState):
  * @returns The unconcluded units, or the first read that failed, since a unit read as absent would be dropped.
  */
 async function readUnconcludedUnits(port: EnginePort, branch: string, git: GitState): Promise<Result<UnitEntry[]>> {
-  const units = await readBranchUnitsStrictly(port, branch)
+  const units: Result<UnitEntry[]> = await settle(readBranchUnits(port, branch))
   if (!units.isOk) return units
   const candidates = await readCandidates(port, branch, false, true)
   if (!candidates.isOk) return candidates

@@ -1,6 +1,9 @@
 import { executeProcess, hasExitedZero, runProcess } from './process'
 import { removeFile } from './files'
-import type { ProcessOutput, ProcessPort } from './process'
+import { describeReadFailure } from '../domain/read-direction'
+import { matchJudgement } from './read'
+import type { Judgement, Read, ReadFailure } from './read'
+import type { ProcessOutput, ProcessPort, ProcessResult } from './process'
 import { fail, succeed } from './result'
 import type { Result } from './result'
 
@@ -8,12 +11,36 @@ import type { Result } from './result'
 export interface GitState { root: string; branch: string; head: string; base: string; isUpToDate: boolean }
 
 /**
- * Describes a checkout listed by git, retaining full branch refs and detached HEADs.
+ * Describes a checkout listed by git, retaining full branch refs and detached HEADs; a prunable one's directory is gone.
  */
-export interface Worktree { root: string; head: string; branch: string }
+export interface Worktree { root: string; head: string; branch: string; isPrunable: boolean }
+
+/** Where a branch was proven cut from: the default branch, a local branch, or nothing its reflog proves. */
+export type Origin = { kind: 'default' } | { kind: 'branch'; branch: string } | { kind: 'unproven' }
+
+/** A reflog entry: when it was written, in epoch seconds, the commit the ref then pointed to, and its subject. */
+interface ReflogEntry { at: number; commit: string; subject: string }
+
+/** A ref git listed: the object it names, and the ref it points to when it is symbolic, else empty. */
+export interface ExactRef { object: string; symref: string }
+
+/** A read that answered or failed, with no absence of its own to prove. */
+type Answer<T> = Exclude<Read<T>, { kind: 'absent' }>
+
+/** What the mod's discovery walk proved once git failed: no repository, with the walk's stop, or why it proved nothing. */
+export type Discovery = { kind: 'absent'; stop: string } | { kind: 'failed'; gitError: string; reason: string }
+
+/** The script that proves no repository is around the working directory, shipped with the mod. */
+const discoveryScript = 'git-discovery.pl'
+
+/** The remote's symbolic default ref, the first default-branch candidate. */
+const originHead = 'refs/remotes/origin/HEAD'
 
 /** The refs tried, in order, for the default branch. */
-const baseCandidates = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']
+const baseCandidates = [originHead, 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master']
+
+/** The listing format of an exact-ref read: name, object and symbolic target, which git leaves empty for a plain ref. */
+const exactRefFormat = '--format=%(refname) %(objectname) %(symref)'
 
 /** The tree git writes from an empty index, by repository object format. */
 const emptyTrees = new Map([
@@ -31,15 +58,37 @@ function gitArgv(args: string[]): string[] {
 }
 
 /**
- * Reads the repository root.
+ * Runs the mod's discovery walk after a failed git read, which alone proves "outside a repository": git answers that case and a
+ * broken repository with the same exit and words.
+ * @param processes - The engine's process runner.
+ * @param pluginRoot - The mod's install directory, which holds `scripts/git-discovery.pl`.
+ * @param failed - git's failed answer.
+ * @returns Absent only on the walk's exact `absent <stop>` line with exit 0 and nothing on stderr; failed otherwise, naming git's first stderr line and the walk's answer.
+ */
+export async function discoverRepository(processes: ProcessPort, pluginRoot: string, failed: ProcessOutput): Promise<Discovery> {
+  const gitError = failed.stderr.trim().split('\n')[0] || `git exited ${failed.exitCode}`
+  const walk = await runProcess(processes, ['perl', `${pluginRoot}/scripts/${discoveryScript}`])
+  const stop = walk.isOk && walk.value.exitCode === 0 && !walk.value.stderr ? /^absent (root|ceiling|mount)\n?$/.exec(walk.value.stdout)?.[1] : undefined
+  if (stop) return { kind: 'absent', stop }
+  const reason = !walk.isOk ? walk.error
+    : walk.value.exitCode !== 0 ? `${discoveryScript} exited ${walk.value.exitCode}${walk.value.stderr.trim() ? `: ${walk.value.stderr.trim().split('\n')[0]}` : ''}`
+      : [walk.value.stdout.trim(), walk.value.stderr.trim()].filter(Boolean).join(' / ') || `${discoveryScript} printed nothing`
+  return { kind: 'failed', gitError, reason }
+}
+
+/**
+ * Reads the repository root, proving "outside a repository" with the mod's discovery walk once git failed.
  *
  * @param processes - The engine's process runner.
- * @returns The root, null outside a repository, or a failure when git cannot run.
+ * @param pluginRoot - The mod's install directory, which holds `scripts/git-discovery.pl`.
+ * @returns The root, null when the walk proves no repository is there, or a failure naming git's error and the walk's reason.
  */
-export async function readRoot(processes: ProcessPort): Promise<Result<string | null>> {
+export async function readRoot(processes: ProcessPort, pluginRoot: string): Promise<Result<string | null>> {
   const run = await runProcess(processes, gitArgv(['rev-parse', '--show-toplevel']))
   if (!run.isOk) return run
-  return succeed(run.value.exitCode === 0 ? run.value.stdout.trim() : null)
+  if (run.value.exitCode === 0) return succeed(run.value.stdout.trim())
+  const discovery = await discoverRepository(processes, pluginRoot, run.value)
+  return discovery.kind === 'absent' ? succeed(null) : fail(`${discovery.gitError}; the discovery walk answered: ${discovery.reason}`)
 }
 
 /**
@@ -54,35 +103,185 @@ export async function isLinkedWorktree(processes: ProcessPort): Promise<boolean>
 }
 
 /**
- * Selects the first resolvable default-branch candidate.
- * @param processes - The engine's process runner.
- * @param candidates - The refs in preference order.
- * @returns The first readable ref, or null when none resolves.
+ * Names a failed repository-root read with the command that verifies it.
+ * @param error - Why the root read failed.
+ * @returns The failure.
  */
-async function findFirstRef(processes: ProcessPort, candidates: string[]): Promise<string | null> {
-  for (const candidate of candidates) {
-    const run = await runProcess(processes, gitArgv(['rev-parse', '--verify', '--quiet', candidate]))
-    if (run.isOk && run.value.exitCode === 0) return candidate
-  }
-  return null
+export const rootFailure = (error: string): ReadFailure => ({ what: 'the repository root', error, check: 'git rev-parse --show-toplevel' })
+
+/**
+ * Fails a read with what it read and the command that verifies it.
+ * @param what - The fact read.
+ * @param args - The git arguments that verify it.
+ * @param error - Why the read failed.
+ * @returns The unreadable read.
+ */
+const failRead = (what: string, args: string[], error: string): Answer<never> =>
+  ({ kind: 'unreadable', failure: { what, error, check: ['git', ...args].join(' ') } })
+
+/**
+ * Runs a git read that answers only on exit 0 with nothing on stderr: a non-zero exit, a signal,
+ * a timeout or any warning is a failure carrying git's first stderr line, or else the exit.
+ * @param processes - The engine's process runner.
+ * @param args - The git arguments.
+ * @param what - The fact read, which a failure names.
+ * @returns The untrimmed stdout, or the failure.
+ */
+async function readStrict(processes: ProcessPort, args: string[], what: string): Promise<Answer<string>> {
+  const run = await runProcess(processes, gitArgv(args))
+  if (!run.isOk) return failRead(what, args, run.error)
+  const { exitCode, stdout, stderr } = run.value
+  if (exitCode === 0 && !stderr) return { kind: 'found', value: stdout }
+  return failRead(what, args, stderr.trim().split('\n')[0] || `git exited ${exitCode}`)
 }
 
 /**
- * Reads the checkout: its root, branch, HEAD, default branch, and whether it is level with its upstream.
+ * Reads one exact ref through git's listing, which never expands a name: a tag or a longer ref is never taken for it.
+ * @param processes - The engine's process runner.
+ * @param ref - The full ref name.
+ * @returns The ref's object and symbolic target; absent when git lists no such ref, a dangling symbolic one included; unreadable on
+ * any other answer, a warning beside a listed ref included.
+ */
+export async function readExactRef(processes: ProcessPort, ref: string): Promise<Read<ExactRef>> {
+  const args = ['for-each-ref', exactRefFormat, ref]
+  const listed = await readStrict(processes, args, `the ref ${ref}`)
+  if (listed.kind === 'unreadable') return listed
+  const lines = listed.value.split('\n').filter(Boolean)
+  const fields = lines.map(line => line.split(' '))
+  const malformed = lines.find((_, index) => fields[index]?.length !== 3 || !fields[index]?.[0] || !fields[index]?.[1])
+  if (malformed !== undefined) return failRead(`the ref ${ref}`, args, `git listed an unexpected line: ${malformed}`)
+  // why: a pattern also matches the refs below it (refs/heads/x lists refs/heads/x/y), so only the line naming the ref itself is it.
+  const exact = fields.find(([name]) => name === ref)
+  return exact ? { kind: 'found', value: { object: exact[1] ?? '', symref: exact[2] ?? '' } } : { kind: 'absent' }
+}
+
+/**
+ * Renames a failed read to the fact its caller reads.
+ * @param read - The failed read.
+ * @param what - The caller's fact.
+ * @returns The same failure, naming that fact.
+ */
+const renameFailure = (read: Extract<Read<unknown>, { kind: 'unreadable' }>, what: string): Answer<never> =>
+  ({ kind: 'unreadable', failure: { ...read.failure, what } })
+
+/**
+ * Reads the checkout's branch: its name, which an unborn branch has too, or `HEAD` for a detached HEAD, which only
+ * `rev-parse --symbolic-full-name HEAD` printing `HEAD` proves.
+ * @param processes - The engine's process runner.
+ * @returns The branch, or the failure of `git symbolic-ref -q HEAD`, or of the fallback when symbolic-ref exited 1 silently.
+ */
+async function readCheckoutBranch(processes: ProcessPort): Promise<Answer<string>> {
+  const what = 'the checkout branch'
+  const args = ['symbolic-ref', '-q', 'HEAD']
+  const symbolic = await readStrict(processes, args, what)
+  const named = symbolic.kind === 'found' ? symbolic.value.match(/^refs\/heads\/(\S+)\n?$/)?.[1] : undefined
+  if (named) return { kind: 'found', value: named }
+  const full = await readStrict(processes, ['rev-parse', '--symbolic-full-name', 'HEAD'], what)
+  if (full.kind === 'found' && full.value === 'HEAD\n') return { kind: 'found', value: 'HEAD' }
+  // why: a silent exit 1 is symbolic-ref's own answer for a detached HEAD, so only the fallback could decide, and its failure is the state's.
+  if (full.kind === 'unreadable' && symbolic.kind === 'unreadable' && symbolic.failure.error === 'git exited 1') return full
+  return symbolic.kind === 'unreadable' ? symbolic : failRead(what, args, `git printed ${JSON.stringify(symbolic.value)}`)
+}
+
+/**
+ * Reads the commit HEAD names: the branch's object, empty for an unborn branch, or a detached HEAD's commit.
+ * @param processes - The engine's process runner.
+ * @param branch - The checkout's branch, `HEAD` when detached.
+ * @returns The commit, or the failed read.
+ */
+async function readCheckoutHead(processes: ProcessPort, branch: string): Promise<Answer<string>> {
+  if (branch !== 'HEAD') {
+    const read = await readExactRef(processes, `refs/heads/${branch}`)
+    return read.kind === 'unreadable' ? renameFailure(read, 'HEAD') : { kind: 'found', value: read.kind === 'found' ? read.value.object : '' }
+  }
+  const args = ['rev-parse', '--verify', '-q', 'HEAD']
+  const read = await readStrict(processes, args, 'HEAD')
+  if (read.kind === 'unreadable') return read
+  const id = read.value.trim()
+  return /^\S+$/.test(id) ? { kind: 'found', value: id } : failRead('HEAD', args, `git printed ${JSON.stringify(read.value)}`)
+}
+
+/**
+ * Reads the remote's default ref: the branch `refs/remotes/origin/HEAD` points to when that branch exists. When symbolic-ref
+ * names no target, the listing must prove there is no symbolic origin/HEAD, so a killed symbolic-ref never passes for its absence.
+ * @param processes - The engine's process runner.
+ * @returns The target ref; absent when origin/HEAD is absent, plain or dangling; or the failed read.
+ */
+async function readOriginHead(processes: ProcessPort): Promise<Read<string>> {
+  const args = ['symbolic-ref', '-q', originHead]
+  const symbolic = await readStrict(processes, args, originHead)
+  const target = symbolic.kind === 'found' ? symbolic.value.match(/^(refs\/\S+)\n?$/)?.[1] : undefined
+  if (target) {
+    const read = await readExactRef(processes, target)
+    return read.kind === 'found' ? { kind: 'found', value: target } : read
+  }
+  const listed = await readExactRef(processes, originHead)
+  if (listed.kind === 'unreadable') return listed
+  if (listed.kind === 'absent' || !listed.value.symref) return { kind: 'absent' }
+  return symbolic.kind === 'unreadable' ? symbolic : failRead(originHead, args, `git printed ${JSON.stringify(symbolic.value)}`)
+}
+
+/**
+ * Reads the default branch: the first candidate git lists, `main` when every candidate is proven absent.
+ * @param processes - The engine's process runner.
+ * @returns The branch name, or the failed candidate read.
+ */
+async function readBaseBranch(processes: ProcessPort): Promise<Answer<string>> {
+  for (const candidate of baseCandidates) {
+    const read: Read<string> = candidate === originHead ? await readOriginHead(processes)
+      : await readExactRef(processes, candidate).then(listed => listed.kind === 'found' ? { kind: 'found', value: candidate } : listed)
+    if (read.kind === 'unreadable') return renameFailure(read, `the default-branch candidate ${candidate}`)
+    if (read.kind === 'found') return { kind: 'found', value: read.value.replace(/^refs\/(?:remotes\/origin|heads)\//, '') }
+  }
+  return { kind: 'found', value: 'main' }
+}
+
+/**
+ * Reads whether a branch is level with its upstream; no upstream and a gone one are proven by git's listing, so false there is a fact.
+ * @param processes - The engine's process runner.
+ * @param branch - The checkout's branch, which has a commit.
+ * @returns Whether the branch has an upstream holding its tip, or the failed read.
+ */
+async function readIsUpToDate(processes: ProcessPort, branch: string): Promise<Answer<boolean>> {
+  const what = `the upstream of ${branch}`
+  const ref = `refs/heads/${branch}`
+  const args = ['for-each-ref', '--format=%(refname) %(upstream)', ref]
+  const listed = await readStrict(processes, args, what)
+  if (listed.kind === 'unreadable') return listed
+  const line = listed.value.split('\n').map(text => text.split(' ')).find(([name]) => name === ref)
+  if (line?.length !== 2) return failRead(what, args, `git listed no line for ${ref}`)
+  const upstream = line[1] ?? ''
+  if (!upstream) return { kind: 'found', value: false }
+  const read = await readExactRef(processes, upstream)
+  if (read.kind === 'unreadable') return renameFailure(read, what)
+  if (read.kind === 'absent') return { kind: 'found', value: false }
+  const countArgs = ['rev-list', '--count', `${read.value.object}..HEAD`]
+  const count = await readStrict(processes, countArgs, what)
+  if (count.kind === 'unreadable') return count
+  return /^\d+\n?$/.test(count.value) ? { kind: 'found', value: Number(count.value) === 0 } : failRead(what, countArgs, `git printed ${JSON.stringify(count.value)}`)
+}
+
+/**
+ * Reads the checkout: its root, branch, HEAD, default branch, and whether it is level with its upstream. Each field is read so that
+ * git's own answer of absence is told from a read that failed, and the first failure, in that order, is the state's.
  *
  * @param processes - The engine's process runner.
- * @returns The checkout, null outside a repository, or a failure when git cannot run.
+ * @param pluginRoot - The mod's install directory, for the discovery walk.
+ * @returns The checkout; absent outside a repository; unreadable with the first read that failed.
  */
-export async function readGitState(processes: ProcessPort): Promise<Result<GitState | null>> {
-  const root = await readRoot(processes)
-  if (!root.isOk || !root.value) return root.isOk ? succeed(null) : root
-  const branch = await readGitOutput(processes, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? ''
-  const baseRef = await findFirstRef(processes, baseCandidates)
-  const named = baseRef === 'origin/HEAD' ? await readGitOutput(processes, ['rev-parse', '--abbrev-ref', baseRef]) : baseRef
-  const base = named?.replace(/^origin\//, '') || 'main'
-  const upstream = await runProcess(processes, gitArgv(['rev-list', '--count', '@{u}..HEAD']))
-  const isUpToDate = upstream.isOk && upstream.value.exitCode === 0 && upstream.value.stdout.trim() === '0'
-  return succeed({ root: root.value, branch, head: await readGitOutput(processes, ['rev-parse', 'HEAD']) ?? '', base, isUpToDate })
+export async function readGitState(processes: ProcessPort, pluginRoot: string): Promise<Read<GitState>> {
+  const root = await readRoot(processes, pluginRoot)
+  if (!root.isOk) return { kind: 'unreadable', failure: rootFailure(root.error) }
+  if (root.value === null) return { kind: 'absent' }
+  const branch = await readCheckoutBranch(processes)
+  if (branch.kind === 'unreadable') return branch
+  const head = await readCheckoutHead(processes, branch.value)
+  if (head.kind === 'unreadable') return head
+  const base = await readBaseBranch(processes)
+  if (base.kind === 'unreadable') return base
+  const isUpToDate: Answer<boolean> = branch.value !== 'HEAD' && head.value ? await readIsUpToDate(processes, branch.value) : { kind: 'found', value: false }
+  if (isUpToDate.kind === 'unreadable') return isUpToDate
+  return { kind: 'found', value: { root: root.value, branch: branch.value, head: head.value, base: base.value, isUpToDate: isUpToDate.value } }
 }
 
 /**
@@ -114,7 +313,8 @@ export async function readGitOutput(processes: ProcessPort, args: string[]): Pro
  * @param processes - The process runner.
  * @param ours - The commit merged into.
  * @param theirs - The commit merged.
- * @returns The conflicted paths, empty for a clean merge, or null when git cannot tell.
+ * @returns The conflicted paths, empty for a clean merge, or null when git exits otherwise.
+ * @throws When git could not run, was ended by a signal or timed out: the merge's state is then unknown, never clean or conflicted.
  */
 export async function readMergeConflicts(processes: ProcessPort, ours: string, theirs: string): Promise<string[] | null> {
   // why: merge-tree exits 1 on a conflict, printing the merged tree's id and then one conflicted path per line.
@@ -124,29 +324,76 @@ export async function readMergeConflicts(processes: ProcessPort, ours: string, t
 }
 
 /**
- * Tests ancestry without treating an unreadable revision as an ancestor.
+ * Judges whether a commit is in another's history, telling git's own "no" from a read git could not make.
+ * @param processes - The process runner.
+ * @param base - The possible ancestor.
+ * @param tip - The descendant.
+ * @returns yes, no, or unreadable with the failed read.
+ */
+export async function judgeAncestry(processes: ProcessPort, base: string, tip: string): Promise<Judgement> {
+  const args = ['merge-base', '--is-ancestor', base, tip]
+  const run = await runProcess(processes, gitArgv(args))
+  // why: merge-base --is-ancestor documents exit 1 as "not an ancestor"; any other failure, a timeout included, answers nothing.
+  if (run.isOk && run.value.exitCode === 0) return { kind: 'yes' }
+  if (run.isOk && run.value.exitCode === 1) return { kind: 'no' }
+  const error = run.isOk ? run.value.stderr.trim() || `git exited ${run.value.exitCode}` : run.error
+  return { kind: 'unreadable', failure: { what: `whether ${base} is in ${tip}'s history`, error, check: ['git', ...args].join(' ') } }
+}
+
+/**
+ * Judges whether any merged pull request's head is in a commit's history; only git's `missing` answer in a complete repository proves
+ * an unreadable head absent, so never delivered.
+ * @param processes - The process runner.
+ * @param heads - The merged PRs' head commits, as GitHub names them.
+ * @param tip - The branch tip.
+ * @returns Whether one is delivered, or why a head is no commit id or its delivery cannot be told.
+ */
+export async function judgeDelivered(processes: ProcessPort, heads: string[], tip: string): Promise<Result<boolean>> {
+  const malformed = heads.find(sha => !/^[0-9a-f]{40}$/.test(sha))
+  if (malformed !== undefined) return fail(`a merged pull request's head ${JSON.stringify(malformed)} is not a commit id`)
+  const judged = await Promise.all(heads.map(async head => {
+    const ancestry = await judgeAncestry(processes, head, tip)
+    if (ancestry.kind !== 'unreadable') return succeed(ancestry.kind === 'yes')
+    const probe = await runProcess(processes, gitArgv(['cat-file', '--batch-check']), undefined, { stdin: `${head}\n` })
+    if (!probe.isOk || probe.value.exitCode !== 0 || probe.value.stdout.trim() !== `${head} missing`) return fail(describeReadFailure(ancestry.failure))
+    // why: a complete repository holds every commit HEAD reaches, but a shallow one may lack a commit beyond its boundary.
+    const shallow = await runProcess(processes, gitArgv(['rev-parse', '--is-shallow-repository']))
+    const answer = shallow.isOk && shallow.value.exitCode === 0 ? shallow.value.stdout.trim() : null
+    if (answer === 'false') return succeed(false)
+    if (answer === 'true') return fail(`the merged pull request's head ${head} is not in this repository, which is shallow, so it may lie beyond the shallow boundary; check git fetch origin ${head}`)
+    const error = !shallow.isOk ? shallow.error : shallow.value.exitCode === 0 ? `git printed ${JSON.stringify(shallow.value.stdout.trim())}` : shallow.value.stderr.trim() || `git exited ${shallow.value.exitCode}`
+    return fail(describeReadFailure({ what: 'whether this repository is shallow', error, check: 'git rev-parse --is-shallow-repository' }))
+  }))
+  const failed = judged.find(judgement => !judgement.isOk)
+  return failed ?? succeed(judged.some(judgement => judgement.isOk && judgement.value))
+}
+
+/**
+ * Judges whether a ref exists, telling git's own "no such ref" from a read git could not make.
+ * @param processes - The process runner.
+ * @param ref - The full ref name.
+ * @returns yes, no, or unreadable with the failed read.
+ */
+export async function judgeRefPresence(processes: ProcessPort, ref: string): Promise<Judgement> {
+  const args = ['rev-parse', '--verify', '--quiet', ref]
+  const run = await runProcess(processes, gitArgv(args))
+  // why: rev-parse --verify --quiet exits 1 with no output for a ref that does not exist.
+  if (run.isOk && run.value.exitCode === 0) return { kind: 'yes' }
+  if (run.isOk && run.value.exitCode === 1) return { kind: 'no' }
+  const error = run.isOk ? run.value.stderr.trim() || `git exited ${run.value.exitCode}` : run.error
+  return { kind: 'unreadable', failure: { what: `whether ${ref} exists`, error, check: ['git', ...args].join(' ') } }
+}
+
+/**
+ * Tests ancestry, throwing when git cannot answer, so an unread history never passes for a no.
  * @param processes - The process runner.
  * @param base - The possible ancestor.
  * @param tip - The descendant.
  * @returns Whether base is reachable from tip.
+ * @throws When git cannot tell, naming the read and its check.
  */
 export async function isAncestor(processes: ProcessPort, base: string, tip: string): Promise<boolean> {
-  return (await readGitOutput(processes, ['merge-base', '--is-ancestor', base, tip])) !== null
-}
-
-/**
- * Finds commits newly reachable beyond a previous reachability boundary.
- * @param processes - The process runner.
- * @param tips - The tips whose reachable commits are inspected.
- * @param excluded - The tips whose reachable commits are excluded.
- * @param minAge - The latest included committer date, in epoch seconds; omitted for all dates.
- * @returns The sorted new commit SHAs, rejecting unreadable reachability.
- */
-export async function listNewCommits(processes: ProcessPort, tips: string[], excluded: string[], minAge?: number): Promise<string[]> {
-  if (!tips.length) return []
-  const output = await readGitOutput(processes, ['rev-list', ...(minAge === undefined ? [] : [`--min-age=${minAge}`]), ...new Set(tips), '--not', ...new Set(excluded)])
-  if (output === null) throw new Error('commit reachability unreadable')
-  return output.split('\n').filter(Boolean).sort()
+  return matchJudgement(await judgeAncestry(processes, base, tip), { yes: () => true, no: () => false, unreadable: failure => { throw new Error(describeReadFailure(failure)) } })
 }
 
 /**
@@ -235,6 +482,16 @@ export function runGit(processes: ProcessPort, args: string[], stdin?: string): 
 }
 
 /**
+ * Runs git, keeping a run it could not finish apart from its exit: a write a signal or a timeout ended may have landed.
+ * @param processes - The engine's process runner.
+ * @param args - The git arguments.
+ * @returns The output whatever the exit, or the process failure with its kind.
+ */
+export function runGitProcess(processes: ProcessPort, args: string[]): Promise<ProcessResult> {
+  return runProcess(processes, gitArgv(args))
+}
+
+/**
  * Reads every listed worktree without inferring a branch for detached HEADs.
  * @param processes - The engine's process runner.
  * @returns The worktrees, or null when git cannot list them.
@@ -249,14 +506,15 @@ export async function readWorktrees(processes: ProcessPort): Promise<Worktree[] 
  * @param processes - The engine's process runner.
  * @returns The worktrees, or the list's failure.
  */
-async function listWorktrees(processes: ProcessPort): Promise<Result<Worktree[]>> {
+export async function listWorktrees(processes: ProcessPort): Promise<Result<Worktree[]>> {
   const run = hasExitedZero(await runProcess(processes, gitArgv(['worktree', 'list', '--porcelain'])))
   if (!run.isOk) return fail(run.error)
   return succeed(run.value.stdout.trim().split('\n\n').filter(Boolean).map(block => {
     const lines = block.split('\n')
     return { root: lines.find(line => line.startsWith('worktree '))?.slice(9) ?? '',
       head: lines.find(line => line.startsWith('HEAD '))?.slice(5) ?? '',
-      branch: lines.find(line => line.startsWith('branch '))?.slice(7) ?? '' }
+      branch: lines.find(line => line.startsWith('branch '))?.slice(7) ?? '',
+      isPrunable: lines.some(line => line === 'prunable' || line.startsWith('prunable ')) }
   }))
 }
 
@@ -313,41 +571,141 @@ export async function readLocalBranchTips(processes: ProcessPort): Promise<Map<s
 }
 
 /**
- * Selects the remote default ref when it resolves, otherwise its local ref.
+ * Selects the remote default ref when git lists it, otherwise its local ref.
  * @param processes - The engine's process runner.
  * @param base - The default branch name.
- * @returns The default ref used for a merge base.
+ * @returns The full ref used for a merge base; absent when git lists neither copy; or the failed read.
  */
-export async function readDefaultRef(processes: ProcessPort, base: string): Promise<string> {
-  return await readGitOutput(processes, ['rev-parse', '--verify', '--quiet', `origin/${base}`]) ? `origin/${base}` : `refs/heads/${base}`
+export async function readDefaultRef(processes: ProcessPort, base: string): Promise<Read<string>> {
+  for (const ref of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+    const read = await readExactRef(processes, ref)
+    if (read.kind === 'unreadable') return renameFailure(read, `the default ref ${ref}`)
+    if (read.kind === 'found') return { kind: 'found', value: ref }
+  }
+  return { kind: 'absent' }
+}
+
+/**
+ * Reads the subjects of a branch's reflog, newest first.
+ * @param processes - The engine's process runner.
+ * @param branch - The branch whose reflog is read.
+ * @returns The entries, none when the reflog is absent or expired, or why git could not read it, naming the reflog and its check.
+ */
+export async function readReflog(processes: ProcessPort, branch: string): Promise<Result<string[]>> {
+  const read = await readGitText(processes, ['log', '--walk-reflogs', '--format=%gs', `refs/heads/${branch}`, '--'])
+  if (!read.isOk) return fail(`the reflog of ${branch} is unreadable: ${read.error}; check git reflog refs/heads/${branch}`)
+  return succeed(read.value ? read.value.split('\n') : [])
 }
 
 /**
  * Tells whether a branch moved after it was cut: a branch never moved since is contained in its parent too, yet holds no work
  * the parent took, and only its reflog tells it from a fast-forward.
- * @param processes - The engine's process runner.
- * @param branch - The branch whose reflog is read.
+ * @param reflog - The branch's reflog entries.
  * @returns Whether the reflog holds more than the branch's creation; false when it is absent or expired.
  */
-export async function hasMovedSinceCut(processes: ProcessPort, branch: string): Promise<boolean> {
-  const reflog = await readGitOutput(processes, ['log', '--walk-reflogs', '--format=%gs', `refs/heads/${branch}`, '--'])
-  return !!reflog?.includes('\n')
+export const isMovedSinceCut = (reflog: string[]): boolean => reflog.length > 1
+
+/**
+ * Tells whether a branch moved after it was cut, from its reflog.
+ * @param processes - The engine's process runner.
+ * @param branch - The branch whose reflog is read.
+ * @returns Whether it moved, false when the reflog is absent or expired, or why git could not read it.
+ */
+export async function hasMovedSinceCut(processes: ProcessPort, branch: string): Promise<Result<boolean>> {
+  const reflog = await readReflog(processes, branch)
+  return reflog.isOk ? succeed(isMovedSinceCut(reflog.value)) : reflog
 }
 
 /**
- * Reads the branch a branch was cut from, as the oldest entry of its reflog names it.
+ * Reads the branch a branch was cut from, its origin as readOrigin proves it.
  * @param processes - The engine's process runner.
  * @param branch - The branch whose reflog is read.
  * @param defaultBranch - The default branch, which is never a parent branch.
- * @returns The parent branch, or null when the reflog is absent or expired, or names HEAD, a revision, the branch itself,
- *   the default branch or no existing local branch.
+ * @returns The parent branch, null when the origin is the default branch or unproven, or why git could not tell.
  */
-export async function readParentBranch(processes: ProcessPort, branch: string, defaultBranch: string): Promise<string | null> {
-  const reflog = await readGitOutput(processes, ['log', '--walk-reflogs', '--format=%gs', `refs/heads/${branch}`, '--'])
-  const name = reflog?.split('\n').at(-1)?.match(/^branch: Created from (.+)$/)?.[1]
-  if (!name || name === branch || name === defaultBranch) return null
-  // why: show-ref names only an exact ref, so a revision start point such as par~1 never passes for a branch.
-  return await readGitOutput(processes, ['show-ref', '--verify', '--quiet', `refs/heads/${name}`]) === null ? null : name
+export async function readParentBranch(processes: ProcessPort, branch: string, defaultBranch: string): Promise<Result<string | null>> {
+  const reflog = await readReflog(processes, branch)
+  const origin = reflog.isOk ? await readOrigin(processes, reflog.value, branch, defaultBranch) : reflog
+  return origin.isOk ? succeed(origin.value.kind === 'branch' ? origin.value.branch : null) : origin
+}
+
+/**
+ * Finds the branch a branch was cut from in a reflog its caller already read for other facts too.
+ * @param processes - The engine's process runner.
+ * @param reflog - The branch's reflog entries, newest first.
+ * @param branch - The branch.
+ * @param defaultBranch - The default branch, which is never a parent branch.
+ * @returns The parent branch, null as readParentBranch gives it, or why git could not tell whether that branch exists.
+ */
+export async function findParentBranch(processes: ProcessPort, reflog: string[], branch: string, defaultBranch: string): Promise<Result<string | null>> {
+  const name = reflog.at(-1)?.match(/^branch: Created from (.+)$/)?.[1]
+  if (!name || name === branch || name === defaultBranch) return succeed(null)
+  // why: show-ref names only an exact ref, so a revision start point such as par~1 never passes for a branch; it exits 1 for no such ref.
+  const shown = await readGitAnswer(processes, ['show-ref', '--verify', '--quiet', `refs/heads/${name}`], [1])
+  if (!shown.isOk) return fail(`whether branch ${name} exists is unreadable: ${shown.error}; check git show-ref --verify refs/heads/${name}`)
+  return succeed(shown.value === null ? null : name)
+}
+
+/**
+ * Reads where a branch was proven cut from by its oldest reflog entry, the line spawn writes: the default branch, a local branch, or
+ * unproven when the entry is absent or expired, names a revision or the branch itself, or names a branch that no longer exists. An entry
+ * naming HEAD, as a plain `git switch -c` writes it, is the branch HEAD was on then, as the HEAD reflogs tell it.
+ * @param processes - The engine's process runner.
+ * @param reflog - The branch's reflog entries, newest first.
+ * @param branch - The branch.
+ * @param defaultBranch - The default branch.
+ * @returns The origin, or why git could not tell whether the named branch exists.
+ */
+export async function readOrigin(processes: ProcessPort, reflog: string[], branch: string, defaultBranch: string): Promise<Result<Origin>> {
+  const named = reflog.at(-1)?.match(/^branch: Created from (.+)$/)?.[1]
+  const start = named === 'HEAD' ? await readHeadStart(processes, branch) : succeed(named ?? null)
+  if (!start.isOk) return start
+  if (start.value === defaultBranch) return succeed({ kind: 'default' })
+  if (!start.value) return succeed({ kind: 'unproven' })
+  const found = await findParentBranch(processes, [`branch: Created from ${start.value}`], branch, defaultBranch)
+  if (!found.isOk) return found
+  return succeed(found.value ? { kind: 'branch', branch: found.value } : { kind: 'unproven' })
+}
+
+/**
+ * Reads the branch HEAD was on when a branch was created from HEAD: the checkout `git switch -c` writes beside the creation entry, in the
+ * same second and onto the same commit, with no earlier move of that HEAD in that second, names where HEAD moved from. Every worktree that
+ * holds such a checkout must name the same; a later checkout onto the branch never counts, so an expired creation checkout leaves it unproven.
+ * @param processes - The engine's process runner.
+ * @param branch - The branch created from HEAD.
+ * @returns The branch HEAD was on, null when no reflog tells it or two disagree, or why git could not read the branch's reflog or list the worktrees.
+ */
+async function readHeadStart(processes: ProcessPort, branch: string): Promise<Result<string | null>> {
+  const created = await readGitText(processes, ['log', '--walk-reflogs', '--date=unix', '--format=%gd%x09%H%x09%gs', `refs/heads/${branch}`, '--'])
+  if (!created.isOk) return fail(`the reflog of ${branch} is unreadable: ${created.error}; check git reflog refs/heads/${branch}`)
+  const creation = parseReflogEntry(created.value.split('\n').at(-1) ?? '')
+  if (!creation) return succeed(null)
+  const listed = hasExitedZero(await runProcess(processes, gitArgv(['worktree', 'list', '--porcelain'])), 'git worktree list exited non-zero')
+  if (!listed.isOk) return fail(`the worktrees are unreadable: ${listed.error}; check git worktree list --porcelain`)
+  const paths = listed.value.stdout.split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length))
+  const starts = new Set<string>()
+  for (const path of paths) {
+    // why: a worktree whose HEAD reflog cannot be read only tells nothing; a start no reflog proves stays unproven, which refuses.
+    const read = await readGitText(processes, ['-C', path, 'log', '--walk-reflogs', '--date=unix', '--format=%gd%x09%H%x09%gs', 'HEAD', '--'])
+    const entries = read.isOk ? read.value.split('\n').map(parseReflogEntry) : []
+    entries.forEach((entry, index) => {
+      const from = entry?.subject.match(/^checkout: moving from (\S+) to (\S+)$/)
+      const older = entries[index + 1]
+      // why: a move of HEAD earlier in the same second could have left the branch HEAD was on at creation, so it leaves the start unproven.
+      if (from?.[2] === branch && from[1] && entry?.at === creation.at && entry.commit === creation.commit && older && older.at < creation.at) starts.add(from[1])
+    })
+  }
+  return succeed(starts.size === 1 ? [...starts][0] ?? null : null)
+}
+
+/**
+ * Parses one reflog line as `--date=unix --format=%gd%x09%H%x09%gs` prints it.
+ * @param line - The line.
+ * @returns The entry's time in epoch seconds, the commit the ref then pointed to and its subject, or null for a line of another shape.
+ */
+function parseReflogEntry(line: string): ReflogEntry | null {
+  const parsed = line.match(/^\S+@\{(\d+)\}\t(\S+)(?:\t(.*))?$/)
+  return parsed?.[1] && parsed[2] ? { at: Number(parsed[1]), commit: parsed[2], subject: parsed[3] ?? '' } : null
 }
 
 /**
@@ -357,12 +715,17 @@ export async function readParentBranch(processes: ProcessPort, branch: string, d
  * @param processes - The engine's process runner.
  * @param branch - The base branch's name.
  * @param tip - The commit whose history is searched.
- * @returns The fork point, or null when neither copy of the branch exists or shares history with the tip.
+ * @returns The fork point, null when neither copy of the branch exists or shares history with the tip, or the first failed read, the
+ * local copy's before the origin copy's.
  */
-export async function readForkPoint(processes: ProcessPort, branch: string, tip: string): Promise<string | null> {
-  const [local, remote] = await Promise.all([`refs/heads/${branch}`, `refs/remotes/origin/${branch}`].map(ref => readFirstParentFork(processes, ref, tip)))
-  if (!local || !remote) return local ?? remote ?? null
-  return local !== remote && await isAncestor(processes, local, remote) ? remote : local
+export async function readForkPoint(processes: ProcessPort, branch: string, tip: string): Promise<Result<string | null>> {
+  const [local, remote] = await Promise.all([readFirstParentFork(processes, `refs/heads/${branch}`, tip), readFirstParentFork(processes, `refs/remotes/origin/${branch}`, tip)])
+  if (!local.isOk) return local
+  if (!remote.isOk) return remote
+  if (!local.value || !remote.value || local.value === remote.value) return succeed(local.value ?? remote.value)
+  const [older, newer] = [local.value, remote.value]
+  return matchJudgement<Result<string | null>>(await judgeAncestry(processes, older, newer), {
+    yes: () => succeed(newer), no: () => succeed(older), unreadable: failure => fail(describeReadFailure(failure)) })
 }
 
 /**
@@ -370,15 +733,74 @@ export async function readForkPoint(processes: ProcessPort, branch: string, tip:
  * @param processes - The engine's process runner.
  * @param ref - The full ref name.
  * @param tip - The commit whose history ends the walk.
- * @returns The first reached commit, or null when the ref does not exist or its chain never meets the tip's history.
+ * @returns The first reached commit, null when git lists no such ref or its chain never meets the tip's history, or why git could not walk it.
  */
-export async function readFirstParentFork(processes: ProcessPort, ref: string, tip: string): Promise<string | null> {
-  const head = await readGitOutput(processes, ['rev-parse', '--verify', '--quiet', ref])
-  if (!head) return null
+async function readFirstParentFork(processes: ProcessPort, ref: string, tip: string): Promise<Result<string | null>> {
+  const listed = await readExactRef(processes, ref)
+  if (listed.kind === 'unreadable') return fail(describeReadFailure(listed.failure))
+  if (listed.kind === 'absent') return succeed(null)
+  const head = listed.value.object
   // why: The walk lists the chain commits the tip does not reach, newest first; the last one's first parent is the fork point.
-  const walk = await readGitOutput(processes, ['rev-list', '--first-parent', '--parents', head, '--not', tip])
-  if (walk === null) return null
-  return walk ? walk.split('\n').at(-1)?.split(' ')[1] ?? null : head
+  const walk = await readGitText(processes, ['rev-list', '--first-parent', '--parents', head, '--not', tip])
+  if (!walk.isOk) return walk
+  return succeed(walk.value ? walk.value.split('\n').at(-1)?.split(' ')[1] ?? null : head)
+}
+
+/**
+ * Counts the commits a unit declared at the branch tip does not own: those not on its base nor delivered by a merged PR, whose head
+ * absent locally is skipped.
+ * @param processes - The engine's process runner.
+ * @param heads - The merged PRs' head commits, as GitHub names them.
+ * @param head - The branch tip.
+ * @param baseRef - The base branch's ref.
+ * @returns The count, or why a head is no commit id or git could not count.
+ */
+export async function countExcludedCommits(processes: ProcessPort, heads: string[], head: string, baseRef: string): Promise<Result<number>> {
+  const malformed = heads.find(sha => !/^[0-9a-f]{40}$/.test(sha))
+  if (malformed !== undefined) return fail(`a merged pull request's head ${JSON.stringify(malformed)} is not a commit id`)
+  // why: --ignore-missing applies to the revisions parsed after it, so the merged heads git lacks are skipped while the tip and base must resolve.
+  const args = ['rev-list', '--count', head, '--not', baseRef, '--ignore-missing', ...heads]
+  const read = await readStrict(processes, args, 'the commits already on this branch that this unit does not own')
+  if (read.kind === 'unreadable') return fail(`${read.failure.error}; check ${read.failure.check}`)
+  return /^\d+\n?$/.test(read.value) ? succeed(Number(read.value)) : fail(`git printed ${JSON.stringify(read.value)}; check git ${args.join(' ')}`)
+}
+
+/**
+ * Reads the best common ancestor of two resolved refs.
+ * @param processes - The engine's process runner.
+ * @param one - A resolved ref.
+ * @param other - Another.
+ * @returns The merge base, null when they share no history, or why git could not tell.
+ */
+export async function readMergeBase(processes: ProcessPort, one: string, other: string): Promise<Result<string | null>> {
+  // why: merge-base exits 1 when the two share no history.
+  return readGitAnswer(processes, ['merge-base', one, other], [1])
+}
+
+/**
+ * Reads a git fact that a successful run always prints.
+ * @param processes - The engine's process runner.
+ * @param args - The git arguments.
+ * @returns The trimmed output, or why git could not read it.
+ */
+export async function readGitText(processes: ProcessPort, args: string[]): Promise<Result<string>> {
+  const read = await readGitAnswer(processes, args)
+  return read.isOk ? succeed(read.value ?? '') : read
+}
+
+/**
+ * Runs a git read, telling the exits its caller documents as an absent fact from a read git could not make.
+ * @param processes - The engine's process runner.
+ * @param args - The git arguments.
+ * @param absent - The exit codes that mean the fact is absent.
+ * @returns The trimmed output, null for an absent fact, or git's error.
+ */
+async function readGitAnswer(processes: ProcessPort, args: string[], absent: number[] = []): Promise<Result<string | null>> {
+  const run = await runProcess(processes, gitArgv(args))
+  if (!run.isOk) return run
+  if (run.value.exitCode === 0) return succeed(run.value.stdout.trim())
+  if (absent.includes(run.value.exitCode)) return succeed(null)
+  return fail(run.value.stderr.trim().split('\n')[0] || `git exited ${run.value.exitCode}`)
 }
 
 /**

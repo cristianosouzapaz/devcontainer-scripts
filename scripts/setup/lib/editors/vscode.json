@@ -4,5 +4,10 @@
   "socketVariable": "VSCODE_IPC_HOOK_CLI",
   "socketGlob": "/tmp/vscode-ipc-*.sock",
   "cli": "bin/remote-cli/code",
-  "openUrlArgument": "--openExternal"
+  "openUrlArgument": "--openExternal",
+  "dockerCredentials": {
+    "socketVariable": "REMOTE_CONTAINERS_IPC",
+    "socketGlob": "/tmp/vscode-remote-containers-ipc-*.sock",
+    "helper": "/usr/local/bin/docker-credential-dev-containers-*"
+  }
 }

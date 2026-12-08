@@ -1,13 +1,14 @@
+import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
 import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { declareFlow, endTurn, readCurrentStep, readFlowStatus, readPromptContext, readStatusRow } from '../support/helpers'
 import { diagnosed, diagnosisComment, noFlow } from '../support/builders'
 import { refreshView } from '../../hooks/core/pane-view'
-import { runWithDeadline } from '../../hooks/lib/process'
+import { runSpawned } from '../../hooks/lib/process'
 import type { ProcessPort } from '../../hooks/lib/process'
-import { createTestPort, createWorld } from '../support/world'
-import type { Gate, Options, World } from '../support/world'
+import { createGate, createTestPort, createWorld } from '../support/world'
+import type { Options, World } from '../support/world'
 import type { EnginePort } from '../../hooks/core/engine-port'
 
 const specDone: Options = { unit: { skills: ['grilling', 'to-spec'] }, issueLabels: { 1: ['ready-for-agent'] } }
@@ -121,27 +122,26 @@ test('a tick during an outage does not probe GitHub again within the TTL, and an
 
 test('an issue never read successfully shows its read error as the current step\'s fact', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...specDone, session: { info: {} }, isLoggedOut: true })
-  expect(await readFlowStatus($)).toContain('▸ Grill · GitHub read failed (not authenticated — run gh auth login)')
+  expect(await readFlowStatus($)).toContain('▸ Spec · GitHub read failed (not authenticated — run gh auth login)')
 })
 
 test('a probe that outlives its timeout on every attempt is worded as a timeout on the pane', async (_$, on) => {
   const world = createWorld(on, { branch: 'feat' }, { ...specDone, isSleepInstant: true })
   const port = createTestPort(world)
-  // why: the engine clock moves past the deadline while the probe runs, as a real one does before the engine rejects it.
+  // why: the probe never ends, and the clock it waits on reaches each deadline at once, so the run's own deadline stops it.
   const clock = { at: pastTtl }
-  const run: ProcessPort['run'] = async (argv, options) => {
-    if (!argv.join(' ').startsWith('gh api user')) return port.processes.run(argv, options)
-    clock.at += options.timeoutMs
-    throw new Error('aborted')
-  }
+  const spawn = () => (async function* (): AsyncGenerator<never, ProcessSpawnResult> { return await new Promise<ProcessSpawnResult>(() => {}) })() as unknown as HookStream<ProcessSpawnChunk, ProcessSpawnResult>
+  const after = (delayMs: number, fire: () => void) => { clock.at += delayMs; fire(); return { cancel: () => {} } }
+  const run: ProcessPort['run'] = (argv, options) => argv.join(' ').startsWith('gh api user')
+    ? runSpawned({ spawn, after }, argv, options) : port.processes.run(argv, options)
   const now = async (): Promise<number> => clock.at
-  await refreshView({ ...port, now, processes: { ...port.processes, run: (argv, options) => runWithDeadline(run, now, argv, options) } }, { isForced: true })
+  await refreshView({ ...port, now, processes: { ...port.processes, run } }, { isForced: true })
   expect(paneGithub(world)).toMatch(/^read failed \(GitHub unreachable after 3 attempts: gh timed out after 8 s\)/)
 })
 
 test('an issue never read successfully shows a failed issue read with the same prefix as a failed probe', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...specDone, session: { info: {} }, missing: [1] })
-  expect(await readFlowStatus($)).toContain('▸ Grill · GitHub read failed (not found)')
+  expect(await readFlowStatus($)).toContain('▸ Spec · GitHub read failed (not found)')
 })
 
 // contract: a failed issue read whose gh error spans lines shows its first line on the pane's GitHub row, and /flow status's GitHub row keeps the whole error
@@ -163,8 +163,8 @@ test('a multi-line read error shows its first line on the pane\'s GitHub row and
 test('an issue never read successfully shows the first line of a multi-line read error as its step fact', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...specDone, session: { info: {} },
     gh: args => args.join(' ').includes('issue(number:1)') ? { exitCode: 1, stderr: 'GraphQL: Something went wrong while executing your query.\nsecond line detail' } : undefined })
-  const grill = stepLines(await readFlowStatus($)).find(line => line.startsWith('▸ Grill')) ?? ''
-  expect(grill).toBe('▸ Grill · GitHub read failed (GraphQL: Something went wrong while executing your query.)')
+  const spec = stepLines(await readFlowStatus($)).find(line => line.startsWith('▸ Spec')) ?? ''
+  expect(spec).toBe('▸ Spec · GitHub read failed (GraphQL: Something went wrong while executing your query.)')
 })
 
 test('/flow status probes GitHub once during an outage', async ($, on) => {
@@ -219,14 +219,14 @@ for (const [older, isFailed] of [['succeeds', false], ['fails', true]] as const)
     const options: Options = { ...specDone, issueLabels: { 1: ['ready-for-agent', 'older'] } }
     const world = createWorld(on, { branch: 'feat' }, options)
     const port = createTestPort(world)
-    const gate: Gate = {}
-    const opened = new Promise<void>(resolve => { gate.open = resolve })
+    const gate = createGate()
+    const opened = gate.promise
     const pending = refreshView(holdIssueRead(port, opened, isFailed), { isForced: true })
     await world.clock.settle()
     options.issueLabels = { 1: ['ready-for-agent', 'newer'] }
     await refreshView(port, { isForced: true })
     options.issueLabels = { 1: ['ready-for-agent', 'older'] }
-    gate.open?.()
+    gate.open()
     await pending
     await refreshView(port, { isQuiet: true })
     expect(world.views.at(-1)?.labels).toContain('newer')

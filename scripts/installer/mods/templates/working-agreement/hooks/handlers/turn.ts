@@ -1,23 +1,21 @@
 import type { Args, EventResult, Frozen, Next } from 'claude-code'
 
-import { bestEffort } from '../core/best-effort'
-import { noticePermission, noticeTurnEnd } from '../core/coordinator-notice'
+import { bestEffort, logFailure } from '../core/best-effort'
+import { settle } from '../lib/result'
+import { noticePermission, noticeToolsFailure, noticeTurnEnd } from '../core/coordinator-notice'
+import { checkTurnEnd, watchTurnStart } from '../core/default-branch-watch'
 import type { EnginePort } from '../core/engine-port'
 import { createFeaturePort } from '../core/feature-port'
-import { runIssueAudit } from '../core/issue-audit'
-import { recordActivity } from '../core/liveness'
-import { ringDoorbell } from '../core/mailbox'
 import { reread } from '../core/pane-view'
-import type { ProcessState } from '../../types'
-import { isReplacedIn, readProcessState } from '../core/process-state'
-import { beginTurnChange, nextEpoch, settleLegacy, writeTurnTransition } from '../core/turn-evidence'
-import { isStartDue, scheduleStart } from '../core/user-steps'
-import { sessionMemory, withRecordLock } from '../core/session-memory'
-import { endedTurnLimit } from '../core/timing'
-import { armPendingHandoff, endHandoffTurn, trackSessionLength } from '../features/handoff'
+import { recordTurnStart } from '../core/stop-record'
+import { endTurn, startTurn } from '../core/turn-evidence'
+import { withRecordLock } from '../core/session-memory'
+import { armHandoffTurn, checkAdoptedTurn, endHandoffTurn, judgeAutoHandoff, noteHandoffFailure, noteHandoffPrompt, noteHandoffTrail, recordHandoffTurn, trackSessionLength }
+  from '../features/handoff'
 
 /**
- * Starts the main agent's turn: arms a handoff waiting for its /handoff turn; while it runs, the unit still works, so no wait is shown yet;
+ * Starts the main agent's turn: fails a handoff adopted after a reload whose /handoff turn it is not, binds it to a queued handoff whose
+ * document its text names, or to the continuation that entered; while it runs, the unit still works, so no wait is shown yet;
  * the pane and the sidebar are redrawn at once.
  * @param port - The engine calls.
  * @param event - The starting turn.
@@ -26,39 +24,26 @@ import { armPendingHandoff, endHandoffTurn, trackSessionLength } from '../featur
  */
 export async function handleTurnStart(port: EnginePort, event: Frozen<Args<'turn.start'>>, next: Next<'turn.start'>): Promise<EventResult<'turn.start'>> {
   if (event.agentId) return next(event)
-  // why: the time is read after the change opens; a write the tick makes for a handler that ended before reading it takes none.
-  const time = { at: 0 }
-  const order = { seq: Number.MAX_SAFE_INTEGER }
-  // why: only the main loop's start and end write the turn, since a tool event carries no turn id and also comes from subagents and from hooks an interrupt left running; a start whose write lands after its own end was written is stale, and changes nothing; so is one this load heard before another start, or one a replaced load writes over another running turn, as the host starts a turn only once the one before it ended.
-  // why: a failed end of an earlier turn this start supersedes leaves its turn among the ended ones, so a start of that turn written late never sets it running again.
-  const startTurn = (held: ProcessState): ProcessState => {
-    const isObsolete = held.endedTurns?.includes(event.turnId) || sessionMemory.lastStartSeq > order.seq || !!held.turn && held.turn.id !== event.turnId && isReplacedIn(held)
-    if (isObsolete) return held
-    const superseded = sessionMemory.pendingTurnChanges.filter(pending => pending.kind === 'complete' && pending.failure && pending.seq < order.seq && pending.turnId).map(pending => pending.turnId ?? '')
-    const endedTurns = superseded.length ? { endedTurns: [...(held.endedTurns ?? []).filter(id => !superseded.includes(id)), ...superseded].slice(-endedTurnLimit) } : {}
-    return { ...settleLegacy(held), ...endedTurns, epoch: nextEpoch(held, time.at), prompt: null,
-      turn: { id: event.turnId, hasSent: false, isInformOnly: held.prompt?.isInformOnly ?? false, isEmptyDoorbell: held.prompt?.isEmptyDoorbell ?? false } }
-  }
-  // why: the change is opened before any await, with its write, so the session is held from this moment, a write about another turn never clears it, and a handler that ends before writing it leaves the write to the tick.
-  const turnChange = beginTurnChange('start', event.turnId, 0, startTurn)
-  order.seq = turnChange.seq
-  sessionMemory.ownTurnId = event.turnId
-  sessionMemory.isSentUnbound = false
-  armPendingHandoff()
-  time.at = await port.now()
-  const before = await readProcessState(port)
-  const state = await writeTurnTransition(port, turnChange, startTurn)
-  // why: a start the process state could not take is still recorded as activity from the state it would have reached, so the tick, or a new module after a reload, adopts it from there; a stale start records nothing.
-  const reached = state ?? (before && startTurn(before))
-  if (!reached || reached.turn?.id === event.turnId) await bestEffort(port, 'activity', () => recordActivity(port, 'turn.start', reached, event.turnId), undefined)
+  // why: only the main loop's start and end name the turn, since a tool event carries no turn id and also comes from subagents.
+  startTurn(event.turnId)
+  const isBound = armHandoffTurn(event.turnId, event.text)
+  const started = `turn.start ${event.turnId} ${JSON.stringify(event.text.slice(0, 80))} ${isBound ? 'bound' : 'unbound'}`
+  logFailure(port, 'handoff trail', await settle(noteHandoffTrail(createFeaturePort(port), started)))
+  logFailure(port, 'handoff turn', await settle(checkAdoptedTurn(createFeaturePort(port), event.turnId)))
+  // why: recorded before the turn's other work, so a reload during it finds the /handoff turn bound on the record.
+  logFailure(port, 'handoff turn', await settle(recordHandoffTurn(createFeaturePort(port))))
+  // why: the coordinator's idle judgement reads a running record as a turn it cannot see end, so the last Stop's lists stop counting here.
+  logFailure(port, 'Stop record', await settle(recordTurnStart(port)))
   await bestEffort(port, 'turn start reread', () => reread(port, false), undefined)
+  // why: a Bash edit or a script's commit on the default branch is seen by no preventive check, so the turn's end compares against this.
+  await watchTurnStart(port, event.turnId)
   return next(event)
 }
 
 /**
- * Ends the main agent's turn: reports the end of a /handoff turn to the handoff,
- * and otherwise checks whether the session has grown long; then audits the issues the session wrote and, in a delegated unit, notifies its coordinator;
- * last submits the start prompt first in line and rings the doorbell for mail that arrived after the turn's Stop delivered the rest.
+ * Ends the main agent's turn: fails a handoff adopted after a reload whose /handoff turn it is not, reports the end of a /handoff turn to the handoff,
+ * and otherwise checks whether the session has grown long and, in a delegated unit at a safe end, starts its handoff; then, in a
+ * delegated unit, notifies its coordinator.
  *
  * @param port - The engine calls.
  * @param event - The completed turn.
@@ -67,31 +52,45 @@ export async function handleTurnStart(port: EnginePort, event: Frozen<Args<'turn
  */
 export async function handleTurnComplete(port: EnginePort, event: Frozen<Args<'turn.complete'>>, next: Next<'turn.complete'>): Promise<EventResult<'turn.complete'>> {
   if (event.agentId) return next(event)
-  const time = { at: 0 }
-  // why: an end that names another turn is a stale one, as a module a reload replaced may hear after the new module's start, so it leaves the running turn; a turn carried over with no id ends at any end, and so does one an unreadable earlier record left unknown. The ended turn is kept, so its start, written late, never sets it running again.
-  const endTurn = (held: ProcessState): ProcessState => {
-    const isOwn = !!held.turn && (held.turn.id === event.turnId || held.turn.id === '') || !!held.legacy
-    const endedTurns = [...(held.endedTurns ?? []).filter(id => id !== event.turnId), event.turnId].slice(-endedTurnLimit)
-    return isOwn ? { ...settleLegacy(held), epoch: nextEpoch(held, time.at), turn: null, prompt: null, endedTurns } : { ...held, endedTurns }
-  }
-  // why: the change is opened with its write before any await, so a handler that ends before writing it leaves the write to the tick.
-  const turnChange = beginTurnChange('complete', event.turnId, 0, endTurn)
+  endTurn(event.turnId)
   const done = await next(event)
-  time.at = await port.now()
-  const before = await readProcessState(port)
-  const state = await writeTurnTransition(port, turnChange, endTurn)
-  // why: an end the process state could not take is still recorded as activity from the state it would have reached, as a start is.
-  await bestEffort(port, 'activity', () => recordActivity(port, 'turn.complete', state ?? (before && endTurn(before)), event.turnId), undefined)
-  // why: the audit starts before a handoff's end runs, so the handoff waits for it and carries this turn's result; it says on the record or the pane when its result is not recorded, so it never throws here.
-  const audited = runIssueAudit(port)
-  if (!endHandoffTurn(event.reason)) await withRecordLock(() => trackSessionLength(createFeaturePort(port)))
-  await audited
+  await checkTurnEnd(port, event.turnId)
+  logFailure(port, 'handoff turn', await settle(checkAdoptedTurn(createFeaturePort(port), event.turnId)))
+  logFailure(port, 'handoff trail', await settle(noteHandoffTrail(createFeaturePort(port), `turn.complete ${event.turnId} ${event.reason}`)))
+  if (!endHandoffTurn(event.turnId, event.reason)) {
+    await withRecordLock(() => trackSessionLength(createFeaturePort(port)))
+    // why: outside the record lock, which the handoff's start takes itself.
+    const judged = await settle(judgeAutoHandoff(createFeaturePort(port), event.turnId, event.reason))
+    logFailure(port, 'automatic handoff', judged)
+    if (judged.isOk && judged.value.kind === 'held' && judged.value.isWatched) port.logDebug(`working-agreement: no automatic handoff at this turn end: ${judged.value.gate}`)
+  }
+  logFailure(port, 'tools notice', await settle(noticeToolsFailure(port)))
   await bestEffort(port, 'coordinator notice', () => noticeTurnEnd(port, { reason: event.reason }), undefined)
   await reread(port, true)
-  // why: a kept start waits for an idle window, which the turn's end opens; no ring is made while a turn is live, so mail that came after its Stop would otherwise wait for the idle tick; a start just submitted delivers that mail at its entry, and a doorbell beside it would enter empty.
-  // why: the kept start stays in the host's keeping until a dispatch of its own takes it, so a reload that cancels that dispatch loses nothing.
-  if (isStartDue(state, await port.now())) scheduleStart(port)
-  else await bestEffort(port, 'doorbell', () => ringDoorbell(port, state), undefined)
+  return done
+}
+
+/**
+ * Takes the prompt id of a main-agent prompt, which binds a queued handoff's `/handoff` prompt to the API errors of its turn.
+ * @param port - The engine calls.
+ * @param event - The entering prompt.
+ */
+export async function notePromptEntry(port: EnginePort, event: Frozen<Args<'classic.UserPromptSubmit'>>): Promise<void> {
+  if (event.agent_id) return
+  logFailure(port, 'handoff prompt', await settle(noteHandoffPrompt(createFeaturePort(port), event.prompt, event.prompt_id)))
+}
+
+/**
+ * Hands the kind of an API error that ended a main-agent turn to the handoff, which takes only its own /handoff prompt's.
+ * @param port - The engine calls.
+ * @param event - The failure.
+ * @param next - The rest of the chain.
+ * @returns What the chain answers.
+ */
+export async function handleStopFailure(port: EnginePort, event: Frozen<Args<'classic.StopFailure'>>, next: Next<'classic.StopFailure'>): Promise<EventResult<'classic.StopFailure'>> {
+  const done = await next(event)
+  if (!event.agent_id) logFailure(port, 'handoff trail', await settle(noteHandoffTrail(createFeaturePort(port), `StopFailure ${event.error || 'no kind'}`)))
+  if (!event.agent_id) logFailure(port, 'handoff failure kind', await settle(noteHandoffFailure(createFeaturePort(port), event.error, event.prompt_id)))
   return done
 }
 
@@ -105,8 +104,6 @@ export async function handleTurnComplete(port: EnginePort, event: Frozen<Args<'t
 export async function handleNotification(port: EnginePort, event: Frozen<Args<'classic.Notification'>>, next: Next<'classic.Notification'>): Promise<EventResult<'classic.Notification'>> {
   const done = await next(event)
   if (event.notification_type === 'permission_prompt') {
-    const state = await readProcessState(port)
-    await bestEffort(port, 'activity', () => recordActivity(port, 'dialog', state), undefined)
     await bestEffort(port, 'coordinator notice', () => noticePermission(port, event.message), undefined)
   }
   return done

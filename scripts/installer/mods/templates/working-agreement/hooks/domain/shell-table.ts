@@ -64,10 +64,12 @@ const writers = new Map<string, Writer>([
 const readers = new Map<string, RegExp | undefined>([
   ...['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'jq', 'wc', 'diff', 'cmp', 'comm', 'ls', 'echo', 'printf', 'cut', 'tr', 'nl', 'column', 'stat', 'du', 'df',
     'basename', 'dirname', 'realpath', 'readlink', 'pwd', 'true', 'false', ':', 'test', '[', 'which', 'type', 'sha256sum', 'sha1sum', 'md5sum', 'base64', 'od', 'tac', 'rev',
-    'seq', 'sleep', 'id', 'whoami', 'uname', 'printenv', 'shellcheck', 'fold', 'expand', 'fmt', 'paste', 'find', 'uniq'].map((name): [string, RegExp | undefined] => [name, undefined]),
+    'seq', 'sleep', 'id', 'whoami', 'uname', 'printenv', 'shellcheck', 'fold', 'expand', 'fmt', 'paste', 'uniq', 'cd', 'pushd', 'popd'].map((name): [string, RegExp | undefined] => [name, undefined]),
   ['sort', /^-[a-zA-Z]*[oT]|^--(o|t|com)/],
   ['rg', /^--pre(=|$)/],
   ['date', /^-[a-zA-Z]*s|^--se/],
+  // why: find runs these commands or writes these files itself.
+  ['find', /^-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/],
 ])
 // why: git subcommands that run no hook, pager program or external tool of the line's choosing and write no file outside the repository; those that do, such as commit, push, checkout or format-patch, leave the table.
 const gitSubcommands = new Set(['add', 'blame', 'branch', 'cat-file', 'check-ignore', 'cherry', 'config', 'count-objects', 'describe', 'diff', 'fetch', 'for-each-ref', 'fsck',
@@ -88,6 +90,26 @@ const gitConfigReads = /^(--get|--get-all|--get-regexp|--get-urlmatch|--list|-l|
 // why: gh subcommands that run no command of the line's choosing; extension and alias do.
 const ghSubcommands = new Set(['api', 'auth', 'browse', 'cache', 'codespace', 'config', 'gist', 'help', 'issue', 'label', 'org', 'pr', 'project', 'release', 'repo', 'ruleset', 'run',
   'search', 'secret', 'status', 'variable', 'workflow'])
+/** The gh release the gh builtins and the allowlist below were read from, with `gh help` and https://cli.github.com/manual. */
+export const ghVersion = '2.103.3'
+/** gh's own commands, its built-in alias `co` included; any other first word is a user alias or an extension, which runs anything. */
+export const ghBuiltins = new Set(['agent-task', 'alias', 'api', 'attestation', 'auth', 'browse', 'cache', 'co', 'codespace', 'completion', 'config', 'copilot',
+  'discussion', 'extension', 'gist', 'gpg-key', 'help', 'issue', 'label', 'licenses', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'run', 'search',
+  'secret', 'skill', 'ssh-key', 'status', 'variable', 'version', 'workflow'])
+/**
+ * The gh forms every session may run, each its command and subcommand words: reads, the PR writes the unit-only rule keeps outside a
+ * unit, and `run rerun`, the one write beyond the PR forms, on the user's standing consent to CI reruns.
+ * Any other form is refused; `api` is judged on its own.
+ */
+export const ghAllowed: readonly string[] = ['help', 'version', 'status', 'browse', 'completion', 'licenses', 'auth status',
+  'issue list', 'issue status', 'issue view', 'pr list', 'pr status', 'pr view', 'pr checks', 'pr diff', 'pr create', 'pr edit', 'pr comment', 'pr ready', 'pr checkout', 'co',
+  'repo list', 'repo view', 'repo clone', 'repo read-dir', 'repo read-file', 'repo gitignore list', 'repo gitignore view', 'repo license list', 'repo license view',
+  'release list', 'release view', 'release download', 'release verify', 'release verify-asset',
+  'run list', 'run view', 'run watch', 'run download', 'run rerun', 'workflow list', 'workflow view', 'cache list',
+  'ruleset list', 'ruleset view', 'ruleset check', 'search code', 'search commits', 'search issues', 'search prs', 'search repos', 'label list', 'gist list',
+  'gist view', 'org list', 'project list', 'project view', 'project field-list', 'project item-list', 'discussion list', 'discussion view', 'secret list',
+  'variable list', 'variable get', 'ssh-key list', 'gpg-key list', 'alias list', 'config get', 'config list', 'extension list', 'extension search',
+  'attestation verify', 'attestation download', 'attestation trusted-root', 'codespace list', 'codespace view', 'agent-task list', 'agent-task view', 'api']
 const sedGrammar: Grammar = { bare: 'nrsuzE', valued: 'efl', bareLong: 'quiet silent posix debug separate unbuffered null-data regexp-extended', valuedLong: 'expression file line-length', attachedLong: '' }
 
 /**
@@ -267,7 +289,7 @@ export function describeOutsideTable(entry: SimpleCommand): OutsideTable | undef
   const args = entry.argv.slice(1)
   if (entry.argv.length === 0) return undefined
   const form = (construct: string | undefined): OutsideTable | undefined => construct === undefined ? undefined : { construct, isProgram: false }
-  if (entry.assignment !== undefined) return form(`${entry.assignment.text.split('=')[0]}=`)
+  if (entry.assignments[0] !== undefined) return form(`${entry.assignments[0].text.split('=')[0]}=`)
   if (writers.has(name)) return form(readArgs(name, writers.get(name)!, args).outside)
   if (name === 'dd') return form(args.map(word => word.text).find(text => !/^[a-z]+=/.test(text)))
   if (name === 'sed') return form(readSedArgs(args).outside)

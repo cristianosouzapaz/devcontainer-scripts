@@ -1,82 +1,104 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { recordToolsOutcome, reportStalledUnits } from '../../hooks/core/liveness'
-import { clearFault, raiseFault } from '../../hooks/core/fault-registry'
+import { reportStalledUnits } from '../../hooks/core/liveness'
+import { handleToolCall } from '../../hooks/handlers/tool-call'
+import { handleTurnStart } from '../../hooks/handlers/turn'
 import { sessionMemory } from '../../hooks/core/session-memory'
 import { tickMs } from '../../hooks/core/timing'
 import { createEmptySession } from '../../hooks/domain/records'
 import { coordinator } from '../support/builders'
 import { dialogScreens, dockScreen, noDialog, unknownDialog } from '../support/dialog-screens'
-import { callModTool, holdSpawnLock, inside, readFlowStatus, releaseSpawnLock } from '../support/helpers'
+import { callModTool, failRootRead, holdSpawnLock, inside, releaseSpawnLock, rootUnreadable } from '../support/helpers'
+import { createHerdr } from '../support/herdr'
+import type { HerdrAgent, HerdrHost } from '../support/herdr'
 import { test } from '../support/kit'
+import { mailBox, unitSession, unitAt } from '../support/mail'
+import { createModuleHarness, newProcess, reloadModule } from '../support/reload'
 import { buildScope, buildStat, coordinatorHost, createTestPort, createWorld, markSpawned, records, root, scopeFile } from '../support/world'
 import type { Options, World } from '../support/world'
 
 /**
- * What the fake herdr host shows of the unit: whether its workspace is open, whether a close ends once the next listing is answered,
- * whether herdr reads its agent as blocked, and its visible screen.
+ * The unit's host as herdr shows it: the fake herdr holding its spawn workspace, the agent in that workspace's pane, whether a close
+ * ends once the next listing is answered, and whether herdr's agent waits fail.
  */
-interface FakeHost { isOpen: boolean; isClosing: boolean; isBlocked: boolean; screen: string }
+interface FakeHost { herdr: HerdrHost; agent: HerdrAgent; isClosing: boolean; isDown: boolean }
 
 /** A coordinator world delegating issue 12 to a running unit, and the unit's host as herdr shows it. */
 interface LivenessWorld { world: World; host: FakeHost }
 
-const unitSession = 'unit-12'
+/** A fault a test turns on and off while the world runs. */
+interface Fault { isOn: boolean }
+
 const unitProcess = { pid: 300, pidStart: '8000' }
 const minuteMs = 60000
 // why: the world has no Verify config, so the 30-minute default gives max(2 × 30, 10) + 5 minutes.
 const turnLimitMs = 65 * minuteMs
 /** The stall record of issue 12. */
 const stallFile = `${records}/stalls/12.json`
+/** The unit's transcript, under the project its checkout /wt/12 names. */
+const transcript = `/claude/projects/-wt-12/${unitSession}.jsonl`
+/** The coordinator's own mailbox, where every stall report goes. */
+const coordinatorBox = mailBox('coordinator-sid')
+
+/** The record of a watchdog pause, present from its report until the watchdog resumes. */
+const pauseFile = `${records}/stalls/paused-sid.json`
 
 /**
- * Builds a coordinator world, session sid, that delegates issue 12 to the unit session spawn started for it, running in a herdr workspace.
+ * Builds a coordinator world, session sid, that delegates issue 12 to the unit session spawn started for it, running in a herdr workspace,
+ * working with a fresh transcript.
  * @param on - The test's hook registration.
  * @param options - Options added to the world's, such as a fault.
  * @returns The world, still in the coordinator's session, and the unit's fake host.
  */
 function arrange(on: Parameters<typeof createWorld>[0], options: Options = {}): LivenessWorld {
-  const host: FakeHost = { isOpen: true, isClosing: false, isBlocked: false, screen: '' }
-  const herdrReply = (args: string[]): string | { exitCode: number; stderr: string } => {
-    const [noun, verb] = args
-    if (noun === 'workspace' && verb === 'list') {
-      const listed = JSON.stringify({ result: { workspaces: host.isOpen ? [{ workspace_id: 'w1', label: 'wa-spawn:12', worktree: { checkout_path: '/wt/12' } }] : [] } })
-      if (host.isClosing) host.isOpen = false
-      return listed
-    }
-    if (noun === 'pane' && verb === 'list') return JSON.stringify({ result: { panes: [{ pane_id: 'w1:p1', agent: 'claude' }] } })
-    if (noun === 'agent' && verb === 'wait') return args.includes('blocked') && host.isBlocked ? '{}' : { exitCode: 1, stderr: 'timeout' }
-    if (noun === 'agent' && verb === 'read') return host.screen
-    return '{}'
+  const agent: HerdrAgent = { status: 'working', name: 'issue-12' }
+  const herdr: HerdrHost = { workspaces: [{ id: 'w1', label: 'wa-spawn:12', path: '/wt/12', agent }], screen: '' }
+  const host: FakeHost = { herdr, agent, isClosing: false, isDown: false }
+  const server = createHerdr(herdr)
+  const closing: { world?: World } = {}
+  const herdrReply: Options['herdrReply'] = args => {
+    if (host.isDown && args[0] === 'agent' && args[1] === 'wait') return { exitCode: 1, stderr: 'no server' }
+    const reply = server(args)
+    if (!host.isClosing || args[0] !== 'workspace' || args[1] !== 'list') return reply
+    herdr.workspaces.splice(0)
+    // why: every real close runs under the spawn lock's hold, which replaces the lifecycle token first.
+    closing.world?.files.set(`${records}/locks/spawn.token`, JSON.stringify({ v: 1, token: crypto.randomUUID() }))
+    return reply
   }
-  const world = createWorld(on, { branch: 'main' }, { session: coordinator, herdrEnv: inside, herdrReply, ...options })
+  const world = createWorld(on, { branch: 'main' }, { session: coordinator, herdrEnv: { ...inside, CLAUDE_CONFIG_DIR: '/claude' }, herdrReply, ...options })
   world.files.set(scopeFile('sid'), buildScope('sid', [12]))
   markSpawned(world, [12], unitSession)
   world.seedChat(unitSession, createEmptySession(unitSession))
   world.files.set(`${records}/host/${unitSession}.json`, JSON.stringify({ ...coordinatorHost, ...unitProcess }))
   world.files.set(`/proc/${unitProcess.pid}/stat`, buildStat(unitProcess.pid, unitProcess.pidStart))
+  seedTranscript(world, 0)
+  closing.world = world
   return { world, host }
 }
 
 /**
- * Records the unit's activity as its own mod leaves it.
+ * Writes the unit's transcript as last changed some time ago, as its tool calls and turn events leave it.
  * @param world - The world.
- * @param activity - Whether a turn runs, how long ago its last event came, and whether a permission dialog holds it.
+ * @param ageMs - How long ago it last changed.
  */
-function seedActivity(world: World, activity: { isTurn: boolean; ageMs: number; isDialog?: boolean }): void {
-  world.files.set(`${records}/activity/${unitSession}.json`, JSON.stringify({ v: 1, isTurn: activity.isTurn, at: world.clock.now() - activity.ageMs, isDialog: !!activity.isDialog }))
+function seedTranscript(world: World, ageMs: number): void {
+  world.files.set(transcript, '{}\n')
+  world.modified.set(transcript, world.clock.now() - ageMs)
 }
 
 /**
- * Leaves a message from the coordinator unread in the unit's mailbox.
+ * Leaves a message from the coordinator unread in the unit's mailbox, its file delivered there some time ago.
  * @param world - The world.
- * @param ageMs - How long ago it was sent.
+ * @param ageMs - How long ago its file reached new/.
  * @param id - The message's id.
+ * @param sentAgoMs - How long ago it was first sent, which a retry keeps; the delivery by default.
  */
-function seedUnreadMail(world: World, ageMs: number, id = 'm1'): void {
-  world.files.set(`${records}/mail/12/new/${id}.1.json`, JSON.stringify({ v: 2, id, kind: 'assign', from: 'coordinator-sid', to: '12', issue: 12, in_reply_to: '', seq: 1,
-    created_at: new Date(world.clock.now() - ageMs).toISOString(), expects: '', attempt: 1, body: 'work on it', refs: [], author: 'agent', options: [] }))
+function seedUnreadMail(world: World, ageMs: number, id = 'm1', sentAgoMs = ageMs): void {
+  const file = `${mailBox(12)}/new/${id}.1.json`
+  world.files.set(file, JSON.stringify({ v: 2, id, kind: 'assign', from: 'coordinator-sid', to: unitAt(12), issue: 12, in_reply_to: '', seq: 1,
+    created_at: new Date(world.clock.now() - sentAgoMs).toISOString(), expects: '', attempt: 1, body: 'work on it', refs: [], author: 'agent', options: [] }))
+  world.modified.set(file, world.clock.now() - ageMs)
 }
 
 /**
@@ -105,14 +127,30 @@ async function tickRestarted(world: World, ticks: number): Promise<void> {
   await tickRestarted(world, ticks - 1)
 }
 
-
 /**
- * Reads the bodies of the messages delivered to the user's mailbox.
+ * Reads the bodies of the mod's messages in the coordinator's own mailbox, delivered or already read.
  * @param world - The world.
  * @returns The bodies.
  */
-const userReports = (world: World): string[] =>
-  [...world.files.entries()].filter(([path]) => path.startsWith(`${records}/mail/user/new/`)).map(([, text]) => (JSON.parse(text) as { body: string }).body)
+const reports = (world: World): string[] =>
+  [...world.files.entries()].filter(([path]) => path.startsWith(`${coordinatorBox}/new/`) || path.startsWith(`${coordinatorBox}/cur/`))
+    .map(([, text]) => JSON.parse(text) as { body: string; author: string }).filter(message => message.author === 'mod').map(message => message.body)
+
+/**
+ * Reads the messages delivered to the user's mailbox.
+ * @param world - The world.
+ * @returns Each message's kind, body and options.
+ */
+const userMail = (world: World): Array<{ kind: string; body: string; options: string[] }> =>
+  [...world.files.entries()].filter(([path]) => path.startsWith(`${records}/mail/user/new/`)).map(([, text]) => JSON.parse(text) as { kind: string; body: string; options: string[] })
+
+/**
+ * Lists the herdr calls that read a unit's screen, send it a key or type a prompt into it.
+ * @param world - The world.
+ * @returns Each call's verb and its last argument.
+ */
+const paneCalls = (world: World): string[][] =>
+  world.herdrCalls.filter(call => call.argv[1] === 'agent' && ['read', 'send-keys', 'prompt'].includes(call.argv[2] ?? '')).map(call => [call.argv[2] ?? '', call.argv.at(-1) ?? ''])
 
 /**
  * Starts the coordinator's session, which registers its tick, then lets ticks run; a session already started only ticks.
@@ -129,288 +167,74 @@ async function runTicks($: Engine, world: World, ticks: number, isStarted = fals
   await runTicks($, world, ticks - 1, true)
 }
 
-// group: Stalled units
-// contract: an idle unit holding mail unread for longer than T is reported stalled to the user's mailbox once, naming the clause
-test('an idle unit holding unread mail past T is reported once, naming the clause', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: false, ageMs: 10 * minuteMs })
-  seedUnreadMail(world, 6 * minuteMs)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual(['#12 is stalled: it is idle and has held mail unread for over 5 min; read its pane.'])
-})
-
-// contract: a unit whose activity record is missing or unreadable, holding mail unread for longer than T, is reported with its turn state unknown, never as idle
-test('a unit with no readable activity record holding unread mail past T is reported with its turn state unknown', async ($, on) => {
-  const { world } = arrange(on)
-  seedUnreadMail(world, 6 * minuteMs)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual([`#12 is stalled: it has held mail unread for over 5 min and its turn state is unknown: its session left no readable activity record at ${records}/activity/${unitSession}.json; read its pane.`])
-})
-
-// contract: a unit whose mod's tools failed to register is reported for that cause, never as dead or as stalled on its unread mail
-test('a unit whose tools did not register is reported for it, not as a mail stall', async ($, on) => {
-  const { world } = arrange(on)
-  world.files.set(`${records}/activity/${unitSession}.json`, JSON.stringify({ v: 1, isTurn: false, at: world.clock.now() - 10 * minuteMs, isDialog: false, toolsError: 'registry closed' }))
-  seedUnreadMail(world, 6 * minuteMs)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual(['#12 is stalled: the mod\'s tools did not register in its session, so no mod prompt will start a turn, and a restart of its session retries the registration; read its pane.'])
-})
-
-// contract: a tools stall is one episode while its cause stands, so a unit the user drives by hand, whose activity keeps moving, is reported once
-test('a unit whose tools did not register is reported once while its activity moves', async ($, on) => {
-  const { world } = arrange(on)
-  const seedTools = (): void => { world.files.set(`${records}/activity/${unitSession}.json`, JSON.stringify({ v: 1, isTurn: true, at: world.clock.now(), isDialog: false, toolsError: 'registry closed' })) }
-  seedTools()
-  await runTicks($, world, 1)
-  seedTools()
-  await runTicks($, world, 1, true)
-  seedTools()
-  await runTicks($, world, 1, true)
-  expect(userReports(world)).toHaveLength(1)
-})
-
-// contract: unread mail younger than T is no stall, nor is mail a working unit has not reached yet
-test('mail younger than T, or waiting for a working unit, is not reported', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: false, ageMs: 0 })
-  seedUnreadMail(world, 2 * minuteMs)
-  await runTicks($, world, 1)
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  seedUnreadMail(world, 30 * minuteMs)
-  await runTicks($, world, 1, true)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: a unit herdr reports blocked on two ticks in a row is reported stalled once, naming herdr's blocked
-test('a unit herdr reports blocked is reported once', async ($, on) => {
-  const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  host.isBlocked = true
-  await runTicks($, world, 1)
-  expect(userReports(world)).toEqual([])
-  await runTicks($, world, 2, true)
-  expect(userReports(world)).toEqual(['#12 is stalled: herdr reports it blocked; read its pane.'])
-})
-
-// contract: a running turn with no tool or turn event for longer than T2 is reported stalled once, naming the clause
-test('a turn silent for longer than T2 is reported once', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: turnLimitMs })
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual(['#12 is stalled: its turn has shown no tool or turn event for over 65 min; read its pane.'])
-})
-
-// contract: a running record whose turn a reloaded load cannot vouch for is never reported as a silent turn, as no turn may be running
-test('an unknown running record silent past T2 is not reported as a silent turn', async ($, on) => {
-  const { world } = arrange(on)
-  world.files.set(`${records}/activity/${unitSession}.json`, JSON.stringify({ v: 1, isTurn: true, at: world.clock.now() - turnLimitMs, isDialog: false, isUnknown: true }))
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: recording whether the tools registered, failed or recovered, changes that field alone and keeps the record's reload uncertainty
-test('a registration outcome keeps an activity record unknown', async (_$, on) => {
-  const { world } = arrange(on)
-  const path = `${records}/activity/sid.json`
-  world.files.set(path, JSON.stringify({ v: 1, isTurn: false, at: world.clock.now(), isDialog: false, isUnknown: true, epoch: 3 }))
-  raiseFault('tools', { row: 'Tools', text: 'registry closed', cause: 'registry closed' })
-  await recordToolsOutcome(createTestPort(world))
-  const failed = JSON.parse(world.files.get(path) ?? '{}') as { isUnknown?: boolean; toolsError?: string }
-  clearFault('tools')
-  await recordToolsOutcome(createTestPort(world))
-  const recovered = JSON.parse(world.files.get(path) ?? '{}') as { isUnknown?: boolean; toolsError?: string }
-  expect({ failed: [failed.isUnknown, failed.toolsError], recovered: [recovered.isUnknown, recovered.toolsError] }).toEqual({ failed: [true, 'registry closed'], recovered: [true, undefined] })
-})
-
-// contract: a unit inside the longest legitimate Verify or Bash call, silent for up to T2, is never reported
-test('a unit inside a long Verify or Bash call is not reported', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: turnLimitMs - 2 * tickMs })
-  await runTicks($, world, 1)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: a unit that recovers is reported again when it stalls again
-test('a unit that recovers and stalls again is reported again', async ($, on) => {
-  const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  host.isBlocked = true
-  await runTicks($, world, 2)
-  host.isBlocked = false
-  await runTicks($, world, 1, true)
-  host.isBlocked = true
-  await runTicks($, world, 2, true)
-  expect(userReports(world)).toHaveLength(2)
-})
-
-// group: Dead unit vs dialog
-// contract: a unit whose recorded process ended is reported as dead, once, never as stalled, even while herdr still shows it blocked
-test('a unit whose process ended is reported dead, not stalled', async ($, on) => {
-  const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: turnLimitMs })
-  host.isBlocked = true
-  world.files.delete(`/proc/${unitProcess.pid}/stat`)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual(['#12 is dead: its session\'s process ended; spawn resumes it.'])
-})
-
-// contract: a unit held by a permission dialog, which already told the coordinator, is reported neither through herdr's blocked nor through its silent turn
-test('a unit stuck on a permission dialog is not reported again', async ($, on) => {
-  const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: turnLimitMs, isDialog: true })
-  host.isBlocked = true
-  await runTicks($, world, 1)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: herdr shows a permission dialog blocked before the engine's notification marks it, so a dialog that the next tick finds marked is never reported
-test('a permission dialog herdr shows blocked before its notification arrives is not reported', async ($, on) => {
-  const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  host.isBlocked = true
-  await runTicks($, world, 1)
-  seedActivity(world, { isTurn: true, ageMs: 0, isDialog: true })
-  await runTicks($, world, 2, true)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: a unit whose workspace its host no longer lists, as after merge_child closed it, is not watched
-test('a unit whose workspace is closed is not reported', async ($, on) => {
-  const { world, host } = arrange(on)
-  host.isOpen = false
-  world.files.delete(`/proc/${unitProcess.pid}/stat`)
-  await runTicks($, world, 1)
-  expect(userReports(world)).toEqual([])
-})
-
-// contract: a dead unit judged while the spawn lock is held is reported neither now nor lost: once the lock is released, it is reported dead once
-test('a dead unit seen under a held spawn lock is reported once the lock is released', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: false, ageMs: 0 })
-  world.files.delete(`/proc/${unitProcess.pid}/stat`)
-  holdSpawnLock(world)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual([])
-  expect(world.files.has(stallFile)).toBe(false)
-  releaseSpawnLock(world)
-  await runTicks($, world, 2, true)
-  expect(userReports(world)).toEqual(['#12 is dead: its session\'s process ended; spawn resumes it.'])
-})
-
 /**
  * Makes the spawn lock's state unreadable while the fault is on, as the lock script exits on a lock file it cannot open.
  * @param fault - Whether the fault is on.
  * @returns The world's failing runs.
  */
-const unreadableLock = (fault: { isOn: boolean }): Options => ({ failRun: argv => fault.isOn && argv[0] === 'perl' && argv[2] === 'list'
+const unreadableLock = (fault: Fault): Options => ({ failRun: argv => fault.isOn && argv[0] === 'perl' && argv[2] === 'list'
   ? { exitCode: 2, stderr: 'host-lock: cannot open lock: Is a directory' } : undefined })
 
-// contract: a unit the sweep cannot tell spawn is starting is reported to the user once, naming why and how to check, and that report is cleared once the sweep judges the unit again
-test('a unit the stall check cannot tell spawn is starting is reported once, and the report cleared once it can', async ($, on) => {
-  const fault = { isOn: true }
-  const { world } = arrange(on, unreadableLock(fault))
-  seedActivity(world, { isTurn: false, ageMs: 0 })
-  world.files.set(`${records}/spawn/12.starting`, 'sid')
-  await runTicks($, world, 3)
-  expect(userReports(world)).toEqual([expect.stringContaining('The mod cannot tell whether spawn is starting #12 (the lock ')])
-  expect(userReports(world)[0]).toContain('Check that no spawn of #12 is still running')
-  expect(world.files.has(stallFile)).toBe(true)
-  fault.isOn = false
-  await runTicks($, world, 1, true)
-  expect(world.files.has(stallFile)).toBe(false)
-  expect(userReports(world)).toHaveLength(1)
-})
-
-// contract: a dead unit whose spawn lock cannot be read is reported to the user once as undecided, never dropped, and reported dead once the lock reads
-test('a dead unit whose spawn lock cannot be read is reported once as undecided, then dead once the lock reads', async ($, on) => {
-  const fault = { isOn: true }
-  const { world } = arrange(on, unreadableLock(fault))
-  seedActivity(world, { isTurn: false, ageMs: 0 })
+// group: Dead units
+// contract: a unit whose host process is gone is reported dead once to the coordinator's mailbox, naming the issue and that spawn resumes it, even while herdr still shows it blocked
+test('a unit whose process ended is reported dead once to the coordinator, naming spawn', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'blocked'
   world.files.delete(`/proc/${unitProcess.pid}/stat`)
   await runTicks($, world, 3)
-  expect(userReports(world)).toEqual([expect.stringContaining('#12\'s session process has ended, but the mod cannot tell whether a close or retirement ended it on purpose')])
-  fault.isOn = false
-  await runTicks($, world, 2, true)
-  expect(userReports(world)).toEqual([expect.stringContaining('cannot tell'), '#12 is dead: its session\'s process ended; spawn resumes it.'])
+  expect(reports(world)).toEqual(['#12 is dead: its session\'s process ended; `spawn 12` resumes it.'])
+  expect(userMail(world)).toEqual([])
 })
 
-// contract: a dead unit whose workspace a close removed after the sweep listed it is not reported, and its stall record is cleared
+// contract: a unit whose workspace its host no longer lists, as after merge_child closed it, is not watched
+test('a unit whose workspace is closed is not reported', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.herdr.workspaces.splice(0)
+  world.files.delete(`/proc/${unitProcess.pid}/stat`)
+  await runTicks($, world, 1)
+  expect(reports(world)).toEqual([])
+})
+
+// contract: a dead unit judged while the spawn lock is held is reported neither now nor lost: once the lock is released, it is reported dead once
+test('a dead unit seen under a held spawn lock is reported once the lock is released', async ($, on) => {
+  const { world } = arrange(on)
+  world.files.delete(`/proc/${unitProcess.pid}/stat`)
+  holdSpawnLock(world)
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual([])
+  // why: an unjudged sweep keeps only its run in the stall record, under a key no report uses.
+  expect(JSON.parse(world.files.get(stallFile) ?? '{}')).toMatchObject({ stall: 'cannot-tell', key: 'unjudged:12' })
+  releaseSpawnLock(world)
+  await runTicks($, world, 2, true)
+  expect(reports(world)).toEqual(['#12 is dead: its session\'s process ended; `spawn 12` resumes it.'])
+})
+
+// contract: a dead unit whose spawn lock cannot be read is not judged, so it is neither reported dead nor dropped: it is reported dead once the lock reads
+test('a dead unit whose spawn lock cannot be read is reported dead once the lock reads', async ($, on) => {
+  const fault = { isOn: true }
+  const { world } = arrange(on, unreadableLock(fault))
+  world.files.delete(`/proc/${unitProcess.pid}/stat`)
+  await runTicks($, world, 3)
+  expect(reports(world)).toEqual([])
+  fault.isOn = false
+  await runTicks($, world, 2, true)
+  expect(reports(world)).toEqual(['#12 is dead: its session\'s process ended; `spawn 12` resumes it.'])
+})
+
+// contract: a dead unit whose workspace a close removed during the sweep, under the close's lifecycle token bump, is not reported; the next sweep, with the workspace unlisted, ends its unjudged run and reports nothing
 test('a dead unit whose workspace closed during the sweep is not reported', async (_$, on) => {
   const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: false, ageMs: 0 })
-  world.files.set(stallFile, JSON.stringify({ v: 1, session: unitSession, stall: 'turn', key: `${unitSession}:turn:1` }))
+  const turn = { v: 1, session: unitSession, stall: 'turn', key: `${unitSession}:turn:1` }
+  world.files.set(stallFile, JSON.stringify(turn))
   world.files.delete(`/proc/${unitProcess.pid}/stat`)
   host.isClosing = true
   await reportStalledUnits(createTestPort(world))
-  expect(userReports(world)).toEqual([])
-  expect(world.files.has(stallFile)).toBe(false)
-})
-
-// group: Activity record
-// contract: a unit's own mod records a turn as running from its start, a permission dialog as holding it, and the turn's end as idle
-test('a unit records its turn, its permission dialog and its turn end', async ($, on) => {
-  const { world } = arrange(on)
-  // why: the engine answers no classic hook itself; the session that hears the notification is the end of its chain.
-  on('classic.Notification', () => ({}))
-  world.chat.id = unitSession
-  const read = (): Record<string, unknown> => JSON.parse(world.files.get(`${records}/activity/${unitSession}.json`) ?? '{}') as Record<string, unknown>
-  await $.turn.start({ text: 'work', turnId: 't' })
-  expect(read()).toMatchObject({ isTurn: true, isDialog: false })
-  await $.classic.Notification({ message: 'Claude needs your permission to use Bash', notification_type: 'permission_prompt' } as never)
-  expect(read()).toMatchObject({ isTurn: true, isDialog: true })
-  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 't' })
-  expect(read()).toMatchObject({ isTurn: false, isDialog: false })
-})
-
-// contract: a session start records the unit idle, so a turn its crashed process left marked running never hides its unread mail from the stall check
-test('a resumed unit whose process crashed mid-turn is recorded idle at its start', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 10 * minuteMs })
-  world.chat.id = unitSession
-  // why: the resumed process can read its own identity, which tells it apart from the crashed one the host record names.
-  world.files.set('/proc/self/stat', buildStat(unitProcess.pid + 1, '9000'))
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  expect(JSON.parse(world.files.get(`${records}/activity/${unitSession}.json`) ?? '{}')).toMatchObject({ isTurn: false, isDialog: false })
-})
-
-// contract: a resumed process that cannot read its own identity never takes the turn its predecessor recorded for idle, and says why it holds
-test('a resumed unit that cannot read its own identity keeps the recorded turn and holds its prompts', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 10 * minuteMs })
-  world.chat.id = unitSession
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  expect(JSON.parse(world.files.get(`${records}/activity/${unitSession}.json`) ?? '{}')).toMatchObject({ isTurn: true })
-  expect(await readFlowStatus($)).toContain('could not read its own identity')
-})
-
-for (const [clause, stall] of [
-  ['mail', (world: World): void => { seedActivity(world, { isTurn: false, ageMs: 0 }); seedUnreadMail(world, 6 * minuteMs) }],
-  ['blocked', (world: World, host: FakeHost): void => { seedActivity(world, { isTurn: true, ageMs: 0 }); host.isBlocked = true }],
-  ['turn', (world: World): void => seedActivity(world, { isTurn: true, ageMs: turnLimitMs })],
-  ['dead', (world: World): void => { seedActivity(world, { isTurn: false, ageMs: 0 }); world.files.delete(`/proc/${unitProcess.pid}/stat`) }],
-] as const) {
-  // group: Reports across a coordinator restart
-  // contract: a stall still in place after a coordinator restart is not reported again
-  test(`a ${clause} stall still in place after a coordinator restart is not reported again`, async ($, on) => {
-    const { world, host } = arrange(on)
-    stall(world, host)
-    await runTicks($, world, 2)
-    expect(userReports(world)).toHaveLength(1)
-    await tickAfterRestart(world, 3)
-    expect(userReports(world)).toHaveLength(1)
-  })
-}
-
-// contract: a new episode of the same clause is reported without a healthy tick between: a new oldest unread message
-test('a new oldest unread message is a new mail stall, reported again', async ($, on) => {
-  const { world } = arrange(on)
-  seedActivity(world, { isTurn: false, ageMs: 0 })
-  seedUnreadMail(world, 6 * minuteMs)
-  await runTicks($, world, 1)
-  world.files.delete(`${records}/mail/12/new/m1.1.json`)
-  seedUnreadMail(world, 6 * minuteMs, 'm2')
-  await runTicks($, world, 1, true)
-  expect(userReports(world)).toHaveLength(2)
+  expect(reports(world)).toEqual([])
+  expect(JSON.parse(world.files.get(stallFile) ?? '{}')).toMatchObject({ ...turn, unjudged: expect.anything() })
+  host.isClosing = false
+  await reportStalledUnits(createTestPort(world))
+  expect(reports(world)).toEqual([])
+  expect(JSON.parse(world.files.get(stallFile) ?? '{}')).toEqual(turn)
 })
 
 // contract: a new episode of the same clause is reported without a healthy tick between: a dead unit whose recorded process changed
@@ -420,35 +244,225 @@ test('a dead unit whose recorded process changed is reported dead again', async 
   await runTicks($, world, 1)
   world.files.set(`${records}/host/${unitSession}.json`, JSON.stringify({ ...coordinatorHost, ...unitProcess, pidStart: '9000' }))
   await runTicks($, world, 1, true)
-  expect(userReports(world)).toEqual(['#12 is dead: its session\'s process ended; spawn resumes it.', '#12 is dead: its session\'s process ended; spawn resumes it.'])
+  expect(reports(world)).toEqual(['#12 is dead: its session\'s process ended; `spawn 12` resumes it.', '#12 is dead: its session\'s process ended; `spawn 12` resumes it.'])
 })
+
+// group: Blocked units
+// contract: a unit herdr reports blocked on two ticks in a row is reported stalled once, naming herdr's blocked
+test('a unit herdr reports blocked is reported once', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'blocked'
+  await runTicks($, world, 1)
+  expect(reports(world)).toEqual([])
+  await runTicks($, world, 2, true)
+  expect(reports(world)).toEqual(['#12 is stalled: herdr reports it blocked; read its pane with `unit_read 12`.'])
+})
+
+// contract: a unit herdr reports blocked on a known dialog is reported naming the dialog and the dismiss_dialog call that clears it, and that call clears it
+test('a unit blocked on a known dialog is reported naming it, and dismiss_dialog clears it', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'blocked'
+  host.herdr.screen = dockScreen(dialogScreens['exit-background-work'] ?? [])
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual(['#12 is stalled: herdr reports it blocked; its pane shows the exit-with-background-work dialog (exit-background-work): '
+    + '`dismiss_dialog 12 exit-background-work` clears it with Esc.'])
+  expect(await callModTool($, 'dismiss_dialog', { number: 12, dialog: 'exit-background-work' })).toMatchObject({ isError: false, text: expect.stringContaining('Sent Esc to #12') })
+  expect(paneCalls(world).filter(([verb]) => verb === 'send-keys')).toEqual([['send-keys', 'esc']])
+})
+
+// contract: a unit that recovers is reported again when it stalls again
+test('a unit that recovers and stalls again is reported again', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'blocked'
+  await runTicks($, world, 2)
+  host.agent.status = 'working'
+  await runTicks($, world, 1, true)
+  host.agent.status = 'blocked'
+  await runTicks($, world, 2, true)
+  expect(reports(world)).toHaveLength(2)
+})
+
+// group: Silent turns
+// contract: a unit herdr reports working whose transcript has not changed for longer than T2 is reported stalled once, naming the clause
+test('a working unit whose transcript is older than T2 is reported once', async ($, on) => {
+  const { world } = arrange(on)
+  seedTranscript(world, turnLimitMs)
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual(['#12 is stalled: herdr reports it working, and its transcript has not changed for over 65 min; read its pane with `unit_read 12`.'])
+})
+
+// contract: a unit inside the longest legitimate Verify or Bash call, its transcript still for up to T2, is never reported, nor is an idle unit whose transcript is old
+test('a unit inside a long Verify or Bash call, or idle with an old transcript, is not reported', async ($, on) => {
+  const { world, host } = arrange(on)
+  seedTranscript(world, turnLimitMs - 2 * tickMs)
+  await runTicks($, world, 1)
+  host.agent.status = 'idle'
+  seedTranscript(world, 2 * turnLimitMs)
+  await runTicks($, world, 1, true)
+  expect(reports(world)).toEqual([])
+})
+
+// group: Unread mail
+// contract: a live unit herdr reports idle, holding a message unread for longer than T, is reported once to the coordinator as interrupted or held, and no prompt is entered in the unit
+test('an idle unit holding unread mail past T is reported interrupted or held, and not woken', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'idle'
+  seedUnreadMail(world, 6 * minuteMs)
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual(['#12 is interrupted or held: herdr reports it idle with mail unread for over 5 min, and the mod does not wake it; read its pane with `unit_read 12`.'])
+  expect(paneCalls(world).filter(([verb]) => verb !== 'read')).toEqual([])
+})
+
+// contract: unread mail younger than T is no stall, nor is mail a working unit has not reached yet
+test('mail younger than T, or waiting for a working unit, is not reported', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'idle'
+  seedUnreadMail(world, 2 * minuteMs)
+  await runTicks($, world, 1)
+  host.agent.status = 'working'
+  seedUnreadMail(world, 30 * minuteMs)
+  await runTicks($, world, 1, true)
+  expect(reports(world)).toEqual([])
+})
+
+// contract: a retried message is aged from its redelivery, the time of its file in new/: an old send time with a fresh file is no stall
+test('a retried message whose file was redelivered is not reported', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'idle'
+  seedUnreadMail(world, minuteMs, 'm1', 20 * minuteMs)
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual([])
+})
+
+// contract: a new episode of the same clause is reported without a healthy tick between: a new oldest unread message
+test('a new oldest unread message is a new mail stall, reported again', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'idle'
+  seedUnreadMail(world, 6 * minuteMs)
+  await runTicks($, world, 1)
+  world.files.delete(`${mailBox(12)}/new/m1.1.json`)
+  seedUnreadMail(world, 6 * minuteMs, 'm2')
+  await runTicks($, world, 1, true)
+  expect(reports(world)).toHaveLength(2)
+})
+
+// contract: a spawned unit with no process record is still judged: mail it holds unread past T while idle is a stall, and the report names the dialog its pane shows
+test('a unit with no process record holding mail past T is reported, naming the dialog its pane shows', async ($, on) => {
+  const { world, host } = arrange(on)
+  world.files.delete(`${records}/host/${unitSession}.json`)
+  host.agent.status = 'idle'
+  host.herdr.screen = dockScreen(dialogScreens['settings-error'] ?? [])
+  seedUnreadMail(world, 6 * minuteMs)
+  await runTicks($, world, 1)
+  expect(reports(world)).toEqual(['#12 is interrupted or held: herdr reports it idle with mail unread for over 5 min, and the mod does not wake it; its pane shows the Settings Error dialog '
+    + '(settings-error): the mod sends it no key: the user answers it in the unit\'s pane.'])
+})
+
+// contract: a unit just spawned, with no process record yet, is not reported while its start assignment is young
+test('a unit just spawned, with no process record yet, is not reported', async ($, on) => {
+  const { world, host } = arrange(on)
+  world.files.delete(`${records}/host/${unitSession}.json`)
+  host.agent.status = 'idle'
+  seedUnreadMail(world, minuteMs)
+  await runTicks($, world, 2)
+  expect(reports(world)).toEqual([])
+})
+
+// group: Facts that cannot be read
+// contract: an unreadable herdr answer makes the unit's liveness unknown: the coordinator is told once that it cannot tell, and no report claims the unit dead or idle
+test('an unreadable herdr answer is reported once as unknown, never as dead or idle', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.isDown = true
+  host.agent.status = 'idle'
+  seedUnreadMail(world, 6 * minuteMs)
+  await runTicks($, world, 3)
+  expect(reports(world)).toEqual([expect.stringContaining('The mod cannot tell whether #12 is live, idle or stalled: #12\'s herdr workspace and session are unreadable')])
+  expect(reports(world)[0]).toContain('no server')
+})
+
+// contract: an unreadable host record makes the unit's liveness unknown: the coordinator is told once that it cannot tell, and the unit is never reported dead
+test('an unreadable host record is reported once as unknown, never as dead', async ($, on) => {
+  const path = `${records}/host/${unitSession}.json`
+  const { world } = arrange(on, { failRead: file => file === path })
+  world.files.delete(`/proc/${unitProcess.pid}/stat`)
+  await runTicks($, world, 3)
+  expect(reports(world)).toEqual([expect.stringContaining(`The mod cannot tell whether #12 is live, idle or stalled: the host record ${path} is unreadable`)])
+})
+
+// contract: a working unit whose transcript cannot be found has its silent turn unknown: the coordinator is told once, and no silent turn is claimed
+test('a working unit whose transcript cannot be read is reported once as unknown, never as a silent turn', async ($, on) => {
+  const { world } = arrange(on)
+  world.files.delete(transcript)
+  await runTicks($, world, 3)
+  expect(reports(world)).toEqual([expect.stringContaining(`The mod cannot tell whether #12 is live, idle or stalled: ${unitSession}'s transcript is unreadable`)])
+})
+
+// group: No activity record
+// contract: a unit's own session, through its start, a turn, a reload of its mod mid-turn and a tool call after it, writes no activity record, and the coordinator then reports no uncertain stall for mail older than T while herdr shows the unit working
+test('a unit reloaded mid-turn writes no activity record and is reported no uncertain stall', async (_$, on) => {
+  const { world, host } = arrange(on)
+  world.chat.id = unitSession
+  const harness = createModuleHarness(world)
+  await newProcess(harness)
+  await handleTurnStart(harness.port, { text: 'work', turnId: 't1' } as never, (async () => ({})) as never)
+  await reloadModule(harness)
+  await handleToolCall(harness.port, { tool: 'Read', input: { file_path: '/repo/README.md' }, tool_use_id: 'read-1' } as never, async () => ({ result: 'read' }) as never)
+  await world.clock.settle()
+  // why: the harness runs the unit as a process of its own, whose stat the coordinator reads to judge it live.
+  world.files.set(`/proc/${harness.pid}/stat`, buildStat(harness.pid, String(harness.pid * 10)))
+  world.chat.id = 'sid'
+  host.agent.status = 'working'
+  seedUnreadMail(world, 6 * minuteMs)
+  await tickRestarted(world, 2)
+  expect([...world.files.keys()].filter(path => path.includes('/activity/'))).toEqual([])
+  expect(reports(world)).toEqual([])
+})
+
+// contract: a unit whose unread mail cannot be read has its mail unknown: it is never reported as holding no mail nor told as a stall of its own, which the idle clause carries as unknown, and its stall record is kept
+test('unread mail that cannot be read is never taken for no mail, and its stall record is kept', async ($, on) => {
+  const directory = `${mailBox(12)}/new`
+  const fault = { isOn: false }
+  const { world, host } = arrange(on, { listFails: path => fault.isOn && path === directory })
+  host.agent.status = 'idle'
+  seedUnreadMail(world, 6 * minuteMs)
+  await runTicks($, world, 1)
+  expect(reports(world)).toHaveLength(1)
+  fault.isOn = true
+  await runTicks($, world, 3, true)
+  expect(reports(world)).toEqual([expect.stringContaining('is interrupted or held')])
+  expect(world.files.has(stallFile)).toBe(true)
+  fault.isOn = false
+  await runTicks($, world, 1, true)
+  expect(reports(world)).toHaveLength(1)
+})
+
+for (const [clause, stall] of [
+  ['mail', (world: World, host: FakeHost): void => { host.agent.status = 'idle'; seedUnreadMail(world, 6 * minuteMs) }],
+  ['blocked', (_world: World, host: FakeHost): void => { host.agent.status = 'blocked' }],
+  ['turn', (world: World): void => seedTranscript(world, turnLimitMs)],
+  ['dead', (world: World): void => { world.files.delete(`/proc/${unitProcess.pid}/stat`) }],
+] as const) {
+  // group: Reports across a coordinator restart
+  // contract: a stall still in place after a coordinator restart is not reported again
+  test(`a ${clause} stall still in place after a coordinator restart is not reported again`, async ($, on) => {
+    const { world, host } = arrange(on)
+    stall(world, host)
+    await runTicks($, world, 2)
+    expect(reports(world)).toHaveLength(1)
+    await tickAfterRestart(world, 3)
+    expect(reports(world)).toHaveLength(1)
+  })
+}
 
 // contract: a stall record that cannot be read counts as none, so the stall is reported again rather than lost
 test('a corrupt stall record leads to a new report', async ($, on) => {
   const { world, host } = arrange(on)
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  host.isBlocked = true
+  host.agent.status = 'blocked'
   await runTicks($, world, 2)
   world.files.set(stallFile, 'not json')
   await tickAfterRestart(world, 2)
-  expect(userReports(world)).toHaveLength(2)
+  expect(reports(world)).toHaveLength(2)
 })
-
-/**
- * Reads the messages delivered to the user's mailbox.
- * @param world - The world.
- * @returns Each message's kind, body and options.
- */
-const userMail = (world: World): Array<{ kind: string; body: string; options: string[] }> =>
-  [...world.files.entries()].filter(([path]) => path.startsWith(`${records}/mail/user/new/`)).map(([, text]) => JSON.parse(text) as { kind: string; body: string; options: string[] })
-
-/**
- * Lists the herdr calls that read a unit's screen or send it a key.
- * @param world - The world.
- * @returns Each call's verb and its last argument.
- */
-const paneCalls = (world: World): string[][] =>
-  world.herdrCalls.filter(call => call.argv[1] === 'agent' && (call.argv[2] === 'read' || call.argv[2] === 'send-keys')).map(call => [call.argv[2] ?? '', call.argv.at(-1) ?? ''])
 
 /**
  * Stalls the unit on a silent turn while its pane shows a screen, and lets the coordinator report it.
@@ -459,45 +473,35 @@ const paneCalls = (world: World): string[][] =>
  * @returns Once the report was sent.
  */
 async function stallOn($: Engine, world: World, host: FakeHost, rows: string[]): Promise<void> {
-  host.screen = dockScreen(rows)
-  seedActivity(world, { isTurn: true, ageMs: turnLimitMs })
+  host.herdr.screen = dockScreen(rows)
+  seedTranscript(world, turnLimitMs)
   await runTicks($, world, 1)
 }
 
 // group: Naming the dialog
-// contract: a stalled unit's report names the catalogued dialog its pane shows and says that dismiss_dialog clears it with Esc
+// contract: a stalled unit's report names the catalogued dialog its pane shows and the dismiss_dialog call that clears it with Esc
 test('a stall on the exit-with-background-work dialog is reported naming it', async ($, on) => {
   const { world, host } = arrange(on)
   await stallOn($, world, host, dialogScreens['exit-background-work'] ?? [])
-  expect(userReports(world)).toEqual(['#12 is stalled: its turn has shown no tool or turn event for over 65 min; its pane shows the exit-with-background-work dialog '
-    + '(exit-background-work): dismiss_dialog exit-background-work clears it with Esc.'])
+  expect(reports(world)).toEqual(['#12 is stalled: herdr reports it working, and its transcript has not changed for over 65 min; its pane shows the exit-with-background-work dialog '
+    + '(exit-background-work): `dismiss_dialog 12 exit-background-work` clears it with Esc.'])
+})
+
+// contract: a stalled unit whose visible screen herdr cannot read is still reported, its report naming no dialog
+test('a stall whose screen read fails is reported with no dialog named', async ($, on) => {
+  const { world } = arrange(on, { failRun: argv => argv.join(' ').startsWith('herdr agent read') && argv.includes('visible') ? { exitCode: 1, stderr: 'no pane' } : undefined })
+  seedTranscript(world, turnLimitMs)
+  await runTicks($, world, 1)
+  expect(reports(world)).toEqual([expect.stringContaining('#12 is stalled: herdr reports it working, and its transcript has not changed for over 65 min')])
+  expect(reports(world)[0]).not.toContain('its pane shows')
+  expect(world.herdrCalls.some(call => call.argv.join(' ').startsWith('herdr agent read'))).toBe(true)
 })
 
 // contract: a dialog the catalogue allows no key on is named, and the report says the mod sends it none
 test('a stall on the Settings Error dialog is named, with no key offered', async ($, on) => {
   const { world, host } = arrange(on)
   await stallOn($, world, host, dialogScreens['settings-error'] ?? [])
-  expect(userReports(world)[0]).toContain('its pane shows the Settings Error dialog (settings-error): the mod sends it no key: answer it in the unit\'s pane.')
-})
-
-// contract: a spawned unit with no process record is still judged: mail it holds unread past T is a stall, and the report names the dialog its pane shows
-test('a unit with no process record holding mail past T is reported, naming the dialog its pane shows', async ($, on) => {
-  const { world, host } = arrange(on)
-  world.files.delete(`${records}/host/${unitSession}.json`)
-  host.screen = dockScreen(dialogScreens['settings-error'] ?? [])
-  seedUnreadMail(world, 6 * minuteMs)
-  await runTicks($, world, 1)
-  expect(userReports(world)).toEqual([`#12 is stalled: it has held mail unread for over 5 min and its turn state is unknown: its session left no readable activity record at ${records}/activity/${unitSession}.json; its pane shows the Settings Error dialog (settings-error): `
-    + 'the mod sends it no key: answer it in the unit\'s pane.'])
-})
-
-// contract: a unit just spawned, with no process record or activity yet, is not reported while its start assignment is young
-test('a unit just spawned, with no process record or activity yet, is not reported', async ($, on) => {
-  const { world } = arrange(on)
-  world.files.delete(`${records}/host/${unitSession}.json`)
-  seedUnreadMail(world, minuteMs)
-  await runTicks($, world, 2)
-  expect(userReports(world)).toEqual([])
+  expect(reports(world)[0]).toContain('its pane shows the Settings Error dialog (settings-error): the mod sends it no key: the user answers it in the unit\'s pane.')
 })
 
 // contract: an unknown dialog is never touched: it becomes a question to the user carrying the pane excerpt, and no key is sent
@@ -515,16 +519,15 @@ test('an unknown dialog becomes a question to the user with the excerpt, and not
 // contract: no detection path reads a pane: a unit that is not stalled, or dead, is never read, and a reported stall is read once, not on every tick
 test('only identification after a stall report reads the pane, once per report', async ($, on) => {
   const { world, host } = arrange(on)
-  host.screen = dockScreen(dialogScreens['exit-background-work'] ?? [])
-  seedActivity(world, { isTurn: true, ageMs: 0 })
-  host.isBlocked = true
+  host.herdr.screen = dockScreen(dialogScreens['exit-background-work'] ?? [])
+  host.agent.status = 'blocked'
   await runTicks($, world, 1)
   expect(paneCalls(world)).toEqual([])
   await runTicks($, world, 3, true)
   expect(paneCalls(world)).toEqual([['read', 'visible']])
   world.files.delete(`/proc/${unitProcess.pid}/stat`)
   await runTicks($, world, 2, true)
-  expect(userReports(world).at(-1)).toContain('is dead')
+  expect(reports(world).at(-1)).toContain('is dead')
   expect(paneCalls(world)).toEqual([['read', 'visible']])
 })
 
@@ -548,8 +551,22 @@ for (const [name, named, args] of [
   test(`dismiss_dialog refuses ${name}`, async ($, on) => {
     const { world, host } = arrange(on)
     await stallOn($, world, host, dialogScreens[named] ?? [])
-    expect(userReports(world)[0]).toContain(`(${named})`)
+    expect(reports(world)[0]).toContain(`(${named})`)
     expect((await callModTool($, 'dismiss_dialog', { number: 12, ...args })).isError).toBe(true)
+    expect(paneCalls(world).filter(([verb]) => verb === 'send-keys')).toEqual([])
+  })
+}
+
+for (const [name, command] of [['workspace list', 'herdr workspace list'], ['screen read', 'herdr agent read']] as const) {
+  // contract: dismiss_dialog whose herdr workspace list or screen read fails names that read and sends no key
+  test(`dismiss_dialog whose ${name} fails names the read and sends no key`, async ($, on) => {
+    const fault = { isOn: false }
+    const { world, host } = arrange(on, { failRun: argv => fault.isOn && argv.join(' ').startsWith(command) ? { exitCode: 1, stderr: 'no server' } : undefined })
+    await stallOn($, world, host, dialogScreens['exit-background-work'] ?? [])
+    fault.isOn = true
+    const outcome = await callModTool($, 'dismiss_dialog', { number: 12, dialog: 'exit-background-work' })
+    expect(outcome).toEqual({ isError: true, text: expect.stringContaining(`${command}: exit 1: no server`) })
+    expect(outcome.text).toContain('no key sent')
     expect(paneCalls(world).filter(([verb]) => verb === 'send-keys')).toEqual([])
   })
 }
@@ -558,7 +575,81 @@ for (const [name, named, args] of [
 test('dismiss_dialog refuses a pane that changed since the report', async ($, on) => {
   const { world, host } = arrange(on)
   await stallOn($, world, host, dialogScreens['exit-background-work'] ?? [])
-  host.screen = dockScreen(noDialog)
+  host.herdr.screen = dockScreen(noDialog)
   expect(await callModTool($, 'dismiss_dialog', { number: 12, dialog: 'exit-background-work' })).toMatchObject({ isError: true, text: expect.stringContaining('no longer shows') })
   expect(paneCalls(world).filter(([verb]) => verb === 'send-keys')).toEqual([])
+})
+
+// contract: R7 — a report the coordinator's tick writes lands in its own new/ as <id>.<attempt>.json from its own coordinator address, the mail the coordinator monitor rings for, and no nudge is sent for it
+test('a stall report is self-written mail in the coordinator\'s own new/, which its monitor rings for, and sends no nudge', async ($, on) => {
+  const { world, host } = arrange(on)
+  host.agent.status = 'blocked'
+  world.files.delete(`/proc/${unitProcess.pid}/stat`)
+  await runTicks($, world, 3)
+  const written = [...world.files.entries()].filter(([path]) => path.startsWith(`${coordinatorBox}/new/`))
+    .map(([path, text]) => ({ name: path.slice(`${coordinatorBox}/new/`.length), from: (JSON.parse(text) as { from: string }).from }))
+  expect(written).toHaveLength(1)
+  expect(written[0]!.name).toMatch(/^[\w-]+\.\d+\.json$/)
+  expect(written[0]!.from).toBe('coordinator-sid')
+  expect(world.sends).toEqual([])
+})
+
+/**
+ * Makes the repository root unreadable while the fault is on.
+ * @param fault - Whether the fault is on.
+ * @returns The world's failing runs.
+ */
+const unreadableRoot = (fault: Fault): Options => ({ failRun: argv => fault.isOn ? failRootRead(argv) : undefined })
+
+// group: Watchdog paused
+// contract: regression: while the repository root is unreadable the watchdog tells the coordinator once that it is paused, judges no unit on the default timeout and keeps every stall record
+test('a coordinator whose repository root is unreadable is told once that the stall watchdog paused, and no unit is judged', async ($, on) => {
+  const fault = { isOn: true }
+  const { world } = arrange(on, unreadableRoot(fault))
+  seedTranscript(world, turnLimitMs)
+  const seeded = JSON.stringify({ v: 1, session: unitSession, stall: 'blocked', key: 'seeded' })
+  world.files.set(stallFile, seeded)
+  await runTicks($, world, 3)
+  const told = reports(world)
+  expect(told).toHaveLength(1)
+  expect(told[0]?.startsWith(`stall watchdog paused: ${rootUnreadable}`)).toBe(true)
+  expect(told[0]).toContain('check git rev-parse --show-toplevel')
+  expect(told[0]).toContain('No unit is judged stalled or dead until the read succeeds.')
+  expect(world.files.get(stallFile)).toBe(seeded)
+})
+
+// contract: new contract: the first tick whose root read succeeds tells the coordinator once that the watchdog resumed and removes the pause record, so a later outage is told again
+test('a stall watchdog that resumes says so once and removes its pause, and a second outage is reported again', async ($, on) => {
+  const fault = { isOn: true }
+  const { world } = arrange(on, unreadableRoot(fault))
+  await runTicks($, world, 2)
+  expect(world.files.has(pauseFile)).toBe(true)
+  fault.isOn = false
+  await runTicks($, world, 2, true)
+  expect(world.files.has(pauseFile)).toBe(false)
+  fault.isOn = true
+  await runTicks($, world, 2, true)
+  const told = reports(world)
+  expect(told).toHaveLength(3)
+  expect(told[0]?.startsWith('stall watchdog paused: ')).toBe(true)
+  expect(told[1]?.startsWith('stall watchdog resumed')).toBe(true)
+  expect(told[2]?.startsWith('stall watchdog paused: ')).toBe(true)
+})
+
+// contract: regression: one judgement reads the repository root once, so a fault on a second read never judges units on the default timeout
+test('a stall check whose root reads once and then would fail keeps the working tree\'s timeout and reports no unit', async ($, on) => {
+  const fault = { isOn: false, reads: 0 }
+  const { world } = arrange(on, { failRun: argv => {
+    if (fault.isOn && argv.join(' ') === 'git --no-optional-locks rev-parse --show-toplevel') fault.reads += 1
+    return fault.reads > 1 ? failRootRead(argv) : undefined
+  } })
+  world.files.set(`${root}/.claude/working-agreement.json`, JSON.stringify({ always: [['./scripts/check.sh']], timeoutMinutes: 120 }))
+  // why: past the default timeout's limit, within the 120-minute config's, so only a fallback to the default reports it.
+  seedTranscript(world, 2 * turnLimitMs)
+  await runTicks($, world, 0)
+  fault.isOn = true
+  await reportStalledUnits(createTestPort(world))
+  fault.reads = 0
+  await reportStalledUnits(createTestPort(world))
+  expect(reports(world)).toEqual([])
 })

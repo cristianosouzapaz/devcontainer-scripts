@@ -1,13 +1,19 @@
 import type { CommandRunResult, On, PromptOrigin, SkillPromptArgs, ToolCallResult } from 'claude-code'
 import { expect } from 'claude-code/testing'
-import type { Engine, Mounted } from 'claude-code/testing'
+import type { Engine, MockClock, Mounted } from 'claude-code/testing'
 import type { FlowStepState, FlowView } from '../../types'
+import type { EnginePort } from '../../hooks/core/engine-port'
 import { locatePosition } from '../../hooks/core/position'
-import { readSession } from '../../hooks/core/record-store'
-import { verifyFile } from './builders'
+import { readGit } from '../../hooks/core/repository'
+import type { GitState } from '../../hooks/lib/git'
+import { readSession } from '../../hooks/core/session-records'
+import { buildPullRequest, verifyFile } from './builders'
 import { keyWidth } from '../../hooks/ui/theme'
-import { common, createTestPort, root } from './world'
-import type { World } from './world'
+import { common, createTestPort, dispatchCommand, root } from './world'
+import type { Checkout, Options, World } from './world'
+
+/** What a flow test hands the delivery: its checkout and GitHub answers to change, its clock, the views published and the user's terminal approval. */
+interface DeliveryFixture { git: Checkout; options: Options; clock: MockClock; views: World['views']; approveConfig: World['approveConfig'] }
 
 // why: the engine types leave out the timer globals, yet only real time is charged to a hook's ten-second budget.
 declare function setTimeout(handler: () => void, delayMs: number): unknown
@@ -26,6 +32,9 @@ export interface ToolOutcome { text: string; isError: boolean; deny?: string }
 /** The environment of a session inside herdr, where every re-read reports the sidebar tokens. */
 export const inside = { HERDR_ENV: '1', HERDR_PANE_ID: 'pane id' }
 
+/** The words every refusal or row names a failed root read with. */
+export const rootUnreadable = 'the repository root is unreadable'
+
 /**
  * Runs `/flow` with these arguments, typed at the prompt unless another origin is given.
  *
@@ -35,7 +44,19 @@ export const inside = { HERDR_ENV: '1', HERDR_PANE_ID: 'pane id' }
  * @returns What the command answered.
  */
 export function runFlowCommand($: Engine, args: string, origin: PromptOrigin = { kind: 'composer' }): Promise<CommandRunResult> {
-  return $.command.run({ command: 'flow', args, origin, presentation: { isFullscreen: false, columns: 80 } })
+  return dispatchCommand(() => $.command.run({ command: 'flow', args, origin, presentation: { isFullscreen: false, columns: 80 } }))
+}
+
+/**
+ * Takes the prompt box's draft as the user does by entering it, which leaves the box empty.
+ *
+ * @param world - The world whose box holds the draft.
+ * @returns The draft the box held.
+ */
+export function takeDraft(world: Pick<World, 'box'>): string {
+  const { text } = world.box
+  Object.assign(world.box, { text: '', cursor: 0 })
+  return text
 }
 
 /**
@@ -72,6 +93,28 @@ export const readPromptContext = async ($: Engine): Promise<string> =>
  */
 export const enterOwnPrompt = async ($: Engine, prompt: string): Promise<string> =>
   ((await $.classic.UserPromptSubmit({ prompt, permission_mode: 'default' } as never)) as { additionalContext?: string[] }).additionalContext?.join('\n') ?? ''
+
+/**
+ * Frames texts as the engine frames peer messages that enter as one prompt.
+ *
+ * @param texts - The messages' texts.
+ * @returns The prompt.
+ */
+export const peerPrompt = (...texts: string[]): string =>
+  texts.map(text => `<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="peer" from-mode="prompting">\n${text}\n</cross-session-message>`).join('\n')
+
+/**
+ * Enters the nudge of the world's latest send as the peer prompt it wakes its receiver with.
+ *
+ * @param $ - The test's engine.
+ * @param world - The world, whose latest send is the nudge.
+ * @returns The context it entered with, joined, or '' when there is none.
+ */
+export const enterNudge = async ($: Engine, world: Pick<World, 'sends'>): Promise<string> => {
+  const sent = world.sends.at(-1)
+  if (!sent) throw new Error('no nudge was sent')
+  return enterOwnPrompt($, peerPrompt(sent.text))
+}
 
 /**
  * Names the step the prompt context calls current.
@@ -220,7 +263,7 @@ export async function expectText(pane: Mounted<'terminal', 'Pane'>, text: string
  * @param displayed - The holder of the view.
  */
 export function serveDisplayed(on: On, displayed: { value: FlowView }): void {
-  on('state.get', { plugin: 'working-agreement', key: 'view' }, () => ({ value: { value: { seq: 0, view: displayed.value }, version: 0 } }))
+  on('state.get', { plugin: 'working-agreement', key: 'view' }, () => ({ value: { value: displayed.value, version: 0 } }))
 }
 
 /**
@@ -280,8 +323,22 @@ export async function readRevision(world: World, revision: string): Promise<stri
  * @param delayMs - How long.
  * @returns Once the time passed.
  */
-export function waitReal(delayMs: number): Promise<void> {
+function waitReal(delayMs: number): Promise<void> {
   return new Promise<void>(resolve => { setTimeout(resolve, delayMs) })
+}
+
+/**
+ * Stands in for a reload at the engine's view store: until this load publishes, the store holds the empty view an earlier load published,
+ * as the store a reload leaves behind; the kit cannot reload the mod itself.
+ * @param on - The test's on.
+ */
+export function seedEarlierLoadView(on: On): void {
+  const earlier = { isStanding: true }
+  on('state.get', { plugin: 'working-agreement', key: 'view' }, async (_$, e, next) => {
+    const read = await next(e) as { value: { value?: unknown; version: number } }
+    return (earlier.isStanding ? { ...read, value: { ...read.value, value: null } } : read) as never
+  })
+  on('state.set', { plugin: 'working-agreement', key: 'view' }, (_$, e, next) => { earlier.isStanding = false; return next(e) })
 }
 
 /**
@@ -325,6 +382,15 @@ export function holdSpawnLock(world: World): void {
 }
 
 /**
+ * Waits until a holder the test started queues behind the held spawn lock, so a test drives the wait without settling across it.
+ * @param world - The test world.
+ * @returns Once the holder waits in the queue.
+ */
+export function awaitSpawnWaiter(world: World): Promise<void> {
+  return world.hostLocks.queued(`${common}/working-agreement/locks/spawn`)
+}
+
+/**
  * Ends the other session's hold on the spawn lock that holdSpawnLock made, as its process ending would.
  * @param world - The test world.
  */
@@ -332,4 +398,81 @@ export function releaseSpawnLock(world: World): void {
   const lock = `${common}/working-agreement/locks/spawn`
   const holder = world.hostLocks.queues.get(lock)?.find(ticket => ticket.id === 'holder')
   if (holder) world.hostLocks.end(lock, holder)
+}
+
+/**
+ * Drives approved verification through an open, green PR and its merged conclusion.
+ * @param $ - The test engine.
+ * @param fixture - The checkout and GitHub responses to mutate, clock, published pane views and the user's terminal approval.
+ * @param prFields - Fields that vary from the default PR closing the declared issues.
+ * @returns Once every delivery transition and the merged conclusion are asserted.
+ */
+export async function completeDelivery($: Engine, fixture: DeliveryFixture, prFields: Parameters<typeof buildPullRequest>[0] = {}): Promise<void> {
+  approveVerify(fixture)
+  expect((await $.tool.call({ tool: 'mcp__working-agreement__verify' })).result).toContain('Verify passed')
+  expect(readPaneCurrentStep(fixture.views)).toBe('Commit')
+  const committed = { ...fixture.git.graph!, refs: { ...fixture.git.graph!.refs, feat: 'c1' } }
+  Object.assign(fixture.git, { graph: committed, dirty: {}, isDirty: false, changed: [], tree: undefined })
+  expect(await readCurrentStep($)).toBe('PR')
+  Object.assign(fixture.options, { prs: [buildPullRequest(prFields)], statuses: { c1: [{ context: 'test', state: 'success' }] } })
+  await fixture.clock.advance(61000)
+  expect(await readCurrentStep($)).toBeUndefined()
+  Object.assign(fixture.git, { graph: { ...committed, refs: { ...committed.refs, main: 'c1', 'origin/main': 'c1' } } })
+  Object.assign(fixture.options, { prs: [buildPullRequest({ ...prFields, state: 'MERGED' })] })
+  const merged = await readFlowStatus($)
+  expect(merged).toContain('✓ PR #5 · merged')
+  expect(merged).toContain('Start new session: /clear')
+}
+
+/**
+ * Lets the session's periodic tick run a number of times, each a full period apart, settling the work each one wakes.
+ * @param world - The world.
+ * @param count - How many ticks.
+ * @returns Once they ran.
+ */
+export async function advanceTicks(world: Pick<World, 'clock'>, count: number): Promise<void> {
+  if (count <= 0) return
+  await world.clock.advance(61000)
+  await world.clock.settle()
+  await advanceTicks(world, count - 1)
+}
+
+/**
+ * Reads the git state of a world whose repository root reads, failing the test otherwise.
+ * @param port - The engine calls.
+ * @returns The found git state.
+ */
+export async function readFoundGit(port: EnginePort): Promise<GitState> {
+  const read = await readGit(port)
+  if (read.kind !== 'found') throw new Error(`the git state was not found: ${JSON.stringify(read)}`)
+  return read.value
+}
+
+/**
+ * Fails exactly the mod's repository-root read, as a broken repository does, with the discovery walk answering unreadable; every other
+ * git read answers. Arm it through a world's `failRun` before the target reads.
+ * @param argv - The argv the world runs.
+ * @returns The failure for the root read and the walk; undefined for any other argv.
+ */
+export const failRootRead: NonNullable<Options['failRun']> = argv => argv.join(' ') === 'git --no-optional-locks rev-parse --show-toplevel'
+  ? { exitCode: 128, stderr: 'fatal: unable to read HEAD' }
+  : argv[0] === 'perl' && !!argv[1]?.endsWith('/scripts/git-discovery.pl') ? { exitCode: 0, stdout: `unreadable ${root}/.git\n` } : undefined
+
+/**
+ * Moves the world's clock a second at a time until a call settles, so a host command the world never answers ends at the mod's own deadline.
+ * @param world - The world.
+ * @param pending - The call.
+ * @param seconds - The most seconds to move.
+ * @returns The call's result.
+ */
+export async function settleWhileClockRuns<T>(world: World, pending: Promise<T>, seconds = 60): Promise<T> {
+  const state = { isDone: false }
+  const watched = pending.finally(() => { state.isDone = true })
+  const step = async (left: number): Promise<void> => {
+    if (left <= 0 || state.isDone) return
+    await world.clock.advance(1000)
+    await step(left - 1)
+  }
+  await step(seconds)
+  return watched
 }

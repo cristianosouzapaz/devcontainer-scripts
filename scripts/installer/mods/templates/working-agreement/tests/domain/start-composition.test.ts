@@ -1,7 +1,7 @@
 import { expect } from 'claude-code/testing'
 
 import { flowDefinitions } from '../../hooks/domain/flow-definitions'
-import { composeStart } from '../../hooks/domain/instruction'
+import { composeFlowLine, composeStart } from '../../hooks/domain/instruction'
 import type { Session, Unit } from '../../hooks/domain/records'
 import type { Position, StepState } from '../../hooks/domain/step-states'
 import { test } from '../support/kit'
@@ -18,7 +18,7 @@ const slice = { base: 'a', end: 'b', tree: 'b', baseTree: 'a', commits: 1, isCle
  */
 const positionOf = (overrides: Partial<Position> = {}): Position => {
   const states: StepState[] = flow.steps.map((step, index) => ({ step, isError: false, isWaitingApproval: false, state: index === 0 ? 'current' : 'pending' }))
-  return { flow, unit, git: null, states, current: states[0] ?? null, slice: null, verify: { fact: 'no verify command configured', isVerified: false, isReached: true }, checks: 'off', isConcluded: false, ...overrides }
+  return { flow, unit, git: { kind: 'absent' }, states, current: states[0] ?? null, slice: null, verify: { fact: 'no verify command configured', isVerified: false, isReached: true }, checks: 'off', isConcluded: false, ...overrides }
 }
 
 // contract: a start that cannot be composed says why, and whether that ends the start or only holds it until the step is known again
@@ -37,4 +37,23 @@ test('a start refused for a rewritten history or an unknown integration end hold
     noStep: { isFinal: true, reason: 'the unit had no current step left to start when its turn came' },
   })
   expect(composeStart(positionOf(), session, 'Lead.').kind).toBe('prompt')
+})
+
+// contract: a flow line whose position returns early, a rewritten history, an unknown integration end, a concluded or delivered unit, an integrated one or one with no current step, still carries the cancel sentence, known or unknown, and never a next action
+test('every early flow line keeps the cancel sentence, known or unknown', () => {
+  const positions = {
+    rewritten: positionOf({ slice: { ...slice, isRewritten: true } }),
+    unknownEnd: positionOf({ integration: { parent: 'par', state: 'unknown-end', branch: 'b', end: { kind: 'ambiguous' } } as Position['integration'] }),
+    concluded: positionOf({ isConcluded: true }),
+    delivered: positionOf({ current: null, integration: { parent: 'par', state: 'delivered' } as Position['integration'] }),
+    integrated: positionOf({ current: null, integration: { parent: 'par', state: 'integrated' } as Position['integration'] }),
+    noStep: positionOf({ current: null }),
+  }
+  for (const [name, position] of Object.entries(positions)) {
+    const known = composeFlowLine(position, session, undefined, ['c1'])
+    const unknown = composeFlowLine(position, session, undefined, { unknown: 'cannot list new/; check: ls /box/new' })
+    expect({ name, known: known.includes('in_reply_to c1'), unknown: unknown.includes('whether this unit owes a cancel is unknown (cannot list new/; check: ls /box/new)') })
+      .toEqual({ name, known: true, unknown: true })
+    expect([known, unknown].some(line => line.includes('Next action'))).toBe(false)
+  }
 })

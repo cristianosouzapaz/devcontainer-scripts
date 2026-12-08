@@ -7,7 +7,7 @@ import { createQueue } from '../lib/queue'
 import { formatError } from '../lib/result'
 import { bestEffort } from './best-effort'
 import type { EnginePort } from './engine-port'
-import { unitLogPath } from './record-store'
+import { unitLogPath } from './record-paths'
 import { sameIdentity } from '../domain/records'
 import { holdError, sessionMemory } from './session-memory'
 import { moduleState } from '../lib/module-state'
@@ -32,8 +32,7 @@ const steps = moduleState((): StepMemory => ({ baseline: null }))
 /**
  * Appends one event to the session unit's log in the background; a session with no unit logs nothing.
  *
- * Only the issue audit reads the log back, for the time the unit's flow was declared, which its window and its search by hand start
- * from; a failure never reaches the caller: it is held for `/flow status` and the debug log.
+ * A failure never reaches the caller: it is held for `/flow status` and the debug log.
  * @param port - The engine calls.
  * @param session - The session the event belongs to, as written when the event is backed by a record write.
  * @param event - The event name.
@@ -147,7 +146,11 @@ function enqueue(port: EnginePort, work: () => Promise<void>): void {
  * @param text - Whole lines.
  */
 async function append(port: EnginePort, path: string, text: string): Promise<void> {
-  const write = async () => hasExitedZero(await runProcess(port.processes, ['tee', '-a', '--', path], undefined, { stdin: text }))
+  const write = async () => hasExitedZero(await runProcess(port.processes, ['tee', '-a', '--', path], undefined, {
+    stdin: text,
+    // why: tee echoes its stdin and only its exit code is read, so a cut echo still proves the append.
+    isCutAccepted: true,
+  }))
   if ((await write()).isOk) return
   // why: the log bucket does not exist before a clone's first line.
   await runProcess(port.processes, ['mkdir', '-p', '--', path.slice(0, path.lastIndexOf('/'))])

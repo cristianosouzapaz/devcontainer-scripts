@@ -1,5 +1,9 @@
 import { hasOnlyKeys, isNonEmptyString, isRecord } from '../lib/guards'
+import { assertNever } from '../lib/read'
+import type { Read } from '../lib/read'
 import { quoteIfNeeded, quoteWord } from '../lib/shell'
+import { keyedLine } from '../ui/status-text'
+import { describeReadFailure } from './read-direction'
 
 /** Holds one commit a delegated unit made on its own branch, keyed by its change so the user's re-sign keeps it readable. */
 export interface DelegatedCommit { v: 1; key: string; sha: string; branch: string }
@@ -47,6 +51,14 @@ export interface SigningPlan {
   chains: SigningChain[]
 }
 
+/** Holds what a signing return read: the plan, or the record files it could not read, which hold back any plan. */
+export interface SigningReturn {
+  /** The plan, or null while any record file is unreadable, since which commits its record holds cannot be told apart. */
+  plan: SigningPlan | null
+  /** The delegated-commit record files that could not be read; while any is listed, nothing is signed. */
+  unreadable: string[]
+}
+
 /**
  * Validates a delegated-commit record read from disk with exactly its keys.
  * @param value - The decoded JSON.
@@ -65,7 +77,6 @@ export function parseDelegatedCommit(value: unknown): DelegatedCommit | null {
  * @returns The chains sorted by head, each with its merged children.
  */
 export function groupChains(branches: SigningBranch[]): ChainGroup[] {
-  // why: A rebase re-runs every merge and stops on each conflict resolved by hand; re-creating each commit on its own tree keeps the verified content, and a moved ref still matches its worktree since every tree stays the same.
   const merged = (head: string, seen: string[] = []): SigningBranch[] => branches
     .filter(entry => entry.isMerged && entry.parent === head && !seen.includes(entry.branch))
     .flatMap(entry => [entry, ...merged(entry.branch, [...seen, head])])
@@ -95,6 +106,7 @@ export function nameSignScript(heads: string[]): string {
   return `${/^[^/]+\/(\d+)-/.exec(only)?.[1] ?? only.replace(/\//g, '-')}.sh`
 }
 
+// why: A rebase re-runs every merge and stops on each conflict resolved by hand; re-creating each commit on its own tree keeps the verified content, and a moved ref still matches its worktree since every tree stays the same.
 /**
  * Writes the sign script: a reviewable multi-line bash file that re-creates every commit of each chain signed, on its exact tree,
  * author, dates and byte-exact message, then moves the head and its child refs only once every check has passed.
@@ -212,12 +224,31 @@ export function composeSignScript(chains: Pick<SigningChain, 'branch' | 'root' |
 }
 
 /**
- * Words the signing round for the user's reply: one block for a chain, or a table with a row per chain, then the steps to run.
- * @param plan - The round, or null when nothing is left to sign.
- * @returns The block to append, empty when nothing is left to sign.
+ * Words the signing round for the user's reply: the records it could not read and what a push then does, then one block for a chain,
+ * or a table with a row per chain, then the steps to run.
+ * @param read - The signing return: absent when nothing is left to sign, or unreadable with the read that failed.
+ * @returns The block to append, empty only when nothing is left to sign.
  */
-export function describeSigning(plan: SigningPlan | null): string {
-  if (!plan?.chains.length) return ''
+export function describeSigning(read: Read<SigningReturn>): string {
+  switch (read.kind) {
+    case 'absent': return ''
+    case 'unreadable': return `\n\n${keyedLine('Signing', `unreadable — ${describeReadFailure(read.failure)}; whether unsigned delegated commits remain is unknown, so a push may carry them onto the branch`)}`
+    case 'found': {
+      const { plan, unreadable } = read.value
+      const lines = unreadable.length ? `\n\n${keyedLine('Signing', `unreadable — ${unreadable.length} delegated-commit record(s) unreadable (${unreadable.map(path => `\`${path}\``).join(', ')}); `
+        + 'their commits stay unsigned, and a push now carries unsigned commits onto the branch; check those files')}` : ''
+      return `${lines}${plan?.chains.length ? describePlan(plan) : ''}`
+    }
+    default: return assertNever(read)
+  }
+}
+
+/**
+ * Words a signing plan with chains to sign.
+ * @param plan - The plan.
+ * @returns The block, starting with a blank line.
+ */
+function describePlan(plan: SigningPlan): string {
   const row = (key: string, value: string): string => `  ${key.padEnd(13)}${value}`
   const precheck = (chain: SigningChain): string => chain.strays.length
     ? `✘ ${chain.strays.map(stray => `${issueLabel(stray.branch)} has ${stray.commits.join(' ')} outside the head`).join(' · ')} — the script stops before any ref moves`

@@ -4,24 +4,33 @@ import type { EnginePort } from '../../hooks/core/engine-port'
 import { mergeChildren } from '../../hooks/core/child-merge'
 import { hostLockPath } from '../../hooks/core/host-lock'
 import { readVerifyConfig } from '../../hooks/core/verify-config'
-import { isStopped } from '../../hooks/domain/outcome'
+import { isStopped, stop, unknown } from '../../hooks/domain/outcome'
 import type { Result } from '../../hooks/lib/result'
 import { buildChangedCheckout, coordinator } from '../support/builders'
 import { seedVerifyHolder } from '../support/helpers'
+import { driveDirectGate, readGateFile, readRecall } from '../support/gates'
 import { test } from '../support/kit'
 import { delegationCheckout, gatedCheckout, gateOptions, seedDelegatedChild, seedTwoChildren, tipA, tipB, twoChildren } from '../support/parallel-worktrees'
-import { common, configBlob, createTestPort, createWorld, placedFile, records } from '../support/world'
+import { common, configBlob, createTestPort, createWorld, records } from '../support/world'
 import type { Options, World } from '../support/world'
 
 /** A merge_child call made through a direct port, so the test holds its cancellation signal. */
 interface Call { answer: Promise<Result<string>>; control: AbortController; text: () => Promise<string> }
 
+/** The host's Verify lock, which a gate holds while its commands run. */
 const lock = hostLockPath(common, 'verify')
 /** The merge commit of child `b` onto `a`, which the modelled merge names after `b`'s tip. */
 const mergeB = `merge-${tipB}`
+/** The merge commit of child `a` onto the parent, which the modelled merge names after `a`'s tip. */
+const mergeA = `merge-${tipA}`
+/** What gh prints when the CI lookup hits GitHub's rate limit. */
 const ciError = 'gh: API rate limit exceeded (HTTP 403)'
-// why: the CI lookup classifies a rate limit before it gives up, so its error carries that classification.
+/** The CI lookup's error, which carries the rate-limit classification it makes before it gives up. */
 const ciLookupError = `rate limited, retry later: ${ciError}`
+/** What the Mods runner prints as its last lines when its only failures are timeouts. */
+const timedOutTail = 'Timed out: tests/a.test.ts › a slow test\nMod tests failed only on timeouts, 1-minute load 6.43: exit 75, nothing about the code is judged'
+/** A gate config of two commands, so the gate's loop runs past its first command. */
+const twoCommands = JSON.stringify({ always: [['./lint'], ['./check']] })
 
 /**
  * Builds a gate config that waits for CI on the home runner.
@@ -31,7 +40,9 @@ const ciLookupError = `rate limited, retry later: ${ciError}`
 const ciConfig = (timeoutMinutes = 30): string => JSON.stringify({ always: [['./check']], timeoutMinutes, waitForCiLabels: ['home'] })
 
 /**
- * Starts merge_child through a direct port of the world's coordinator session.
+ * Starts merge_child through a direct port of the world's coordinator session and, when it queues a gate, runs the gate through that
+ * port's tick: a passing gate, or a red one with a green prefix, is answered by the recall with the children its outcome names; any
+ * other outcome is answered as the outcome, a stop for a red or unverified gate and unknown for one that did not finish.
  * @param world - The world.
  * @param children - The children, stacked in order, each given at its tip.
  * @param port - Overrides on the port, such as the hook budget.
@@ -39,7 +50,16 @@ const ciConfig = (timeoutMinutes = 30): string => JSON.stringify({ always: [['./
  */
 function startMerge(world: World, children: ('a' | 'b')[], port: Partial<EnginePort> = {}): Call {
   const control = new AbortController()
-  const answer = mergeChildren({ ...createTestPort(world), ...port }, children.map(branch => ({ branch, tip: branch === 'a' ? tipA : tipB })), control.signal)
+  const direct = { ...createTestPort(world), ...port }
+  const answer = (async (): Promise<Result<string>> => {
+    const first = await mergeChildren(direct, children.map(branch => ({ branch, tip: branch === 'a' ? tipA : tipB })), control.signal)
+    if (!first.isOk || !first.value.includes('gate queued for')) return first
+    const outcome = (await driveDirectGate(world, direct))?.outcome
+    if (!outcome) return unknown('the gate did not settle', 'plan')
+    const recall = readRecall(outcome.text)
+    if (recall.length && outcome.end !== 'unknown') return mergeChildren(direct, recall, control.signal)
+    return outcome.end === 'unknown' ? unknown(outcome.text, 'plan') : stop(outcome.text)
+  })()
   return { answer, control, text: async () => { const result = await answer; return result.isOk ? result.value : result.error } }
 }
 
@@ -77,7 +97,7 @@ function expectNoCulprit(text: string): void {
   expect(text).not.toContain('Bisected')
   expect(text).not.toContain('Send this to')
   expect(text).not.toContain('stays at')
-  expect(text).toContain('this call did not move par')
+  expect(text).toContain('this gate did not move par')
 }
 
 /**
@@ -87,20 +107,18 @@ function expectNoCulprit(text: string): void {
  */
 const countCommands = (world: World): number => world.runs.filter(run => run.startsWith('["./check"')).length
 
-// contract: a stack whose top gate is cancelled in the queue names no child, runs no prefix gate and is a refusal that leaves the parent unmoved
-test('a stack whose top gate is cancelled in the queue names no child and runs no prefix gate', async (_$, on) => {
-  const { live, options } = twoChildren()
-  const world = createWorld(on, live, options)
-  await seedTwoChildren(world)
-  seedVerifyHolder(world)
-  const call = startMerge(world, ['a', 'b'])
-  await world.clock.settle()
-  call.control.abort()
-  const result = await call.answer
-  expect(isRefusal(result)).toBe(true)
-  expectNoCulprit(await call.text())
-  expect(await call.text()).toContain('cancelled')
-  expect(world.runs.filter(run => run.includes('worktree add'))).toEqual([])
+// contract: a queued gate has no cancel: aborting the call that queued it, as Esc does, leaves the gate to run and settle
+test('a call aborted after it queued its gate leaves the gate to run and settle', async (_$, on) => {
+  const live = gatedCheckout()
+  const world = createWorld(on, live, { session: coordinator, ...gateOptions })
+  await seedDelegatedChild(world)
+  const control = new AbortController()
+  const port = createTestPort(world)
+  const queued = await mergeChildren(port, [{ branch: 'a', tip: tipA }], control.signal)
+  control.abort()
+  expect(queued.isOk ? queued.value : queued.error).toContain('gate queued for par')
+  expect((await driveDirectGate(world, port))?.outcome?.end).toBe('pass')
+  expect(countCommands(world)).toBe(1)
   expect(live.graph?.refs.par).toBe('p1')
 })
 
@@ -127,10 +145,11 @@ for (const [name, arrange, expected] of [
     const act = arrange(world, gated)
     const call = startMerge(world, ['a', 'b'])
     await act()
-    const result = await settleByClock(world, call)
-    expect(isRefusal(result)).toBe(true)
+    await settleByClock(world, call)
+    expect(readGateFile(world)?.outcome?.end).toBe('not verified')
     expect(await call.text()).toContain(expected)
     expectNoCulprit(await call.text())
+    expect(await call.text()).not.toContain('again once')
     expect(countCommands(world)).toBe(0)
     expect(live.graph?.refs.par).toBe('p1')
   })
@@ -150,12 +169,107 @@ test('a gate whose lock is lost before its first spawn says no command ran', asy
   const call = startMerge(world, ['a', 'b'])
   await settleByClock(world, call)
   const text = await call.text()
+  expect(isStopped(await call.answer)).toBe(true)
   expect(kill.isFired).toBe(true)
+  expect(text).toContain('worktree left at')
   expect(text).toContain('Verify lock lost before any command ran: the host process holding it ended, so nothing ran')
   expect(text).not.toContain('while the commands ran')
   expect(text).not.toContain('/working-agreement/runs/')
   expectNoCulprit(text)
   expect(countCommands(world)).toBe(0)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate whose first command's spawn rejects its first pull is not verified with no command started: it cites no log, runs no group kill, and its CI line does not say ran anyway
+test('a gate whose spawn cannot start says no command started, cites no log and runs no group kill', async (_$, on) => {
+  const config = ciConfig()
+  const live = gatedCheckout(git => git, config)
+  const world = createWorld(on, live, { session: coordinator, verifyFile: config, approvedConfig: config, actionsJobs: ciError, spawnStart: 'fork-fails' })
+  await seedDelegatedChild(world)
+  const call = startMerge(world, ['a'])
+  await call.answer
+  const text = await call.text()
+  expect(text.startsWith(`CI state unknown (${ciLookupError}).\n`)).toBe(true)
+  expect(text).toContain('the gate did not finish (fork failed: resource temporarily unavailable); no command started')
+  expect(text).not.toContain('ran anyway')
+  expect(text).not.toContain('/working-agreement/runs/')
+  expect(world.runs.some(run => run.includes('verify-kill'))).toBe(false)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate whose lock is lost between the spawn and the start token is not verified, never a refusal, with whether a command started unknown, its log if it exists, the worktree an earlier gate left, and a CI line that does not claim a run
+test('a gate whose lock is lost before its start token is not verified with an unknown start', async (_$, on) => {
+  const config = ciConfig()
+  const live = gatedCheckout(git => git, config)
+  live.worktrees = { ...live.worktrees, '/par.verify': { branch: 'HEAD', head: 'p1' } }
+  const world = createWorld(on, live, { session: coordinator, verifyFile: config, approvedConfig: config, actionsJobs: ciError, holdStart: new Promise(() => {}) })
+  await seedDelegatedChild(world)
+  const call = startMerge(world, ['a'])
+  await world.clock.settle()
+  world.hostLocks.kill(lock, 'sid/')
+  await world.clock.advance(1000)
+  const result = await call.answer
+  const text = await call.text()
+  expect(isRefusal(result)).toBe(false)
+  expect('isUnknown' in result).toBe(true)
+  expect(text.startsWith(`CI state unknown (${ciLookupError}), whether a command then ran is unknown.\n`)).toBe(true)
+  expect(text).toContain('whether a command started is unknown; log, if it exists: ')
+  expect(text).toContain('this gate removed the worktree an earlier gate left at /par.verify')
+  expect(text).not.toContain('ran anyway')
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate that throws after its command's start token cites the log, and its CI line says it ran anyway
+test('a gate that throws after its start token cites its log and says it ran anyway', async (_$, on) => {
+  const config = ciConfig()
+  const live = gatedCheckout(git => git, config)
+  const phase = { isSpawned: false }
+  const world = createWorld(on, live, { session: coordinator, verifyFile: config, approvedConfig: config, actionsJobs: ciError, afterSpawn: () => { phase.isSpawned = true } })
+  await seedDelegatedChild(world)
+  const base = createTestPort(world)
+  // why: the first clock read once the command spawned, which times its end, rejects, after the start token was seen.
+  const call = startMerge(world, ['a'], { now: async () => {
+    if (phase.isSpawned) throw new Error('clock unreadable')
+    return base.now()
+  } })
+  await call.answer
+  const text = await call.text()
+  expect(text.startsWith(`CI state unknown (${ciLookupError}), ran anyway.\n`)).toBe(true)
+  expect(text).toMatch(/the gate did not finish \(clock unreadable\); log: \S+\.log/)
+})
+
+// contract: a gate that throws after a deadline passed before its start token discloses that whether a command started is unknown, its log if it exists, and the worktree an earlier gate left that it removed
+test('a gate that throws on a deadline before its start token discloses the unknown start and the removed worktree', async (_$, on) => {
+  const config = JSON.stringify({ always: [['./check']], timeoutMinutes: 0.01 })
+  const live = gatedCheckout(git => git, config)
+  live.worktrees = { ...live.worktrees, '/par.verify': { branch: 'HEAD', head: 'p1' } }
+  const world = createWorld(on, live, { session: coordinator, verifyFile: config, approvedConfig: config, holdStart: new Promise(() => {}) })
+  await seedDelegatedChild(world)
+  const call = startMerge(world, ['a'])
+  const result = await settleByClock(world, call, 1000)
+  const text = await call.text()
+  expect(isRefusal(result)).toBe(false)
+  expect(text).toContain('the gate did not finish (')
+  expect(text).toContain('; whether a command started is unknown; log, if it exists: ')
+  expect(text).toContain('this gate removed the worktree an earlier gate left at /par.verify')
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate whose group kill fails is unknown, naming the failed kill and what to check, never only that its commands were stopped
+test('a gate whose group kill fails settles unknown naming the failed kill', async (_$, on) => {
+  const live = gatedCheckout()
+  const world = createWorld(on, live, { session: coordinator, ...gateOptions, spawnGate: new Promise<void>(() => {}),
+    failRun: argv => argv[3] === 'verify-kill' ? { exitCode: 1, stderr: 'kill: operation not permitted' } : undefined })
+  await seedDelegatedChild(world)
+  const call = startMerge(world, ['a'])
+  await world.clock.settle()
+  world.hostLocks.kill(lock, 'sid/')
+  await world.clock.advance(1000)
+  const result = await call.answer
+  const text = await call.text()
+  expect('isUnknown' in result).toBe(true)
+  expect(text).toContain('the group kill failed (kill: operation not permitted), so whether its command still runs is unknown')
+  expect(text).toMatch(/its process group and \S+\.log/)
   expect(live.graph?.refs.par).toBe('p1')
 })
 
@@ -167,8 +281,8 @@ test('a stack whose top gate stops at the CI budget floor names no child', async
   const world = createWorld(on, live, { ...options, verifyFile: config, approvedConfig: config, actionsJobs: [{ status: 'in_progress', labels: ['home'] }] })
   await seedTwoChildren(world)
   const call = startMerge(world, ['a', 'b'], { budgetLeft: () => 2000 })
-  const result = await call.answer
-  expect(isRefusal(result)).toBe(true)
+  await call.answer
+  expect(readGateFile(world)?.outcome?.end).toBe('not verified')
   expect(await call.text()).toContain('CI still holds the runner')
   expectNoCulprit(await call.text())
   expect(live.graph?.refs.par).toBe('p1')
@@ -185,8 +299,10 @@ test('a stack whose top tree\'s config is not approved names no child and moves 
   const call = startMerge(world, ['a', 'b'])
   const result = await call.answer
   expect(isRefusal(result)).toBe(true)
+  expect(readGateFile(world)).toBeUndefined()
   expect(await call.text()).toContain('is not approved')
-  expectNoCulprit(await call.text())
+  expect(await call.text()).toContain('Nothing was merged: this call did not move par.')
+  expect(await call.text()).not.toContain('Bisected')
   expect(countCommands(world)).toBe(0)
   expect(live.graph?.refs.par).toBe('p1')
 })
@@ -211,82 +327,8 @@ test('a red top whose prefix gate loses its lock names no culprit and moves noth
   expect(isStopped(result)).toBe(true)
   expect(text).toContain('Verify failed on tree')
   expect(text).toContain('Verify lock lost')
-  expect(text).toContain('no culprit could be named; this call did not move par')
+  expect(text).toContain('no culprit could be named; this gate did not move par')
   expect(text).not.toContain('Send this to')
-  expect(live.graph?.refs.par).toBe('p1')
-})
-
-// contract: an abort after a red top, whose prefix answers from a recorded pass, names the culprit and starts no parent move
-test('an abort after a red top names the culprit and does not move the parent to the recorded green prefix', async (_$, on) => {
-  const { live, options } = twoChildren([mergeB])
-  const phase = { isArmed: false, spawned: false }
-  const control = { value: null as AbortController | null }
-  const world = createWorld(on, live, { ...options, afterSpawn: () => { phase.spawned = true }, beforeRun: argv => {
-    if (phase.isArmed && phase.spawned && argv.join(' ').includes('worktree remove --force /par.verify')) control.value?.abort()
-  } })
-  await seedTwoChildren(world)
-  expect((await startMerge(world, ['a']).answer).isOk).toBe(true)
-  live.graph = { ...live.graph!, refs: { ...live.graph!.refs, par: 'p1' } }
-  phase.isArmed = true
-  phase.spawned = false
-  const call = startMerge(world, ['a', 'b'])
-  control.value = call.control
-  const result = await call.answer
-  const text = await call.text()
-  expect(isStopped(result)).toBe(true)
-  expect(text).toContain('Send this to b\'s unit')
-  expect(text).toContain('cancelled before the parent move; this call did not move par')
-  expect(live.graph?.refs.par).toBe('p1')
-})
-
-// contract: an abort after a fresh green gate, before the parent move, moves nothing and says the call was cancelled before the move
-test('an abort after a green gate, before the parent move, moves nothing', async (_$, on) => {
-  const live = gatedCheckout()
-  const phase = { spawned: false }
-  const control = { value: null as AbortController | null }
-  const world = createWorld(on, live, { session: coordinator, ...gateOptions, afterSpawn: () => { phase.spawned = true }, beforeRun: argv => {
-    if (phase.spawned && argv.join(' ').includes('worktree remove --force /par.verify')) control.value?.abort()
-  } })
-  await seedDelegatedChild(world)
-  const call = startMerge(world, ['a'])
-  control.value = call.control
-  const result = await call.answer
-  expect(isStopped(result)).toBe(true)
-  expect(await call.text()).toContain('cancelled before the parent move; this call did not move par')
-  expect(await call.text()).toMatch(/log: \S+\.log/)
-  expect(live.graph?.refs.par).toBe('p1')
-})
-
-// contract: an abort during the parent's placed-ref write starts no parent move, and says this call did not move the parent
-test('an abort during the placed-ref write before the parent move moves nothing', async (_$, on) => {
-  const live = gatedCheckout()
-  const control = { value: null as AbortController | null }
-  const world = createWorld(on, live, { session: coordinator, ...gateOptions, beforeRun: argv => {
-    if (argv[0] === 'mv' && argv.at(-1) === placedFile('par', tipA)) control.value?.abort()
-  } })
-  await seedDelegatedChild(world)
-  const call = startMerge(world, ['a'])
-  control.value = call.control
-  const result = await call.answer
-  expect(isStopped(result)).toBe(true)
-  expect(await call.text()).toContain('cancelled before the parent move; this call did not move par')
-  expect(live.graph?.refs.par).toBe('p1')
-})
-
-// contract: a call cancelled while the gate's commands run names no child and is a stop naming the run's log
-test('a cancel while the gate\'s commands run is a stop naming the log', async (_$, on) => {
-  const { live, options } = twoChildren()
-  const world = createWorld(on, live, { ...options, spawnGate: new Promise<void>(() => {}) })
-  await seedTwoChildren(world)
-  const call = startMerge(world, ['a', 'b'])
-  await world.clock.settle()
-  call.control.abort()
-  const result = await call.answer
-  const text = await call.text()
-  expect(isStopped(result)).toBe(true)
-  expect(text).toContain('cancelled while its commands ran')
-  expect(text).toMatch(/log: \S+\.log/)
-  expectNoCulprit(text)
   expect(live.graph?.refs.par).toBe('p1')
 })
 
@@ -371,7 +413,7 @@ test('a red single child is a stop naming its log and the culprit', async (_$, o
   expect(isStopped(result)).toBe(true)
   expect(text).toContain('Verify failed on tree')
   expect(text).toMatch(/see \S+\.log/)
-  expect(text).toContain('Nothing was merged: this call did not move par.')
+  expect(text).toContain('Nothing was merged: this gate did not move par.')
   expect(text).toContain('Send this to a\'s unit')
   expect(live.graph?.refs.par).toBe('p1')
 })
@@ -381,7 +423,7 @@ test('a gate that throws after an unknown CI state still leads with the CI line'
   const config = ciConfig()
   const live = gatedCheckout(git => git, config)
   const world = createWorld(on, live, { session: coordinator, verifyFile: config, approvedConfig: config, actionsJobs: ciError,
-    renameFails: target => target === placedFile('/par.verify', tipA) })
+    beforeRun: argv => { if (argv.includes('worktree') && argv.includes('add')) throw new Error('worktree add threw') } })
   await seedDelegatedChild(world)
   const call = startMerge(world, ['a'])
   await call.answer
@@ -430,13 +472,13 @@ test('a failed config read in the gate answers unreadable, never missing', async
   const live = gatedCheckout()
   const phase = { isGate: false }
   const world = createWorld(on, live, { session: coordinator, ...gateOptions,
-    beforeRun: argv => { if (argv.includes(`${tipA}^{tree}`)) phase.isGate = true },
+    beforeRun: argv => { if (argv.includes(`${mergeA}^{tree}`)) phase.isGate = true },
     failRun: argv => phase.isGate && argv.includes('cat-file') && argv.at(-1)?.endsWith(':.claude/working-agreement.json') ? { exitCode: 128, stderr: 'fatal: unable to read 0123abcd' } : undefined })
   await seedDelegatedChild(world)
   const call = startMerge(world, ['a'])
   await call.answer
   const text = await call.text()
-  expect(text).toContain('unreadable (fatal: unable to read 0123abcd)')
+  expect(text).toContain('Verify config unreadable — `fatal: unable to read 0123abcd`; check `git cat-file -p ')
   expect(text).not.toContain('no verify command configured')
   expect(live.graph?.refs.par).toBe('p1')
 })
@@ -447,7 +489,7 @@ test('a failed config read in the unit\'s Verify answers unreadable, never missi
   createWorld(on, { ...buildChangedCheckout() }, { verifyFile: file, approvedConfig: file,
     failRun: argv => argv.includes('cat-file') && argv.at(-1)?.endsWith(':.claude/working-agreement.json') ? { exitCode: 128, stderr: 'fatal: unable to read 0123abcd' } : undefined })
   const result = String((await $.tool.call({ tool: 'mcp__working-agreement__verify' } as never)).result ?? '')
-  expect(result).toContain('unreadable (fatal: unable to read 0123abcd)')
+  expect(result).toContain('Verify config unreadable — `fatal: unable to read 0123abcd`; check `git cat-file -p ')
   expect(result).not.toContain('no verify command configured')
 })
 
@@ -463,7 +505,7 @@ for (const [name, jobs, timeoutMinutes, line] of [
     await seedDelegatedChild(world)
     const call = startMerge(world, ['a'])
     await settleByClock(world, call, 100)
-    expect((await call.text()).startsWith(line)).toBe(true)
+    expect(await call.text()).toContain(`The last gate for par ended: ${line}`)
     expect(countCommands(world)).toBe(1)
   })
 }
@@ -496,10 +538,10 @@ test('a red top keeps its CI line through the bisection', async (_$, on) => {
   const call = startMerge(world, ['a', 'b'])
   await call.answer
   const text = await call.text()
-  expect(text.startsWith(`CI state unknown (${ciLookupError}), ran anyway.\n`)).toBe(true)
+  expect(text).toContain(`The last gate for par ended: CI state unknown (${ciLookupError}), ran anyway.\n`)
   expect(text.split('CI state unknown')).toHaveLength(2)
   expect(text).toContain('Bisected: Verify passed with the children before b and failed once it was added')
-  expect(live.graph?.refs.par).toBe(tipA)
+  expect(live.graph?.refs.par).toBe(mergeA)
 })
 
 // contract: a config is missing only when a listing of the tree git completed has no config path; a failed listing reads as unreadable
@@ -516,7 +558,7 @@ test('a config is missing only from a completed tree listing without its path', 
   expect(unreadable.kind === 'unreadable' && unreadable.fact).toContain('listing the tree failed too: fatal: bad object')
 })
 
-// contract: a gate whose evidence write fails says so with the error, so the failed write is never silent
+// contract: a gate whose evidence write fails says so with the error, so the failed write is never silent, and the recall finds no pass and queues the gate again
 test('a gate whose evidence write fails says so', async (_$, on) => {
   const live = gatedCheckout()
   const world = createWorld(on, live, { session: coordinator, ...gateOptions, renameFails: target => target.startsWith(`${records}/v/`) })
@@ -525,12 +567,13 @@ test('a gate whose evidence write fails says so', async (_$, on) => {
   await call.answer
   expect(await call.text()).toContain('The gate evidence of tree ')
   expect(await call.text()).toContain('was not written (')
-  expect(live.graph?.refs.par).toBe(tipA)
+  expect(await call.text()).toContain('gate queued for par')
+  expect(live.graph?.refs.par).toBe('p1')
 })
 
 // contract: every gate of a bisection whose evidence write failed is named in the answer, the top's as well as a red prefix's
 test('a bisection names the failed evidence write of the top and of the red prefix', async (_$, on) => {
-  const { live, options } = twoChildren([tipA, mergeB])
+  const { live, options } = twoChildren([mergeA, mergeB])
   const world = createWorld(on, live, { ...options, renameFails: target => target.startsWith(`${records}/v/`) })
   await seedTwoChildren(world)
   const call = startMerge(world, ['a', 'b'])
@@ -543,53 +586,268 @@ test('a bisection names the failed evidence write of the top and of the red pref
   expect(live.graph?.refs.par).toBe('p1')
 })
 
-// contract: a fresh pass whose parent move fails ran its commands, so it is a stop naming the run and its log and, from the parent read back, where the parent stays
-test('a fresh pass whose parent move fails is a stop naming the run and its log', async (_$, on) => {
+// contract: a recall whose parent move exits nonzero, after a fresh gate pass, with the parent read back at its tip is unknown, since the write may have landed, and the consumed outcome names the run and its log
+test('a recall whose parent move fails after a fresh pass is unknown, naming the run and its log', async (_$, on) => {
   const live = gatedCheckout()
   const world = createWorld(on, live, { session: coordinator, ...gateOptions,
-    failRun: argv => argv.includes('--ff-only') ? { exitCode: 128, stderr: 'fatal: Not possible to fast-forward, aborting.' } : undefined })
+    failRun: argv => argv.includes('update-ref') && argv.includes('refs/heads/par') ? { exitCode: 128, stderr: 'fatal: cannot lock ref \'refs/heads/par\'' } : undefined })
   await seedDelegatedChild(world)
   const call = startMerge(world, ['a'])
   const result = await call.answer
   const text = await call.text()
-  expect(isStopped(result)).toBe(true)
-  expect(text).toContain('(exit 128: fatal: Not possible to fast-forward, aborting.), so nothing was merged and par stays at p1')
+  expect('isUnknown' in result).toBe(true)
+  expect(text).toContain('(exit 128: fatal: cannot lock ref \'refs/heads/par\'), and par now points at p1, which proves nothing about the write, so whether a was merged is unknown')
   expect(text).toMatch(/Verify \S+ passed on tree \S+; log: \S+\.log/)
   expect(live.graph?.refs.par).toBe('p1')
 })
 
-for (const [name, children, redAt, notes] of [
-  ['a passing top', ['a'], [], 1],
-  ['a red top over an earlier passing prefix', ['a', 'b'], [mergeB], 2],
-] as const) {
-  // contract: a throw while the parent moves still names every failed evidence write of the call's gates, and is a call that did not finish
-  test(`a throw while the parent moves after ${name} names every failed evidence write`, async (_$, on) => {
-    const { live, options } = twoChildren([...redAt])
-    const world = createWorld(on, live, { ...options,
-      renameFails: target => target.startsWith(`${records}/v/`) || target === placedFile('par', tipA) })
-    await seedTwoChildren(world)
-    const call = startMerge(world, [...children])
-    const result = await call.answer.catch((error: unknown) => ({ isOk: false as const, error: `threw: ${String(error)}` }))
-    const text = result.isOk ? result.value : result.error
-    expect(text.split('The gate evidence of tree ')).toHaveLength(notes + 1)
-    expect('isUnknown' in result).toBe(true)
-    expect(live.graph?.refs.par).toBe('p1')
-  })
-}
-
-// contract: an answer that did not finish lists every check: a gate cleanup's that cannot tell its worktree is gone, and the parent move's that threw
-test('a gate cleanup it cannot establish and a parent move that throws both name their checks', async (_$, on) => {
+// contract: a gate whose cleanup cannot establish that its worktree is gone settles unknown, naming that check, and nothing moves
+test('a gate cleanup it cannot establish settles unknown, naming its check', async (_$, on) => {
   const live = gatedCheckout()
   const phase = { spawned: false }
   const world = createWorld(on, live, { session: coordinator, ...gateOptions, afterSpawn: () => { phase.spawned = true },
-    renameFails: target => target === placedFile('par', tipA),
     failRun: argv => !phase.spawned ? undefined
       : argv.join(' ').includes('worktree remove --force /par.verify') ? { exitCode: 1, stderr: 'error: removal blocked' }
         : argv.join(' ').includes('worktree list --porcelain') ? { exitCode: 128, stderr: 'fatal: cannot list' } : undefined })
   await seedDelegatedChild(world)
   const result = await startMerge(world, ['a']).answer
-  const check = 'check' in result && typeof result.check === 'string' ? result.check : ''
-  expect(check).toContain('git worktree list')
-  expect(check).toContain('git -C /par log -1')
+  expect('isUnknown' in result).toBe(true)
+  expect(readGateFile(world)?.outcome?.text).toContain('What the gate left is unknown: check git worktree list')
   expect(live.graph?.refs.par).toBe('p1')
 })
+
+
+/**
+ * Counts the spawns of one gate command.
+ * @param world - The world.
+ * @param name - The command.
+ * @returns How many ran.
+ */
+const countSpawns = (world: World, name: string): number => world.runs.filter(run => run.startsWith(`["${name}"`)).length
+
+/**
+ * Builds a world of one delegated child whose gate runs two commands.
+ * @param on - The test's hook registration.
+ * @param options - Overrides, such as the spawn's exit code or a hook on a process call.
+ * @returns The world and its checkout.
+ */
+async function twoCommandGate(on: Parameters<typeof createWorld>[0], options: Options = {}): Promise<{ world: World; live: ReturnType<typeof gatedCheckout> }> {
+  const live = gatedCheckout(git => git, twoCommands)
+  const world = createWorld(on, live, { session: coordinator, verifyFile: twoCommands, approvedConfig: twoCommands, ...options })
+  await seedDelegatedChild(world)
+  return { world, live }
+}
+
+/**
+ * Tells the first command's log close, which comes after its spawn returns and before the second command spawns.
+ * @param argv - The process call.
+ * @returns Whether it closes a command's log.
+ */
+const isLogClose = (argv: string[]): boolean => argv[0] === 'sh' && argv[3] === 'verify-log'
+
+// contract: a gate whose first command passes and whose second exits non-zero is red, names the culprit and ran both
+test('a gate whose second command fails is red naming the culprit after both ran', async (_$, on) => {
+  const spawns = { count: 0 }
+  const { world, live } = await twoCommandGate(on, { spawnCode: () => (spawns.count += 1) === 1 ? 0 : 1 })
+  const call = startMerge(world, ['a'])
+  const result = await call.answer
+  const text = await call.text()
+  expect(isStopped(result)).toBe(true)
+  expect(text).toContain('Verify failed on tree')
+  expect(text).toContain('["./check"]')
+  expect(text).toContain('Send this to a\'s unit')
+  expect([countSpawns(world, './lint'), countSpawns(world, './check')]).toEqual([1, 1])
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate whose first command exits non-zero is red, names the culprit and never spawns the next command
+test('a gate whose first command fails is red and never spawns the second', async (_$, on) => {
+  const { world, live } = await twoCommandGate(on, { spawnCode: 1 })
+  const call = startMerge(world, ['a'])
+  const result = await call.answer
+  const text = await call.text()
+  expect(isStopped(result)).toBe(true)
+  expect(text).toContain('Verify failed on tree')
+  expect(text).toContain('["./lint"]')
+  expect(text).toContain('Send this to a\'s unit')
+  expect([countSpawns(world, './lint'), countSpawns(world, './check')]).toEqual([1, 0])
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a lock lost after the gate's first command passed and before its second spawns is a stop saying the commands were stopped, naming the log and no child
+test('a lock lost between two gate commands is a stop naming the log', async (_$, on) => {
+  const kill = { isFired: false }
+  const holder: { world?: World } = {}
+  const { world, live } = await twoCommandGate(on, { beforeRun: argv => {
+    if (kill.isFired || !isLogClose(argv) || !holder.world) return undefined
+    kill.isFired = holder.world.hostLocks.kill(lock, 'sid/')
+    return holder.world.clock.settle()
+  } })
+  holder.world = world
+  const call = startMerge(world, ['a'])
+  await settleByClock(world, call)
+  const text = await call.text()
+  expect(kill.isFired).toBe(true)
+  expect(text).toMatch(/Verify lock lost: .* while the commands ran\b.*; log: \S+\.log/)
+  expectNoCulprit(text)
+  expect([countSpawns(world, './lint'), countSpawns(world, './check')]).toEqual([1, 0])
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate command whose log cannot be closed after its spawn leaves the gate unfinished: an unknown outcome naming the log and the worktree check, and no child
+test('a gate command whose log cannot be closed is an unfinished call naming the log', async (_$, on) => {
+  const { world, live } = await twoCommandGate(on, { failRun: argv => isLogClose(argv) ? { exitCode: 1, stderr: 'cannot write log' } : undefined })
+  const call = startMerge(world, ['a'])
+  const result = await call.answer
+  const text = await call.text()
+  expect(text).toMatch(/the gate did not finish \(cannot write log\); log: \S+\.log/)
+  expect('isUnknown' in result).toBe(true)
+  expect(text).toMatch(/What the gate left is unknown: check git worktree list and \S+\.log/)
+  expectNoCulprit(text)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate command that reaches the gate's deadline judges nothing: the gate is not verified, names no child, writes no evidence, moves nothing and allows one more call for the stack
+test('a gate command that reaches the gate deadline is not verified and names no child', async (_$, on) => {
+  const { world, live } = await twoCommandGate(on, { spawnGate: new Promise<void>(() => {}) })
+  const evidence = readEvidencePaths(world)
+  const call = startMerge(world, ['a'])
+  const result = await settleByClock(world, call)
+  const text = await call.text()
+  expect(isStopped(result)).toBe(true)
+  expect(readGateFile(world)?.outcome?.end).toBe('not verified')
+  expect(text).toContain('["./lint"] hit the gate deadline')
+  expect(text).toMatch(/; log: \S+\.log/)
+  expectNoCulprit(text)
+  expectOneRecall(text)
+  expect(readEvidencePaths(world)).toEqual(evidence)
+  expect(countSpawns(world, './check')).toBe(0)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+/**
+ * Lists the Verify evidence files the world holds, so a test can tell that a gate wrote none.
+ * @param world - The world.
+ * @returns Their paths, sorted.
+ */
+const readEvidencePaths = (world: World): string[] => [...world.files.keys()].filter(path => path.startsWith(`${records}/v/`)).sort()
+
+/**
+ * Asserts an answer that allows the coordinator one more merge_child call for the stack and sends a second not-verified outcome to the user.
+ * @param text - The answer's text.
+ */
+function expectOneRecall(text: string): void {
+  expect(text).toContain('call merge_child again once with')
+  expect(text).toContain('a second not-verified outcome goes to the user')
+}
+
+// contract: a gate command that exits 75 failed only on per-test timeouts: the gate is not verified, names the command, the runner's timed-out tests, the load and the log, names no child, writes no evidence, moves nothing and allows one more call
+test('a gate command that exits 75 is not verified, naming the timed-out tests and no child', async (_$, on) => {
+  const live = gatedCheckout()
+  const world = createWorld(on, live, { session: coordinator, ...gateOptions, spawnCode: 75, spawnOutput: timedOutTail })
+  await seedDelegatedChild(world)
+  const evidence = readEvidencePaths(world)
+  const call = startMerge(world, ['a'])
+  const result = await call.answer
+  const text = await call.text()
+  expect(isStopped(result)).toBe(true)
+  expect(readGateFile(world)?.outcome?.end).toBe('not verified')
+  expect(text).toContain('["./check"] exited 75: only per-test timeouts failed')
+  expect(text).toContain('Timed out: tests/a.test.ts › a slow test')
+  expect(text).toContain('1-minute load 6.43')
+  expect(text).toMatch(/\S+\.log/)
+  expectNoCulprit(text)
+  expectOneRecall(text)
+  expect(readEvidencePaths(world)).toEqual(evidence)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a stack whose top gate exits 75 runs no bisection: it names no child, moves nothing and allows one more call
+test('a stack whose top gate exits 75 runs no bisection', async (_$, on) => {
+  const { live, options } = twoChildren()
+  const world = createWorld(on, live, { ...options, spawnCode: 75, spawnOutput: timedOutTail })
+  await seedTwoChildren(world)
+  const call = startMerge(world, ['a', 'b'])
+  await call.answer
+  const text = await call.text()
+  expect(readGateFile(world)?.outcome?.end).toBe('not verified')
+  expectNoCulprit(text)
+  expectOneRecall(text)
+  expect(countCommands(world)).toBe(1)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a red top whose prefix exits 75 names no child: the prefix judged nothing, so the answer names both gates, moves nothing and allows one more call
+test('a red top whose prefix exits 75 names no child', async (_$, on) => {
+  const { live, options } = twoChildren()
+  const spawnCode = (): number => live.worktrees?.['/par.verify']?.head === mergeB ? 1 : 75
+  const world = createWorld(on, live, { ...options, spawnCode, spawnOutput: timedOutTail })
+  await seedTwoChildren(world)
+  const call = startMerge(world, ['a', 'b'])
+  await call.answer
+  const text = await call.text()
+  expect(readGateFile(world)?.outcome?.end).toBe('not verified')
+  expect(text).toContain('Verify failed on tree')
+  expect(text).toContain('only per-test timeouts failed')
+  expectNoCulprit(text)
+  expectOneRecall(text)
+  expect(text).toContain('the bisection judged nothing and the top\'s failure stands')
+  expect(text).not.toContain('judged none of the children\'s code')
+  expect(countCommands(world)).toBe(2)
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a prefix red on another command than the top's names no culprit: neither failure is evidence about the other, so the answer names both failing commands with their tails, moves nothing and has the children gated one at a time
+test('a prefix red on another command than the top names no culprit', async (_$, on) => {
+  const { live, options } = twoChildren()
+  live.graph = gatedCheckout(git => git, twoCommands).graph
+  const spawns = { count: 0 }
+  // why: the top's ./lint passes and its ./check fails, then the prefix's ./lint fails, so the two reds are on different commands.
+  const spawnCode = (): number => (spawns.count += 1) === 1 ? 0 : 1
+  const world = createWorld(on, live, { ...options, verifyFile: twoCommands, approvedConfig: twoCommands, spawnCode })
+  await seedTwoChildren(world)
+  const call = startMerge(world, ['a', 'b'])
+  await call.answer
+  const text = await call.text()
+  expect(text).toContain('["./check"]')
+  expect(text).toContain('["./lint"]')
+  expect(text.split('check: 1 failing')).toHaveLength(3)
+  expect(text).toContain('failed on another command than the top')
+  expectNoCulprit(text)
+  expect(text).not.toContain('again once')
+  expect(text).toContain('so neither failure is evidence about the other; this gate did not move par: the top\'s failure stands, so gate the children one at a time, each with its own merge_child call, to find the culprit.')
+  expect(text).not.toContain('call merge_child again')
+  expect([countSpawns(world, './lint'), countSpawns(world, './check')]).toEqual([2, 1])
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+// contract: a gate command that ends with no exit code and no signal judges nothing: it names no child and says nothing counts
+test('a gate command that ends with no exit code names no child', async (_$, on) => {
+  const { world, live } = await twoCommandGate(on, { spawnCode: null })
+  const call = startMerge(world, ['a'])
+  await call.answer
+  const text = await call.text()
+  expect(text).toContain('nothing counts')
+  expectNoCulprit(text)
+  expect([countSpawns(world, './lint'), countSpawns(world, './check')]).toEqual([1, 0])
+  expect(live.graph?.refs.par).toBe('p1')
+})
+
+for (const end of ['signal', 'timeout'] as const) {
+  // contract: a gate whose worktree add a signal or a timeout ended answers the gate's own unknown effect and still removes the worktree it may have added
+  test(`a gate whose worktree add a ${end} ended is unknown and cleans up`, async (_$, on) => {
+    const live = gatedCheckout()
+    const world = createWorld(on, live, { session: coordinator, ...gateOptions,
+      failRun: argv => argv.join(' ').includes('worktree add --detach /par.verify') ? end === 'signal' ? { signal: 'SIGKILL' } : { isHung: true } : undefined })
+    await seedDelegatedChild(world)
+    const call = startMerge(world, ['a'])
+    const result = await settleByClock(world, call, 1000)
+    const text = await call.text()
+    expect('isUnknown' in result).toBe(true)
+    expect(text).toContain('the gate did not finish (')
+    expect(text).toContain(end === 'signal' ? 'SIGKILL' : 'timed out')
+    expect(world.runs.some(run => run.includes('worktree remove --force /par.verify'))).toBe(true)
+    expect(countCommands(world)).toBe(0)
+    expect(live.graph?.refs.par).toBe('p1')
+  })
+}

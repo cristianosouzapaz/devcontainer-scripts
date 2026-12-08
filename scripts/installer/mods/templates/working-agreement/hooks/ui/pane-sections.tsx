@@ -1,8 +1,8 @@
 import type { ElementTable, RenderElement, RenderSurface, ThemeKey } from 'claude-code'
 
 import type { FlowFooter, FlowIssue, FlowRow, FlowStep, MergeCopy, OpenFailure } from '../../types'
-import { drawRule, fitFact, measureFactWidth, measureLabelWidth, wrapWords } from './pane-layout'
-import { issueGap, keyWidth, labelColor, panePadding, pillGap, pillRowGap, symbolColor, toneColor } from './theme'
+import { drawRule, fitFact, measureFactWidth, measureLabelWidth, formatAction, wrapWords } from './pane-layout'
+import { issueGap, keyWidth, labelColor, panePadding, pillGap, pillRowGap, severityColor, symbolColor, colorOf } from './theme'
 
 /** The elements the Flow pane draws with, which `$.ui.resolve(e)` hands out. */
 export type PaneElements = Pick<ElementTable, 'Box' | 'Text' | 'Button'>
@@ -50,6 +50,8 @@ interface FooterProps {
   footer: FlowFooter | null
   hasRunLog?: boolean
   openRunLog: () => void
+  hasProgress?: boolean
+  openProgress: () => void
   columns: number
   startHandoff: () => void
   startNewSession: () => void
@@ -116,7 +118,7 @@ export function drawIssueList({ Box, Text, Button }: PaneElements, props: IssueL
             <Box flexShrink={0}><Text color="suggestion">#{issue.number}</Text></Box>
             <Box flexShrink={0}><Button key={`open-${issue.number}`} label="open" hotkey="o" onPress={() => props.openIssue(issue.number)} /></Box>
           </Box>
-          {failure && <Text color={toneColor.warn}>{failure.url ? `${failure.reason} · ${failure.url}` : failure.reason}</Text>}
+          {failure && <Text color={severityColor.warn}>{failure.url ? `${failure.reason} · ${failure.url}` : failure.reason}</Text>}
           {issue.title && <Text color="inactive" wrap="truncate-end">{issue.title}</Text>}
         </Box>
       )}
@@ -160,7 +162,21 @@ function drawWrappedValue({ Box, Text }: PaneElements, value: string, columns: n
 }
 
 /**
- * Keeps metadata values aligned and the branch truncated, toned as a note is: the key carries the tone, the value and suffix stay plain.
+ * Puts a row's action, when it has one, on its own lines under the value column.
+ * @param elements - The pane's render elements.
+ * @param row - The row.
+ * @param line - The row's own line.
+ * @param columns - The body's width.
+ * @returns The row, with its action under it.
+ */
+function withAction(elements: PaneElements, row: FlowRow, line: RenderElement, columns: number): RenderElement {
+  const { Box } = elements
+  if (!row.action) return line
+  return <Box flexDirection="column">{line}<Box paddingLeft={keyWidth}>{drawWrappedValue(elements, formatAction(row.action), columns, 'text')}</Box></Box>
+}
+
+/**
+ * Keeps metadata values aligned and the branch truncated, coloured as a note is: the key carries the severity, the value and suffix stay plain.
  * @param elements - The pane's render elements.
  * @param row - The metadata row.
  * @param columns - The body's width.
@@ -168,17 +184,17 @@ function drawWrappedValue({ Box, Text }: PaneElements, value: string, columns: n
  */
 function drawMetaRow(elements: PaneElements, row: FlowRow, columns: number): RenderElement {
   const { Box, Text } = elements
-  return (
+  return withAction(elements, row, (
     <Box>
       <Box width={keyWidth} flexShrink={0}>
-        <Text color={toneColor[row.tone]}>{row.key}</Text>
+        <Text color={colorOf(row)}>{row.key}</Text>
       </Box>
       {row.key === 'Branch' || row.suffix
         ? <Text wrap={row.key === 'Branch' ? 'truncate-middle' : 'wrap'} color="text">{row.value}</Text>
         : drawWrappedValue(elements, row.value, columns, 'text')}
       {row.suffix && <Box flexShrink={0}><Text color="inactive"> · </Text><Text color="text">{row.suffix}</Text></Box>}
     </Box>
-  )
+  ), columns)
 }
 
 /**
@@ -190,20 +206,20 @@ function drawMetaRow(elements: PaneElements, row: FlowRow, columns: number): Ren
  */
 function drawNoteRow(elements: PaneElements, row: FlowRow, props: NotesProps): RenderElement {
   const { Box, Text, Button } = elements
-  return (
+  return withAction(elements, row, (
     <Box>
       <Box width={keyWidth} flexShrink={0}>
-        <Text color={toneColor[row.tone]} weight="semibold">{row.key}</Text>
+        <Text color={colorOf(row)} weight="semibold">{row.key}</Text>
       </Box>
-      {row.key === 'Merge'
+      {row.kind === 'merge' || row.kind === 'merge-waiting'
         // why: the command stays out of the pane, where it would wrap over several lines; the button copies it.
         ? <Box flexShrink={0}>
           <Button key="copy" label="copy" hotkey="m" onPress={press => props.copyMerge(press.surface)} />
-          {props.mergeCopy && <Text color={props.mergeCopy.isCopied ? 'text' : toneColor.warn}>{props.mergeCopy.isCopied ? '  copied' : `  ${props.mergeCopy.reason}`}</Text>}
+          {props.mergeCopy && <Text color={props.mergeCopy.isCopied ? 'text' : severityColor.warn}>{props.mergeCopy.isCopied ? '  copied' : `  ${props.mergeCopy.reason}`}</Text>}
         </Box>
         : drawWrappedValue(elements, row.value, props.columns, 'text')}
     </Box>
-  )
+  ), props.columns)
 }
 
 /**
@@ -232,7 +248,7 @@ export function drawStepList({ Box, Text }: PaneElements, props: StepListProps):
           <Box>
             <Box width={2} flexShrink={0}><Text color={step.isError ? 'error' : step.isMerged ? 'merged' : step.isRewritten ? 'inactive' : symbolColor[step.state]}>{step.symbol} </Text></Box>
             <Box flexShrink={0}><Text color={step.isRewritten ? 'inactive' : labelColor[step.state]}>{step.label}</Text></Box>
-            {/* Fragments render as column Boxes, which would stack the fact below its label. */}
+            {/* why: Fragments render as column Boxes, which would stack the fact below its label. */}
             {step.detail && [
               <Box flexShrink={0}><Text color="inactive"> · </Text></Box>,
               <Text color={step.isMerged ? 'merged' : step.isError ? 'error' : step.state === 'skipped' ? 'inactive' : 'text'} wrap="truncate-end">{fitFact(step.detail, measureFactWidth(props.columns, step.label))}</Text>,
@@ -264,6 +280,7 @@ export function drawNotes(elements: PaneElements, props: NotesProps): RenderElem
  */
 export function drawFooter({ Box, Text, Button }: PaneElements, props: FooterProps): RenderElement {
   const buttons: FooterButton[] = [
+    ...props.hasProgress ? [{ address: 'p', label: 'Progress', hotkey: 'p', onPress: props.openProgress }] : [],
     ...props.hasRunLog ? [{ address: 'l', label: 'Run log', hotkey: 'l', onPress: props.openRunLog }] : [],
     ...props.footer ? [props.footer.action === 'start'
       ? { address: 'n', label: 'Start new session', hotkey: 'n', variant: 'primary' as const, dimColor: props.footer.isRunning, onPress: props.startNewSession }

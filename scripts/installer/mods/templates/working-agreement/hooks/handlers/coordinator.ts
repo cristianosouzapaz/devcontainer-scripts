@@ -4,24 +4,43 @@ import { maxBatchChildren, mergeChildren } from '../core/child-merge'
 import type { ChildTip } from '../core/child-merge'
 import { composePlan } from '../core/plan'
 import type { EnginePort } from '../core/engine-port'
-import { readSession } from '../core/record-store'
+import { isRegisteredNudge } from '../core/nudge'
+import { boxDiffers, offerInBox } from '../core/prompt-box'
+import { readSeededState, readSession } from '../core/session-records'
+import { sessionMemory } from '../core/session-memory'
 import { coordinatorDeny, explainCoordinatorDeny, isAllowedForCoordinator, isCoordinatorSession, judgeCoordinatorCall } from '../domain/coordinator'
 import { answerSettledTool, markForAgent } from '../domain/messages'
 import { describeOutcome } from '../domain/outcome'
-import { isIssueNumber } from '../lib/guards'
+import { describeReadFailure } from '../domain/read-direction'
+import type { Judgement, ReadFailure } from '../lib/read'
+import { isIssueNumber, isRecord } from '../lib/guards'
 import { fail, formatErrorLine, settle } from '../lib/result'
 
 /** What a coordinator reads before retrying a merge_child that did not finish: the parent may have moved and the children's sessions closed. */
 export const mergeChildCheck = 'plan and git log -1 on the parent branch'
 
 /**
- * Tells whether this session holds the coordinator role; a read that fails rejects, which every caller turns into a deny.
+ * Judges whether this session holds the coordinator role, from the raw engine state, which needs neither the declaration file nor the
+ * git common directory; it never throws. An unseeded state is seeded once and read again on every call, and an unknown role is never kept.
  * @param port - The engine calls.
- * @returns True once the user ran `/flow coordinate` in this session.
+ * @returns Yes once the user ran `/flow coordinate` in this session, no otherwise, or unreadable when the state is still unseeded.
  */
-async function isCoordinator(port: EnginePort): Promise<boolean> {
-  return isCoordinatorSession(await readSession(port))
+async function judgeCoordinator(port: EnginePort): Promise<Judgement> {
+  const held = await readSeededState(port)
+  if (held.kind !== 'found') return held
+  const isRole = isCoordinatorSession(held.value)
+  // why: a check that cannot answer later classifies its call by the role, without a read of its own.
+  sessionMemory.role = isRole ? 'coordinator' : 'other'
+  return { kind: isRole ? 'yes' : 'no' }
 }
+
+/**
+ * Words the deny of a call the coordinator guard judges while the role cannot be read.
+ * @param failure - The failed read.
+ * @returns The deny's text.
+ */
+const describeUnknownRole = (failure: ReadFailure): string => markForAgent(`Whether this session is the coordinator is unknown (${describeReadFailure(failure)}), `
+  + 'so a call the coordinator guard judges is denied: stop and tell the user.')
 
 /**
  * Denies, in a coordinator session, every call that is neither read-only by the tool's own word nor allowlisted, in any loop.
@@ -31,8 +50,12 @@ async function isCoordinator(port: EnginePort): Promise<boolean> {
  * @returns The deny, or what the chain decides.
  */
 export async function handleToolCheck(port: EnginePort, event: Frozen<Args<'tool.check'>>, next: (event: Frozen<Args<'tool.check'>>) => Promise<EventResult<'tool.check'>>): Promise<EventResult<'tool.check'>> {
-  if (event.isReadOnly || !await isCoordinator(port) || isAllowedForCoordinator(event.tool, event.input)) return next(event)
-  return { decision: 'deny', reason: explainCoordinatorDeny(event.tool, event.input) }
+  // why: the mod's own nudge rides the coordinator's SendMessage tool path, and only a text it registered for the send passes.
+  if (event.tool === 'SendMessage' && isRegisteredNudge(isRecord(event.input) ? event.input.message : undefined)) return next(event)
+  if (event.isReadOnly || isAllowedForCoordinator(event.tool, event.input)) return next(event)
+  const role = await judgeCoordinator(port)
+  if (role.kind === 'no') return next(event)
+  return { decision: 'deny', reason: role.kind === 'yes' ? explainCoordinatorDeny(event.tool, event.input) : describeUnknownRole(role.failure) }
 }
 
 /**
@@ -43,7 +66,10 @@ export async function handleToolCheck(port: EnginePort, event: Frozen<Args<'tool
  */
 export async function denyCoordinatorCall(port: EnginePort, event: Frozen<Args<'tool.call'>>): Promise<string | undefined> {
   const reason = judgeCoordinatorCall(event.tool, { ...event })
-  return reason && await isCoordinator(port) ? reason : undefined
+  const role = await judgeCoordinator(port)
+  // why: the role is read for every call, so a later check that cannot answer finds it in memory; a call the guard does not judge goes on whatever it reads.
+  if (!reason || role.kind === 'no') return undefined
+  return role.kind === 'yes' ? reason : describeUnknownRole(role.failure)
 }
 
 /**
@@ -54,7 +80,8 @@ export async function denyCoordinatorCall(port: EnginePort, event: Frozen<Args<'
  * @returns The deny, or the started agent.
  */
 export async function handleAgentSpawn(port: EnginePort, event: Frozen<Args<'agent.spawn'>>, next: (event: Frozen<Args<'agent.spawn'>>) => Promise<EventResult<'agent.spawn'>>): Promise<EventResult<'agent.spawn'>> {
-  if (event.isTeammate && await isCoordinator(port)) return { deny: coordinatorDeny }
+  const role = event.isTeammate ? await judgeCoordinator(port) : null
+  if (role && role.kind !== 'no') return { deny: role.kind === 'yes' ? coordinatorDeny : describeUnknownRole(role.failure) }
   return next(event)
 }
 
@@ -67,9 +94,7 @@ export async function handleSuggestCall(port: EnginePort): Promise<EventResult<'
   const session = await readSession(port)
   if (isCoordinatorSession(session)) return { result: markForAgent('This session is already the coordinator.') }
   if (session.flow) return { result: markForAgent('This session has a declared flow, so it cannot become the coordinator — the user starts a fresh session for that.'), isError: true }
-  return await port.suggestPrompt('/flow coordinate')
-    ? { result: markForAgent('/flow coordinate is in the prompt box: tell the user to submit it to make this session the coordinator; the role is not set until they do.') }
-    : { result: markForAgent('The suggestion was not shown — tell the user to type /flow coordinate to make this session the coordinator.') }
+  return await offerCommand(port, '/flow coordinate', 'to make this session the coordinator; the role is not set until they do')
 }
 
 /**
@@ -87,9 +112,23 @@ export async function handleSuggestDelegateCall(port: EnginePort, event: Frozen<
     return { result: markForAgent('issues must be a list of issue numbers.'), isError: true }
   }
   const command = ['/flow delegate', ...issues.map(issue => `#${String(issue)}`)].join(' ')
-  return await port.suggestPrompt(command)
-    ? { result: markForAgent(`${command} is in the prompt box: tell the user to submit it to delegate; nothing is delegated until they do.`) }
-    : { result: markForAgent(`The suggestion was not shown — tell the user to type ${command} to delegate.`) }
+  return await offerCommand(port, command, 'to delegate; nothing is delegated until they do')
+}
+
+/**
+ * Puts a `/flow` command in the prompt box for the user to submit, and tells the agent where it ended up.
+ * @param port - The engine calls.
+ * @param command - The command.
+ * @param purpose - What submitting it does, as the agent tells the user.
+ * @returns The tool result the agent reads.
+ */
+async function offerCommand(port: EnginePort, command: string, purpose: string): Promise<EventResult<'tool.call'>> {
+  const offer = await offerInBox(port, command)
+  if (offer.kind === 'ready') return { result: markForAgent(`${command} is in the prompt box, ready for Enter: tell the user to submit it ${purpose}.`) }
+  const why = offer.kind === 'kept' ? 'The user\'s draft in the prompt box was kept, so the command was not put there'
+    : offer.kind === 'differs' ? boxDiffers
+      : `The prompt box took nothing: ${offer.cause}`
+  return { result: markForAgent(`${why} — tell the user to type ${command} ${purpose}.`) }
 }
 
 /**

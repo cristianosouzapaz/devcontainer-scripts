@@ -21,3 +21,15 @@ export interface FilePort { stat: (path: string) => Promise<FileStat>; exists: (
 export function removeFile(processes: ProcessPort, ...paths: string[]): Promise<ProcessResult> {
   return runProcess(processes, ['rm', '-f', '--', ...paths])
 }
+
+/**
+ * Tells whether a path is proven absent: an exists that says no and a stat that finds nothing, since the engine's rejection carries no
+ * documented missing-path code. A rejected exists, or a stat that finds the path, leaves it present.
+ * @param files - The engine's file system.
+ * @param path - The path.
+ * @returns True only when both prove it absent.
+ */
+export async function isAbsent(files: FilePort, path: string): Promise<boolean> {
+  const isPresent = await files.exists(path).then(exists => exists || files.stat(path).then(() => true, () => false), () => true)
+  return !isPresent
+}

@@ -1,16 +1,23 @@
-import { composeMailBlock } from '../domain/mail'
+import { composeMailBlock, parseUnitAddress } from '../domain/mail'
 import type { Envelope, MailKind, StepTerms } from '../domain/mail'
 import { markForAgent } from '../domain/messages'
 import { formatErrorLine } from '../lib/result'
-import { applyStepMail, checkPendingMarks } from './delegated-step'
-import type { PendingCheck } from './delegated-step'
+import { applyStepMail } from './delegated-step'
+import { checkPendingMarks } from './pending-marks'
+import type { PendingCheck } from './pending-marks'
 import type { EnginePort } from './engine-port'
 import { readClaimedSteps, takeEnvelopes } from './mailbox'
 import { listOwedSteps } from './owed-done'
 import { sessionMemory } from './session-memory'
+import { noteMailTaken } from './turn-evidence'
+import { isHandoffFreezingMail } from '../features/handoff'
+import { takeKeptNotices } from './sweep-notices'
 
 /** One claimed step's try: what the model is shown with its terms, its kind of state, and the decision whose pending mark it wrote. */
 interface StepTry { body: string; terms: StepTerms | null; marked: string | null; state: 'closed' | 'threw' }
+
+/** The mail a turn takes: its block for the model, or null, and the kinds it held. */
+interface TakenMail { block: string | null; kinds: MailKind[] }
 
 // why: two injection points that meet one step, or two steps about one decision, never run it twice; the later one leaves it to the next point.
 const inFlight = new Set<string>()
@@ -78,21 +85,25 @@ async function settleMarks(port: EnginePort, skipped: ReadonlySet<string>): Prom
  * @param isOnce - Whether a recovery or a failed read already shown in the same state is left out, as a blocking injection point needs.
  * @returns The block, or null when there was none, and the kinds of the messages this call acknowledged or recovered.
  */
-export async function takeMail(port: EnginePort, isOnce = false): Promise<{ block: string | null; kinds: MailKind[] }> {
+export async function takeMail(port: EnginePort, isOnce = false): Promise<TakenMail> {
+  // why: mail a handoff's /handoff turn took would leave with its discarded context, and mail taken before the continuation would be acted on with no document read.
+  if (isHandoffFreezingMail()) return { block: null, kinds: [] }
   const taken = await takeEnvelopes(port).catch((error: unknown) => formatErrorLine(error))
   // why: a step whose done is kept for a resend is closed by that resend, never recovered beside it.
   const claimed = await Promise.all([readClaimedSteps(port), listOwedSteps(port)]).then(([steps, owed]) => steps.filter(step => !owed.includes(step.id)),
     (error: unknown) => formatErrorLine(error))
   const unread = typeof taken === 'string' || typeof claimed === 'string'
     ? markForAgent(`The mod could not read this session's mail (${typeof taken === 'string' ? taken : claimed}), so whether mail waits is unknown; `
-      + 'it tries again at the next prompt; to check now, list the new/ and cur/ directories under working-agreement/mail/ in `git rev-parse --git-common-dir`.')
+      + 'it tries again at the next prompt; to check now, list the new/, cur/ and bad/ directories under working-agreement/mail/ in `git rev-parse --git-common-dir`.')
     : null
   const fresh = typeof taken === 'string' ? [] : taken.envelopes
-  const untaken = typeof taken === 'string' ? [] : taken.untaken
+  const acks = typeof taken === 'string' ? [] : taken.notes
+  const withheld = typeof taken === 'string' ? [] : taken.withheld
   const steps = typeof claimed === 'string' ? [] : claimed
-  // why: only a unit's own mailbox, a number, takes steps; one reaching any other address is shown, never applied.
-  const isClaimed = (envelope: Envelope): boolean => envelope.kind === 'step' && /^\d+$/.test(envelope.to)
-  const recovered = steps.filter(step => !fresh.some(envelope => envelope.id === step.id))
+  // why: only a unit's own mailbox takes steps; one reaching any other address is shown, never applied.
+  const isClaimed = (envelope: Envelope): boolean => envelope.kind === 'step' && parseUnitAddress(envelope.to) !== null
+  // why: a step the acknowledgement just said was not applied stays unapplied until the next injection, even when its box lists again or a late rename lands meanwhile.
+  const recovered = steps.filter(step => !fresh.some(envelope => envelope.id === step.id) && !withheld.includes(step.id))
   // why: a claimed step that could not be listed may still be replayed, so marks are left for an injection point that knows which steps it replays.
   const marks = typeof claimed === 'string' ? null : await settleMarks(port, new Set([...fresh, ...steps].map(envelope => envelope.id)))
   const shown: Envelope[] = []
@@ -135,11 +146,14 @@ export async function takeMail(port: EnginePort, isOnce = false): Promise<{ bloc
   }
   const notes = [
     ...marks?.notes ?? [],
-    ...untaken.filter(each => isNewState(`untaken:${each.id}`, 'untaken', isOnce)).map(each => markForAgent(`The mod could not take message ${each.id} `
-      + `(${each.error}): its move out of ${each.path} failed, so the next prompt, Stop or denied call tries again; check that file.`)),
+    ...acks.filter(each => isNewState(`ack:${each.id}`, each.text, isOnce)).map(each => markForAgent(`Mail: ${each.text}.`)),
     ...unread !== null && isNewState('unread', 'unknown', isOnce) ? [unread] : [],
+    // why: a coordinator woken only by mail never runs its prompt hook, so the close sweep notices its ticks kept are shown wherever mail is injected.
+    ...takeKeptNotices().map(markForAgent),
   ]
   if (unread === null) shownStates.delete('unread')
+  // why: A10 counts only a message sent after the last mail the turn took, so a report sent before this mail no longer covers the turn.
+  if (shown.length) noteMailTaken(shown.map(envelope => envelope.kind))
   const blocks = [...shown.length ? [composeMailBlock(shown, terms)] : [], ...notes]
   return { block: blocks.length ? blocks.join('\n\n') : null, kinds: shown.map(envelope => envelope.kind) }
 }

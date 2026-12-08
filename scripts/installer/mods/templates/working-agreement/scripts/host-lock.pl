@@ -2,20 +2,23 @@
 # queue of ticket files that each waiter keeps flocked for as long as it lives. The lock dies with its holder, so no
 # reader ever judges a lock by its age.
 #
-#   perl host-lock.pl wait <lock> <id> [--wait <s>] [--watch <dir>] [--kill-group <file>] [--legacy <dir> --legacy-stale <s>] [--renames]
+#   perl host-lock.pl wait <lock> <id> [--wait <s>] [--watch <dir>] [--kill-group <file>] [--renames]
 #       Queues for the lock under <id> and holds it until this process ends. Prints `pid <pid>` first, so its caller can end it
 #       with SIGTERM, then, with --renames, `ticket <path>`, its ticket, then one line per event: `pos <n> <m>` (n-th of m in the queue), `locked`,
 #       `timeout` (the wait ran out before the lock), and `poke`
-#       (the watched directory's entries changed). It ends when its parent is gone, on SIGTERM, SIGINT or SIGHUP,
+#       (the watched directory's entries changed, or, while it waits for the lock, a second passed with no other poke). It ends when its parent is gone, on SIGTERM, SIGINT or SIGHUP,
 #       or once its stdout is closed; the kernel frees the lock and the ticket in any case, SIGKILL included.
 #       With --renames, while it holds the lock it renames for its caller: a request file `<ticket>.mv` holding the source, the
 #       target and `end`, one per line, is renamed by this process, which holds the flock through the rename, so no rename lands
-#       once the lock is lost; it then removes the request and prints `renamed` or `rename-failed <reason>`.
+#       once the lock is lost; it removes the request first, then renames and prints `renamed` or `rename-failed <reason>`, so a
+#       request still present once this process ended was never acted on. A request file
+#       `<ticket>.ln`, of the same shape, hard-links the source to the target, never over an existing one, and prints `linked` or
+#       `link-failed <reason>`. A rename of the ticket onto itself is a ping: answered only while this process holds the lock.
 #       With --kill-group, a holder that ends stops the process group whose id the file holds before it lets the lock go,
 #       so a command its dead session started never overlaps the next holder's.
 #   perl host-lock.pl list <lock>
 #       Prints the live queue, one `<state> <id>` line per ticket: while the lock is held, `held` and the ticket its holder marked
-#       first, or the first live ticket in arrival order while none carries the mark; then `wait` for the others, in arrival order.
+#       first, with an empty id while no live ticket carries the mark; then `wait` for the others, in arrival order.
 #   perl host-lock.pl held <lock>
 #       Prints the holder's id and exits 0 while the lock is held; exits 1 while it is free.
 #
@@ -28,16 +31,16 @@ use POSIX qw(EEXIST ENOENT);
 
 # why: an orphan check, a poke and a lock attempt each wait at most this long, so a dead parent frees the lock within about a second.
 my $tick = 0.25;
-# why: a legacy lock is judged by its age by sessions older than this script, so it is renewed well inside their 30 s lease.
-my $legacy_renew = 5;
 my $ticket_pattern = qr/^\d{12}$/;
 # why: how often a holder serving renames looks for a request, so a publish's rename waits only this long.
 my $rename_tick = 0.01;
+# why: a watched state can change with no entry renamed, a file rewritten in place, so a waiter is poked at least this often to read it again.
+my $heartbeat_ticks = 4;
 
 # why: a group stopped with SIGTERM gets this many 50 ms looks, time for its log readers to flush, before SIGKILL.
 my $kill_grace_ticks = 40;
 
-my %state = (ticket => undef, staged => undef, legacy => undef, kill_group => undef, is_locked => 0);
+my %state = (ticket => undef, staged => undef, kill_group => undef, is_locked => 0);
 
 # fail <message>: prints the message on stderr and exits 2.
 sub fail {
@@ -120,7 +123,7 @@ sub live_tickets {
 			fail("cannot open $path: $!");
 		}
 		if (flock($handle, LOCK_EX | LOCK_NB)) {
-			unlink $path, "$path.mv";
+			unlink $path, "$path.mv", "$path.ln";
 			close($handle);
 			next;
 		}
@@ -174,43 +177,6 @@ sub signature {
 	return $names;
 }
 
-# remove_tree_shallow <dir>: removes a legacy lock directory and the files directly in it.
-sub remove_tree_shallow {
-	my ($path) = @_;
-	if (opendir(my $dir, $path)) {
-		unlink map { "$path/$_" } grep { $_ ne '.' && $_ ne '..' } readdir($dir);
-		closedir($dir);
-	}
-	rmdir $path;
-}
-
-# take_legacy <dir> <stale>: takes the mkdir lock sessions older than this script wait on; returns false while another holds it.
-# Notes: a legacy lock marked by this script was left by a holder that died, since this process holds the flock now; an unmarked
-# one belongs to an older session and is broken only past the age that session itself judges it dead at.
-sub take_legacy {
-	my ($path, $stale) = @_;
-	if (mkdir $path) {
-		my $handle = open_rw("$path/host-lock", 1);
-		close($handle) if $handle;
-		$state{legacy} = $path;
-		return 1;
-	}
-	# why: a repository no older session has used holds no legacy directory, so its parent is made here and the lock taken at the next look.
-	if ($! == ENOENT) {
-		my ($parent) = $path =~ m{^(.*)/[^/]+$};
-		mkdir $parent or $! == EEXIST or fail("cannot create $parent: $!");
-		return 0;
-	}
-	fail("cannot take the legacy lock $path: $!") unless $! == EEXIST;
-	my @info = stat($path);
-	return 0 unless @info;
-	if (-e "$path/host-lock" || time() - $info[9] > $stale) {
-		my $moved = "$path.stale-" . time() . "-$$-" . int(rand(1 << 30));
-		remove_tree_shallow($moved) if rename($path, $moved);
-	}
-	return 0;
-}
-
 # kill_group <file>: stops the process group whose id the file holds, SIGTERM first, then SIGKILL past the grace.
 sub kill_group {
 	my ($path) = @_;
@@ -227,14 +193,12 @@ sub kill_group {
 	kill('KILL', -$group);
 }
 
-# cleanup: stops the held work's command group, gives back the legacy lock and removes this process's ticket; the kernel drops the flocks as the process exits.
+# cleanup: stops the held work's command group, removes this process's ticket; the kernel drops the flocks as the process exits.
 sub cleanup {
 	kill_group($state{kill_group}) if $state{is_locked} && defined $state{kill_group};
 	$state{kill_group} = undef;
-	remove_tree_shallow($state{legacy}) if defined $state{legacy};
-	$state{legacy} = undef;
 	unlink $state{staged} if defined $state{staged};
-	unlink $state{ticket}{path}, "$state{ticket}{path}.mv" if defined $state{ticket};
+	unlink $state{ticket}{path}, "$state{ticket}{path}.mv", "$state{ticket}{path}.ln" if defined $state{ticket};
 	$state{ticket} = undef;
 }
 
@@ -253,28 +217,38 @@ sub parse_options {
 			$options{renames} = 1;
 			next;
 		}
-		fail("unknown option $name") unless $name =~ /^--(wait|watch|kill-group|legacy|legacy-stale)$/;
+		fail("unknown option $name") unless $name =~ /^--(wait|watch|kill-group)$/;
 		fail("$name needs a value") unless @_;
 		$options{$1} = shift;
 	}
-	fail('--legacy needs --legacy-stale') if defined $options{legacy} && !defined $options{'legacy-stale'};
 	return \%options;
 }
 
-# serve_rename <ticket>: renames what the ticket's request file asks while this process holds the lock, then reports it.
-# Notes: a request still being written has no `end` line yet, so it is left for the next look.
-sub serve_rename {
-	my ($ticket) = @_;
-	my $request = "$ticket->{path}.mv";
+# read_request <path>: reads a complete request file's source and target, or returns nothing while it is absent or still being written.
+sub read_request {
+	my ($request) = @_;
 	open(my $handle, '<', $request) or return;
 	my @lines = <$handle>;
 	close($handle);
 	chomp @lines;
 	return unless @lines == 3 && $lines[2] eq 'end';
-	my $is_renamed = rename($lines[0], $lines[1]);
-	my $reason = "$!";
-	unlink $request;
-	say_line($is_renamed ? 'renamed' : "rename-failed $reason");
+	return @lines[0, 1];
+}
+
+# serve_rename <ticket>: renames or links what the ticket's request files ask while this process holds the lock, then reports it.
+# Notes: a request still being written has no `end` line yet, so it is left for the next look; the caller has one request live at a
+# time. The request is removed before it is acted on, so one still present once this process ended was never acted on.
+sub serve_rename {
+	my ($ticket) = @_;
+	my @renamed = read_request("$ticket->{path}.mv");
+	if (@renamed && unlink("$ticket->{path}.mv")) {
+		my $is_renamed = rename($renamed[0], $renamed[1]);
+		say_line($is_renamed ? 'renamed' : "rename-failed $!");
+	}
+	my @linked = read_request("$ticket->{path}.ln");
+	return unless @linked && unlink("$ticket->{path}.ln");
+	my $is_linked = link($linked[0], $linked[1]);
+	say_line($is_linked ? 'linked' : "link-failed $!");
 }
 
 # wait_mode <lock> <id> <options>: queues for the lock, then holds it until this process ends.
@@ -293,24 +267,21 @@ sub wait_mode {
 	say_line("ticket $own->{path}") if $options->{renames};
 	my $started = time();
 	my $watched = signature($options->{watch});
+	my $quiet = 0;
 	my $shown = '';
 	my $is_locked = 0;
-	my $has_flock = 0;
-	my $renewed = 0;
 	while (1) {
 		finish() if getppid() != $parent;
 		if (defined $options->{watch}) {
 			my $now = signature($options->{watch});
-			if ($now ne $watched) {
+			$quiet = $is_locked ? 0 : $quiet + 1;
+			if ($now ne $watched || $quiet >= $heartbeat_ticks) {
 				$watched = $now;
+				$quiet = 0;
 				say_line('poke');
 			}
 		}
 		if ($is_locked) {
-			if (defined $state{legacy} && time() - $renewed >= $legacy_renew) {
-				utime(undef, undef, $state{legacy});
-				$renewed = time();
-			}
 			# why: a rename request waits on this look, so a holder that serves them looks often while it holds, which is only as long as its caller's work.
 			if ($options->{renames}) {
 				serve_rename($own);
@@ -328,16 +299,13 @@ sub wait_mode {
 			$shown = $position;
 			say_line($position);
 		}
-		# why: the head keeps the flock while an older session still holds the legacy lock, so nobody behind it can take either.
-		$has_flock ||= $index == 0 && flock($lock_handle, LOCK_EX | LOCK_NB);
-		if ($has_flock && (!defined $options->{legacy} || take_legacy($options->{legacy}, $options->{'legacy-stale'}))) {
+		if ($index == 0 && flock($lock_handle, LOCK_EX | LOCK_NB)) {
 			# why: readers name the holder by this mark, never by arrival order, which a ticket re-created under a lower number breaks.
 			seek($own->{handle}, 0, 2);
 			print {$own->{handle}} "held\n";
 			$own->{handle}->flush();
 			$is_locked = 1;
 			$state{is_locked} = 1;
-			$renewed = time();
 			say_line('locked');
 			next;
 		}
@@ -349,13 +317,11 @@ sub wait_mode {
 	}
 }
 
-# holder_index <live>: names the index of the live ticket its holder marked, or of the first one while none carries the mark,
-# or undef while the queue is empty.
-# Notes: a holder of an older script never marks its ticket, and took the lock as the first in arrival order, so that ticket names it.
+# holder_index <live>: names the index of the live ticket its holder marked, or undef while none carries the mark.
 sub holder_index {
 	my @live = @_;
 	my ($marked) = grep { $live[$_][2] } 0 .. $#live;
-	return $marked // (@live ? 0 : undef);
+	return $marked;
 }
 
 # list_mode <lock>: prints the live queue, the holder first.

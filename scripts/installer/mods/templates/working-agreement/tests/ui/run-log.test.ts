@@ -4,7 +4,8 @@ import type { Next, On, PaneCloseInput } from 'claude-code'
 import type { Mounted } from 'claude-code/testing'
 import type { FlowView, RunCommandView, RunView, VerifyRecord } from '../../types'
 import type { EnginePort } from '../../hooks/core/engine-port'
-import { readSession, readUnit } from '../../hooks/core/record-store'
+import { readUnit } from '../../hooks/core/branch-units'
+import { readSession } from '../../hooks/core/session-records'
 import { readRunLog, withRunView } from '../../hooks/core/run-view'
 import { sessionMemory } from '../../hooks/core/session-memory'
 import { handlePaneClose, handlePaneRender } from '../../hooks/handlers/pane-render'
@@ -14,8 +15,9 @@ import { diagnosed, diagnosisComment } from '../support/builders'
 import { checkTheme, expectText, mountPane, readFlowStatus, readKeyLabels, readPromptContext, serveDisplayed, textOf } from '../support/helpers'
 import type { DrawnNode } from '../support/helpers'
 import { keyWidth } from '../../hooks/ui/theme'
-import { buildScope, configBlob, createTestPort, createWorld, markSpawned, records, scopeFile } from '../support/world'
-import type { World, Gate, Options } from '../support/world'
+import { outputCapUnits } from '../../hooks/lib/process'
+import { buildScope, configBlob, createGate, createTestPort, createWorld, markSpawned, records, scopeFile } from '../support/world'
+import type { Options, World } from '../support/world'
 
 interface RenderTable { elements?: PaneElements }
 
@@ -75,7 +77,7 @@ function seedRun(on: On, run: RunView, options: Options = {}): World {
   const outcome: VerifyRecord['outcome'] = run.status === 'passed' ? { kind: 'pass' } : run.status === 'timed out' ? { kind: 'timeout', minutes: 30 } : { kind: 'fail', code: 1, signal: null }
   const record = { tree: run.tree, runId: run.runId, at: run.at, outcome }
   const unit = run.kind === 'Verify'
-    ? { verifyRuns: [{ ...record, base: 'c0', configBlob: configBlob(config), commands: run.commands.map(entry => entry.argv) }] }
+    ? { verifyRuns: [{ ...record, base: 'c0', configBlob: configBlob(config), commands: run.commands.map(entry => entry.argv), stage: 'unit' as const }] }
     : { runs: [{ ...record, argv: run.commands[0]!.argv }] }
   const world = createWorld(on, { branch: 'feat', isDirty: true, tree: run.tree }, { ...options, approvedConfig: config, unit, verifyFile: config })
   world.files.set(`${records}/runs/${run.runId}.json`, JSON.stringify(run))
@@ -84,12 +86,12 @@ function seedRun(on: On, run: RunView, options: Options = {}): World {
 
 for (const columns of [30, 60]) {
   test(`a Verify re-run on a verified tree makes Verify current on one row at ${columns} columns`, async ($, on) => {
-    const gate: Gate = {}
+    const gate = createGate()
     const run = savedRun({ status: 'passed', commands: [
       { ...command('passed', 'exit 0'), argv: ['./lint'] },
       { ...command('passed', 'exit 0'), argv: ['./check'] },
     ] })
-    const { clock } = seedRun(on, run, { session: { flow: 'trivial' }, spawnCode: 1, spawnGate: new Promise<void>(resolve => { gate.open = resolve }) })
+    const { clock } = seedRun(on, run, { session: { flow: 'trivial' }, spawnCode: 1, spawnGate: gate.promise })
     await readFlowStatus($)
     const before = await mountPane($, { columns })
     expect(textOf(await before.drawn())).toContain('✓ Verify')
@@ -109,7 +111,7 @@ for (const columns of [30, 60]) {
     expect(liveText).not.toContain('✓ Verify')
     expect(liveText).toContain('○ Commit')
 
-    gate.open?.()
+    gate.open()
     await clock.settle()
     await pending
     const ended = textOf(await pane.drawn())
@@ -123,9 +125,9 @@ for (const columns of [30, 60]) {
 
 for (const tool of ['verify', 'run']) {
   test(`${tool} shows live commands and a throttled four-line tail, then only its step fact`, async ($, on) => {
-    const gate: Gate = {}
+    const gate = createGate()
     const options: Options = { verifyFile: config, session: { flow: tool === 'run' ? 'fix' : 'small-feature' },
-      spawnGate: new Promise<void>(resolve => { gate.open = resolve }), spawnOutput: 'one\ntwo\nthree\nfour\nfive\n', spawnCode: 1 }
+      spawnGate: gate.promise, spawnOutput: 'one\ntwo\nthree\nfour\nfive\n', spawnCode: 1 }
     options.approvedConfig = config
     const { clock } = createWorld(on, { branch: 'feat', isDirty: true, tree: 'changed' }, options)
     const pending = $.tool.call({ tool: `mcp__working-agreement__${tool}`, ...(tool === 'run' ? { argv: ['./reproduce'] } : {}) })
@@ -163,7 +165,7 @@ for (const tool of ['verify', 'run']) {
     expect(textOf(await pane.drawn())).toBe(firstTail)
     await clock.advance(1)
     expect(textOf(await pane.drawn())).toContain('│ new tail')
-    gate.open?.()
+    gate.open()
     await clock.settle()
     await pending
     const ended = textOf(await pane.drawn())
@@ -181,9 +183,29 @@ for (const tool of ['verify', 'run']) {
   })
 }
 
+// contract: a tail whose final line passes the output cap shows the cut marker and never presents the kept prefix as the trailing output
+test('a tail cut at the cap shows the cut marker, never its prefix', async ($, on) => {
+  const gate = createGate()
+  const options: Options = { verifyFile: config, approvedConfig: config, session: { flow: 'fix' }, spawnGate: gate.promise, spawnOutput: 'first\n', spawnCode: 1,
+    failRun: argv => argv[0] === 'tail' ? { exitCode: 0, stdout: `first\n${'p'.repeat(outputCapUnits)}tail-end` } : undefined }
+  const { clock } = createWorld(on, { branch: 'feat', isDirty: true, tree: 'changed' }, options)
+  const pending = $.tool.call({ tool: 'mcp__working-agreement__run', argv: ['./reproduce'] })
+  await clock.settle()
+  const pane = await mountPane($)
+  await clock.advance(1000)
+  const live = textOf(await pane.drawn())
+  expect(live).toContain('│ … (cut)')
+  expect(live).not.toContain('ppp')
+  expect(live).not.toContain('│ first')
+  gate.open()
+  await clock.settle()
+  await pending
+  await pane.unmount()
+})
+
 test('completed commands stay above the running command, and each log block keeps its own output', async ($, on) => {
-  const gate: Gate = {}
-  const second = new Promise<void>(resolve => { gate.open = resolve })
+  const gate = createGate()
+  const second = gate.promise
   const count = { value: 0 }
   const options: Options = { verifyFile: config }
   options.afterSpawn = () => {
@@ -201,7 +223,7 @@ test('completed commands stay above the running command, and each log block keep
   expect(textOf(await flow.drawn())).toContain('✓ lint0s▸ check0:01│ second live output')
   await expectText(flow, '✓ ', { color: 'success' })
   await expectText(flow, '0s', { color: 'inactive' })
-  gate.open?.()
+  gate.open()
   await clock.settle()
   await pending
   const ended = textOf(await flow.drawn())
@@ -411,7 +433,7 @@ test('an unrecorded tree-changing Verify remains in Run log until the next run',
 test('an unrecorded tree-changing Verify on a tree another run covers shows on the current Verify', async ($, on) => {
   const checkout = { branch: 'feat', ahead: 8, isDirty: true, tree: 'before' }
   const covering = { tree: 'after', base: 'c0', configBlob: configBlob(config), commands: [['./lint'], ['./check']],
-    outcome: { kind: 'fail', code: 1, signal: null }, runId: 'covering', at: 1 }
+    outcome: { kind: 'fail', code: 1, signal: null }, runId: 'covering', at: 1, stage: 'unit' as const }
   createWorld(on, checkout, { verifyFile: config, approvedConfig: config, unit: { verifyRuns: [covering] }, afterSpawn: () => { checkout.tree = 'after' } })
   await $.tool.call({ tool: 'mcp__working-agreement__verify' })
   const pane = await mountPane($)
@@ -438,9 +460,9 @@ test('an unrecorded tree-changing Verify leaves any other Code blocker shown, as
 })
 
 test('resize stacks whole footer buttons above the primary, while identifiers yield around fixed parts', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const argv = ['./very-long-command-name-with-a-distinct-end']
-  const options: Options = { session: { flow: 'fix', isLong: true }, spawnGate: new Promise<void>(resolve => { gate.open = resolve }) }
+  const options: Options = { session: { flow: 'fix', isLong: true }, spawnGate: gate.promise }
   const { clock } = createWorld(on, { branch: 'very-long-branch-name-with-a-distinct-end', isDirty: true }, options)
   const pending = $.tool.call({ tool: 'mcp__working-agreement__run', argv })
   await clock.settle()
@@ -462,7 +484,7 @@ test('resize stacks whole footer buttons above the primary, while identifiers yi
   expect((await pane.find({ key: 'c' }))?.props['hotkey']).toBe('c')
   await pane.redraw({ title: 'Flow', isFocused: true, bodyColumns: 44, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} })
   expect((await pane.findAll({ type: 'Box' })).some(box => box.props['flexDirection'] === 'row' && box.props['justifyContent'] === 'flex-end' && box.props['gap'] === 2)).toBe(true)
-  gate.open?.()
+  gate.open()
   await clock.settle()
   await pending
   await pane.unmount()
@@ -476,9 +498,9 @@ test('a live Verify command reads as its runner and the buckets it runs, flags k
 })
 
 test('single-command Verify has a plain live argv and appears before recorded history in Run log', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const file = '{"always":[["./only"]]}'
-  const options: Options = { verifyFile: file, spawnOutput: 'one\ntwo\n\nfour\nfive\n', spawnGate: new Promise<void>(resolve => { gate.open = resolve }),
+  const options: Options = { verifyFile: file, spawnOutput: 'one\ntwo\n\nfour\nfive\n', spawnGate: gate.promise,
     unit: { runs: [{ argv: ['./before'], tree: 'abcdef123456', runId: 'older', at: 0, outcome: { kind: 'fail', code: 7, signal: null } }] } }
   options.approvedConfig = file
   const { clock } = createWorld(on, { branch: 'feat', isDirty: true, tree: '3f9e0c1abcdef' }, options)
@@ -507,7 +529,7 @@ test('single-command Verify has a plain live argv and appears before recorded hi
   await log.press({ key: '2' })
   expect(textOf(await log.drawn())).toContain('run · red recorded')
   await log.press({ key: '1' })
-  gate.open?.()
+  gate.open()
   await clock.settle()
   await pending
   expect(textOf(await log.drawn())).toContain('Verify · passed')
@@ -685,7 +707,7 @@ test('a live red or green run leaves every row as judged, the current step with 
 test('an unrecorded attempt leaves a done Verify row without status when an earlier pass still applies', async ($, on) => {
   const checkout = { branch: 'feat', tree: 'before', isDirty: true }
   createWorld(on, checkout, { approvedConfig: config, verifyFile: config, afterSpawn: () => { checkout.tree = 'after' },
-    unit: { verifyRuns: [{ runId: 'previous', at: 0, tree: 'after', base: 'c0', configBlob: configBlob(config), commands: [['./lint'], ['./check']], outcome: { kind: 'pass' } }] } })
+    unit: { verifyRuns: [{ runId: 'previous', at: 0, tree: 'after', base: 'c0', configBlob: configBlob(config), commands: [['./lint'], ['./check']], outcome: { kind: 'pass' }, stage: 'unit' as const }] } })
   await $.tool.call({ tool: 'mcp__working-agreement__verify' })
   expect(await readFlowStatus($)).toContain('✓ Verify\n')
   const flow = await mountPane($)
@@ -700,7 +722,7 @@ test('an unrecorded attempt leaves a done Verify row without status when an earl
 test('an unrecorded attempt appears before the retained newest Verify record', async ($, on) => {
   const checkout = { branch: 'feat', tree: '3f9e0c1abcdef', isDirty: true }
   const options: Options = { verifyFile: config, afterSpawn: () => { checkout.tree = 'changed' },
-    unit: { verifyRuns: [{ runId: 'previous', at: 0, tree: '1234567abcdef', base: 'c0', configBlob: configBlob(config), commands: [['./previous']], outcome: { kind: 'pass' } }] } }
+    unit: { verifyRuns: [{ runId: 'previous', at: 0, tree: '1234567abcdef', base: 'c0', configBlob: configBlob(config), commands: [['./previous']], outcome: { kind: 'pass' }, stage: 'unit' as const }] } }
   options.approvedConfig = config
   createWorld(on, checkout, options)
   await $.tool.call({ tool: 'mcp__working-agreement__verify' })
@@ -752,14 +774,15 @@ test('a run that throws before it finishes shows the error in Run log, never can
     .then(() => null, (error: unknown) => error)
   await world.clock.advance(1000)
   expect(await running).toEqual(new Error('disk full'))
-  expect((await readRunLog(port))[0]).toMatchObject({ kind: 'Run', status: 'ended', label: 'did not finish: disk full. Log: /log', log: '/log' })
+  expect((await readRunLog(port)).runs[0]).toMatchObject({ kind: 'Run', status: 'ended', label: 'did not finish: disk full. Log: /log', log: '/log' })
 })
 
 test('a Run log render the host abandons ends quietly, while an unabandoned failure still throws', async ($, on) => {
   const world = createWorld(on, { branch: 'feat', isDirty: true, tree: 'changed' }, { session: { flow: 'fix' } })
   const base = createTestPort(world)
-  // why: the host cuts an abandoned render's `$` calls.
-  const port: EnginePort = { ...base, processes: { ...base.processes, run: () => Promise.reject(new Error('$.process.run(git) aborted')) } }
+  // why: the host cuts every `$` call of an abandoned render, its processes and its state reads alike.
+  const port: EnginePort = { ...base, processes: { ...base.processes, run: () => Promise.reject(new Error('$.process.run(git) aborted')) },
+    readSessionState: () => Promise.reject(new Error('$.state.get aborted')) }
   world.paneViews.push('run-log')
   const table: RenderTable = {}
   const render = new AbortController()

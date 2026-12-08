@@ -2,22 +2,24 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { temporaryExpiryMs } from '../../hooks/core/timing'
-import { recordBuckets } from '../../hooks/core/record-store'
+import { recordBuckets } from '../../hooks/core/record-paths'
 import { buildPullRequest, diagnoseRuns, noFlow, verifyFile } from '../support/builders'
 import { conformanceGraph } from '../support/graph-fixture'
 import { declareFlow, readFlowStatus, readStepStates, runFlowCommand } from '../support/helpers'
-import { common, createWorld, root } from '../support/world'
+import { commitOid, common, createWorld, root } from '../support/world'
 import type { Checkout, Options } from '../support/world'
 
 const directory = `${common}/working-agreement`
 const expiredAgeMs = temporaryExpiryMs + 1
+/** The merged PR of feat, its head named by the 40-hex id GitHub gives, which a declaration's excluded count requires. */
+const hexMergedPrs = [buildPullRequest({ state: 'MERGED', headRefOid: commitOid('f1'), headRefName: 'feat' })]
 
 function branch(): Checkout {
   return { branch: 'feat', graph: structuredClone(conformanceGraph) }
 }
 
 function mergedOptions(extra: Options = {}): Options {
-  return { unit: { base: 'm1' }, prs: [buildPullRequest({ state: 'MERGED', headRefOid: 'f1', headRefName: 'feat' })], ...extra }
+  return { unit: { base: 'm1' }, prs: [buildPullRequest({ state: 'MERGED', headRefOid: commitOid('f1'), headRefName: 'feat' })], ...extra }
 }
 
 /**
@@ -103,7 +105,7 @@ test('a comparison that fails after the first merged match leaves the conclusion
 
 test('a partial merge followed by more commits starts a fresh unit on re-declaration', async ($, on) => {
   const checkout = branch()
-  const { sessions } = createWorld(on, checkout, mergedOptions({ unit: { base: 'm1', skills: ['old'], runs: diagnoseRuns, approval: 'd', skips: [{ step: 'verify', reason: 'old' }] }, issueLabels: { 1: ['ready-for-agent'] } }))
+  const { sessions } = createWorld(on, checkout, mergedOptions({ prs: hexMergedPrs, unit: { base: 'm1', skills: ['old'], runs: diagnoseRuns, approval: 'd', skips: [{ step: 'verify', reason: 'old' }] }, issueLabels: { 1: ['ready-for-agent'] } }))
   expect(await readFlowStatus($)).toContain('PR #5 · merged')
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
   const fresh = sessions.get('sid')?.units[0]
@@ -133,16 +135,36 @@ test('a branch deleted after merge and recreated from main starts a new lifetime
 })
 
 test('a new unit on a previously merged branch counts only undelivered commits in its notice', async ($, on) => {
-  const { sessions } = createWorld(on, branch(), mergedOptions({ session: noFlow, issueLabels: { 1: ['ready-for-agent'] } }))
+  const { sessions } = createWorld(on, branch(), mergedOptions({ prs: hexMergedPrs, session: noFlow, issueLabels: { 1: ['ready-for-agent'] } }))
   const reply = await declareFlow($, 'small-feature', [1])
   expect(reply.deny).toBeUndefined()
   expect(String(reply.result)).toContain('1 commits already on this branch are not counted for this unit')
   expect(sessions.get('sid')?.units[0]?.base).toBe('f2')
 })
 
+for (const [read, prs, failure] of [
+  ['the excluded-commit count', hexMergedPrs, `fatal: bad object; check git rev-list --count f2 --not refs/remotes/origin/main --ignore-missing ${commitOid('f1')} — retry.`],
+  ['a merged PR head that is no commit id', [buildPullRequest({ state: 'MERGED', headRefOid: 'f1', headRefName: 'feat' })], 'a merged pull request\'s head "f1" is not a commit id — retry.'],
+] as const) {
+  // contract: a declaration whose excluded-commit count git cannot make, or whose merged PR head is no commit id, refuses with retry and writes no declaration and declares nothing in the session
+  test(`a new unit on a previously merged branch whose ${read} cannot be read is refused and writes nothing`, async ($, on) => {
+    const world = createWorld(on, branch(), mergedOptions({ prs: [...prs], session: noFlow, issueLabels: { 1: ['ready-for-agent'] },
+      failRun: argv => argv.includes('rev-list') && argv.includes('--count') && argv.includes('--not') ? { exitCode: 128, stderr: 'fatal: bad object' } : undefined }))
+    await world.ready
+    const declarations = (): string[] => [...world.files.keys()].filter(name => name.includes('/u/') && name.endsWith('.json'))
+    const before = declarations()
+    const reply = await declareFlow($, 'small-feature', [1])
+    expect(String(reply.deny)).toContain(failure)
+    expect(declarations()).toEqual(before)
+    const session = world.sessions.get('sid')
+    expect(session?.unit).toBeNull()
+    expect(session?.units.some(unit => unit.base === 'f2')).toBe(false)
+  })
+}
+
 test('a dead chat holding both concluded and live units cannot donate old evidence to the next lifetime', async ($, on) => {
   const checkout = branch()
-  const { files, sessions } = createWorld(on, checkout, mergedOptions({ issueLabels: { 1: ['ready-for-agent'] } }))
+  const { files, sessions } = createWorld(on, checkout, mergedOptions({ prs: hexMergedPrs, issueLabels: { 1: ['ready-for-agent'] } }))
   const old = { ...sessions.get('sid')!, sessionId: 'dead', units: [
     { identity: { branch: 'feat', issues: [1] }, base: 'm1', skills: ['old'], verifyRuns: [], runs: diagnoseRuns, approval: 'old', skips: [{ step: 'code', reason: 'old' }] },
     { identity: { branch: 'other', issues: [2] }, base: 'm1', skills: [], verifyRuns: [], runs: [] },
@@ -234,12 +256,10 @@ for (const trigger of ['startup', 'declaration']) {
     files.set(`${directory}/s/live-with-hyphens.json`, JSON.stringify({ ...previous, sessionId: 'live-with-hyphens', units: [
       { ...previous.units[0]!, runs: [{ ...diagnoseRuns[0]!, runId: '1-1-sid' }, { ...diagnoseRuns[1]!, runId: '1-2-dead' }] },
     ] }))
-    files.set(`${directory}/s/unparseable.json`, 'not json')
     const keptFiles = new Map([
       ...buildRunFiles('sid', '1-1-sid'),
       ...buildRunFiles('dead', '1-2-dead'),
       ...buildRunFiles('live-with-hyphens', '1-1-live-with-hyphens'),
-      ...buildRunFiles('unparseable', '1-1-unparseable'),
     ])
     for (const [path, text] of keptFiles) files.set(path, text)
     const kept = [...keptFiles.keys()]
@@ -251,7 +271,7 @@ for (const trigger of ['startup', 'declaration']) {
       files.set(dead, 'temporary')
       modified.set(dead, clock.now() - expiredAgeMs)
       deleted.push(dead)
-      for (const owner of ['sid', 'live-with-hyphens', 'unparseable']) {
+      for (const owner of ['sid', 'live-with-hyphens']) {
         const path = `${directory}/${bucket}/.tmp-${owner}-999999`
         files.set(path, 'temporary')
         kept.push(path)
@@ -370,8 +390,9 @@ for (const failure of ['throw', 'exit']) {
   })
 }
 
-test('failed directory listings do not fail startup or declarations or delete files', async ($, on) => {
-  const world = createWorld(on, branch(), { listFailurePrefix: directory })
+// why: the delegation scopes and the session mirrors are left listable, since either one that cannot be listed refuses a declaration rather than counting as none.
+test('failed directory listings outside the delegation scopes and session mirrors do not fail startup or declarations or delete files', async ($, on) => {
+  const world = createWorld(on, branch(), { listFails: path => path.startsWith(directory) && path !== `${directory}/delegation` && path !== `${directory}/s` })
   const { files } = world
   const pathsFiles = buildRunFiles('dead', '1-1-dead')
   for (const [path, text] of pathsFiles) files.set(path, text)

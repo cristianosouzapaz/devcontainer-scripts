@@ -1,10 +1,9 @@
-import type { AutoMergeFields, PrFields } from '../../types'
-import { hasOnlyKeys, isRecord, isNonEmptyString, isSafeInteger } from './guards'
+import { isRecord, isNonEmptyString, isSafeInteger } from './guards'
 
 interface PageInfo { hasNextPage: false }
 interface CompleteConnection { pageInfo: PageInfo; nodes?: unknown }
 interface IssueNumber { number: number }
-interface IssueReferences { nodes: IssueNumber[] }
+interface IssueReferences { nodes: IssueNumber[]; pageInfo?: unknown }
 /**
  * Holds a validated candidate PR with its state normalized for delivery.
  */
@@ -117,28 +116,3 @@ export const isRuleset = (value: unknown): value is RulesetRow => isRecord(value
  * @returns Whether its ruleset identity is a safe integer.
  */
 export const isActiveRule = (value: unknown): value is ActiveRuleRow => isRecord(value) && isSafeInteger(value.ruleset_id)
-
-/**
- * Validates the complete protected GraphQL field set.
- * @param value - The decoded fields.
- * @returns Whether the fields are usable for comparison.
- */
-export function isPrFields(value: unknown): value is PrFields {
-  return isRecord(value) && hasOnlyKeys(value, ['state', 'closedAt', 'autoMergeRequest', 'isInMergeQueue', 'reviews'])
-    && typeof value.state === 'string' && ['OPEN', 'CLOSED', 'MERGED'].includes(value.state) && (value.closedAt === null || typeof value.closedAt === 'string')
-    && (value.autoMergeRequest === null || isAutoMergeFields(value.autoMergeRequest))
-    && typeof value.isInMergeQueue === 'boolean' && isRecord(value.reviews) && hasOnlyKeys(value.reviews, ['totalCount'])
-    && isSafeInteger(value.reviews.totalCount) && value.reviews.totalCount >= 0
-}
-
-/**
- * Identifies the protected auto-merge request fields.
- * @param value - The decoded request.
- * @returns Whether the request fields are readable.
- */
-function isAutoMergeFields(value: unknown): value is AutoMergeFields {
-  return isRecord(value) && hasOnlyKeys(value, ['authorEmail', 'commitBody', 'commitHeadline', 'enabledAt', 'enabledBy', 'mergeMethod'])
-    && ['authorEmail', 'commitBody', 'commitHeadline', 'enabledAt'].every(key => value[key] === null || typeof value[key] === 'string')
-    && (value.enabledBy === null || (isRecord(value.enabledBy) && hasOnlyKeys(value.enabledBy, ['login']) && typeof value.enabledBy.login === 'string'))
-    && typeof value.mergeMethod === 'string' && ['MERGE', 'SQUASH', 'REBASE'].includes(value.mergeMethod)
-}

@@ -10,8 +10,8 @@ import { resolveStepStates } from '../../hooks/domain/step-states'
 import type { Evidence, Position } from '../../hooks/domain/step-states'
 import { buildParentGraph, buildParentPullRequest, diagnoseRuns, diagnosisComment, noFlow, verifyFile } from '../support/builders'
 import { endTurn, inside, readFlowStatus } from '../support/helpers'
-import { common, configBlob, createTestPort, createWorld, records, root } from '../support/world'
-import type { Gate, World } from '../support/world'
+import { common, configBlob, createGate, createTestPort, createWorld, records, root } from '../support/world'
+import type { World } from '../support/world'
 import { parChild } from '../support/parallel-worktrees'
 
 /** An assertion the world runs just before its next herdr call, once a test sets it. */
@@ -44,7 +44,7 @@ test('every reread reports all three tokens, even an unchanged view; no flow cle
   const current = world.views.at(-1)?.steps.find(step => step.state === 'current')
   expect(current).toBeDefined()
   expect(calls.at(-1)).toEqual({ argv: ['herdr', 'pane', 'report-metadata', 'pane id', '--source', 'working-agreement', '--ttl-ms', '150000',
-    '--token', 'flow_unit=Small feature #1', '--token', `flow_step=▸ ${current!.label}`, '--token', 'flow_alert='], timeoutMs: 5000 })
+    '--token', 'flow_unit=Small feature #1', '--token', `flow_step=▸ ${current!.label}`, '--token', 'flow_alert='] })
   for (const path of listDeclarations(world)) world.files.delete(path)
   await endTurn($)
   expect(calls.at(-1)?.argv).toContain('flow_unit=')
@@ -61,7 +61,7 @@ for (const scenario of ['plain', 'verify-approval', 'verify-fail', 'verify-timeo
     const session = { ...createEmptySession('sid'), flow: flowId, issues: [307, 312], info: {}, unit: { branch: 'feat', issues: [307, 312] } }
     const unit = { ...createEmptyUnit(), ...(scenario === 'approval' ? { runs: diagnoseRuns } : {}) }
     const evidence: Evidence = {
-      git: null, slice: { base: 'c0', end: 'c1', tree: 'tree', baseTree: 'base-tree', commits: 1,
+      git: { kind: 'absent' }, slice: { base: 'c0', end: 'c1', tree: 'tree', baseTree: 'base-tree', commits: 1,
         isClean: true, isFrozen: false, isRewritten: scenario === 'rewritten', isShared: false },
       verify: { fact: 'arbitrary fact', isVerified: scenario === 'ci-fail', isReached: true, isError: scenario === 'verify-fail' || scenario === 'verify-timeout' },
       checks: scenario === 'ci-fail' ? 'failing' : 'off', isConcluded: scenario === 'concluded',
@@ -73,7 +73,7 @@ for (const scenario of ['plain', 'verify-approval', 'verify-fail', 'verify-timeo
       world.approveConfig(verifyFile)
       const recorded = { ...unit, verifyRuns: [{ tree: 'tree', base: 'c0', configBlob: blob,
         commands: [['./scripts/check.sh']],
-        outcome: scenario === 'verify-fail' ? { kind: 'fail' as const, code: 1, signal: null } : { kind: 'timeout' as const, minutes: 1 }, runId: 'run', at: 1 }] }
+        outcome: scenario === 'verify-fail' ? { kind: 'fail' as const, code: 1, signal: null } : { kind: 'timeout' as const, minutes: 1 }, runId: 'run', at: 1, stage: 'unit' as const }] }
       evidence.verify = await readVerifyState(port, evidence.slice, recorded)
     }
     const declared = scenario === 'approval' ? { ...session, issues: [307], info: { 307: { title: 'bug', labels: ['ready-for-agent'], comments: [diagnosisComment] } } } : session
@@ -92,18 +92,18 @@ for (const scenario of ['plain', 'verify-approval', 'verify-fail', 'verify-timeo
 test('alerts ignore unchecked and dismissed records, choose newest, count others, and clear without a flow', async (_$, on) => {
   const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside })
   const port = createTestPort(world)
-  const attribution = { sessionId: 'sid', toolUseIds: ['call'], start: 1 }
+  const attribution = { sessionId: 'sid', toolUseIds: ['turn t1'], start: 1 }
   const session = { ...createEmptySession('sid'), violations: [
-    { ...attribution, kind: 'commit' as const, fact: { shas: ['a'] }, factId: 'commit', end: 1 },
-    { ...attribution, kind: 'default-tree' as const, fact: { root: '/repo', before: 'a', after: 'b' }, factId: 'tree', end: 2 },
-    { ...attribution, kind: 'push' as const, fact: { ref: 'feat', before: 'a', after: 'b' }, factId: 'push', end: 3 },
-    { ...attribution, kind: 'unchecked' as const, fact: { toolUseId: 'call' }, factId: 'unchecked', end: 4 },
+    { ...attribution, kind: 'default-tree' as const, fact: { root: '/repo', before: 'a', after: 'b' }, factId: 'older', end: 1 },
+    { ...attribution, kind: 'default-tree' as const, fact: { root: '/other', before: 'a', after: 'b' }, factId: 'tree', end: 2 },
+    { ...attribution, kind: 'default-tree' as const, fact: { root: '/third', before: 'a', after: 'b' }, factId: 'reviewed', end: 3 },
+    { ...attribution, kind: 'unchecked' as const, fact: { toolUseId: 'turn t1', reasons: ['trees read failed after: index locked' as const] }, factId: 'unchecked', end: 4, count: 1 },
   ] }
-  await reportHerdr(port, session, null, new Set(['push']), false)
+  await reportHerdr(port, session, null, new Set(['reviewed']), false)
   expect(world.runs.at(-1)).toMatch(/flow_unit=(\s|$)/)
   expect(world.runs.at(-1)).toMatch(/flow_step=(\s|$)/)
-  expect(world.runs.at(-1)).toContain('flow_alert=✗ a default-branch tree change during an agent call +1')
-  await reportHerdr(port, session, null, new Set(['push', 'tree', 'commit']), false)
+  expect(world.runs.at(-1)).toContain('flow_alert=✗ a default-branch tree change during a turn +1')
+  await reportHerdr(port, session, null, new Set(['reviewed', 'tree', 'older']), false)
   expect(world.runs.at(-1)).toMatch(/flow_alert=(\s|$)/)
 })
 
@@ -147,14 +147,14 @@ test('/flow status shows the current sidebar error and removes its row after rec
 })
 
 test('reports from direct refresh and queued reread never overlap', async (_$, on) => {
-  const gate: Gate = {}
-  const startedGate: Gate = {}
-  const started = new Promise<void>(resolve => { startedGate.open = resolve })
-  const blocked = new Promise<void>(resolve => { gate.open = resolve })
+  const gate = createGate()
+  const startedGate = createGate()
+  const started = startedGate.promise
+  const blocked = gate.promise
   const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside, herdrGate: blocked, beforeHerdr: () => {
     if (world.herdrActivity.calls === 1) {
       expect(world.views.at(-1)?.flow).toBe('Small feature')
-      startedGate.open?.()
+      startedGate.open()
     }
   } })
   const state = world.herdrActivity
@@ -162,7 +162,7 @@ test('reports from direct refresh and queued reread never overlap', async (_$, o
   const first = refreshView(port, { isQuiet: true })
   await started
   const second = reread(port, false)
-  gate.open?.()
+  gate.open()
   await Promise.all([first, second])
   expect(state.calls).toBe(2)
   expect(state.maximum).toBe(1)
@@ -174,7 +174,7 @@ test('a unit without issues uses its declared branch and all values are capped a
   const session = { ...createEmptySession('sid'), flow: 'trivial', unit: { branch: 'unit-branch', issues: [] } }
   const flow = flowDefinitions.flows['trivial']!
   const unit = createEmptyUnit()
-  const evidence: Evidence = { git: null, slice: null, verify: { fact: '', isVerified: false, isReached: false }, checks: 'off', isConcluded: false }
+  const evidence: Evidence = { git: { kind: 'absent' }, slice: null, verify: { fact: '', isVerified: false, isReached: false }, checks: 'off', isConcluded: false }
   const states = resolveStepStates(flow, session, unit, evidence)
   const position: Position = { ...evidence, flow, unit, states, current: states.find(state => state.state === 'current') ?? null }
   await reportHerdr(port, session, position, new Set(), false)
@@ -243,7 +243,7 @@ test("a concluded child's sidebar shows its Integrate step merged", async (_$, o
   const world = createWorld(on, { branch: 'a' }, { herdrEnv: inside })
   const flow = resolveUnitFlow(flowDefinitions.flows['close-out']!, true)
   const session = { ...createEmptySession('sid'), flow: 'close-out', issues: [1], info: {}, unit: { branch: 'a', issues: [1] } }
-  const evidence: Evidence = { git: null, slice: null, verify: { fact: '', isVerified: false, isReached: false }, checks: 'off', isConcluded: true, pullRequest: { number: 9, state: 'MERGED' } }
+  const evidence: Evidence = { git: { kind: 'absent' }, slice: null, verify: { fact: '', isVerified: false, isReached: false }, checks: 'off', isConcluded: true, pullRequest: { number: 9, state: 'MERGED' } }
   const states = resolveStepStates(flow, session, createEmptyUnit(), evidence)
   await reportHerdr(createTestPort(world), session, { ...evidence, flow, unit: createEmptyUnit(), states, current: null }, new Set(), false)
   expect(world.herdrCalls.at(-1)?.argv).toContain('flow_step=✓ Integrate')

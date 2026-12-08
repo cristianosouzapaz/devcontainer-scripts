@@ -1,9 +1,9 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertRelativePath, loadAgentPacks, selectAgentPacks } from "../../lib/agent-packs.js";
-import { getArtifactVersion, readLockFile, recordArtifact, skillSymlinkAdapter, writeLockFile } from "../../lib/lock-file.js";
+import { getArtifactVersion, readLockFile, reconcileArtifactAdapters, recordArtifact, skillSymlinkAdapter, writeLockFile } from "../../lib/lock-file.js";
 import { readKitMetadata, stripKitMetadata } from "../../lib/template-metadata.js";
 import { handleError, setupConsola } from "../../lib/utils.js";
 import { writeOverwrite, writeWithConflict } from "../../lib/write-file.js";
@@ -228,7 +228,8 @@ const readSkillFile = (key, file) => {
  *   caller to record in `lock.artifacts`.
  * @throws {TypeError} If keys, destination, or lock shape are invalid.
  * @throws {Error} If a template cannot be read or the target write is rejected.
- * @effects Reads each selected template and may write `.agents/skills/<key>/SKILL.md` below destRoot.
+ * @effects Reads each selected template and may create `.agents/skills/<key>/` below destRoot, write its SKILL.md and
+ *   overwrite each of its resource files.
  */
 export const installLocalSkills = async (keys, destRoot, lock) => {
     assertSkillKeys(keys);
@@ -263,19 +264,44 @@ export const installLocalSkills = async (keys, destRoot, lock) => {
 };
 
 /**
+ * Return lock data without the kit skills it tracks that are no longer kit-global local skills,
+ * removing each one's directory and every recorded adapter that is still the symlink the lock
+ * recorded. Untracked directories and adapters that changed since are left untouched.
+ * @param {object} lock - Global lock data, never mutated.
+ * @param {string} destRoot - Home directory holding the lock's paths.
+ * @param {string[]} keys - Keys of the current kit-global local skills.
+ * @returns {{ lock: object, changed: boolean }} Lock without the retired entries, and whether any was removed.
+ * @throws {Error} If an adapter cannot be inspected or a path cannot be removed.
+ * @effects Removes retired skill directories and their adapter symlinks below destRoot; a missing path is skipped.
+ */
+const pruneRetiredSkills = (lock, destRoot, keys) => Object.entries(lock.artifacts).reduce((current, [path, artifact]) => {
+    const key = /^\.agents\/skills\/([^/]+)\/SKILL\.md$/.exec(path)?.[1];
+    if (key === undefined || key === "." || key === ".." || keys.includes(key) || artifact?.kind !== "skill") return current;
+    const { lock: reconciled } = reconcileArtifactAdapters(current.lock, destRoot, path);
+    for (const adapter of Object.values(reconciled.artifacts[path].adapters).flat()) {
+        if (adapter.type === "symlink") unlinkSync(join(destRoot, adapter.path));
+    }
+    rmSync(join(destRoot, ".agents", "skills", key), { recursive: true, force: true });
+    const artifacts = Object.fromEntries(Object.entries(current.lock.artifacts).filter(([each]) => each !== path));
+    return { lock: { ...current.lock, artifacts }, changed: true };
+}, { lock, changed: false });
+
+/**
  * Non-interactive `--global` path: write the local skills whose metadata sets
  * `kit-global: "true"` into the shared machine-wide tree — canonical `~/.agents/skills/<key>/SKILL.md`
  * plus a `~/<skills.path>/<key>` symlink for every pack that exposes skills by symlink — tracked
  * in `~/.agents/template-lock.json`. Conflicts are overwritten (the template owns a global
  * asset); a pack whose agent reads `~/.agents/skills` natively gets no adapter. Assumes each
  * agent's config directory is the one under the home its pack names, as the devcontainer
- * image sets it.
+ * image sets it. A kit skill the lock tracks that is no longer kit-global is removed, with
+ * its adapters, so retiring a skill retires its installed copy.
  * @param {{ writer?: typeof writeOverwrite }} [options] - Writer override for tests.
  * @returns {Promise<void>}
  * @throws {TypeError} If options are malformed.
  * @throws {Error} If a template cannot be read or its metadata is invalid, the packs cannot
  *   be loaded, or the shared target cannot be updated.
- * @effects Reads the coding-agent packs and `CODING_AGENTS`, writes the selected skill files and the selected agents' symlinks below the user home directory, then writes its lock file.
+ * @effects Reads the coding-agent packs and `CODING_AGENTS`, writes the selected skill files and the selected agents' symlinks below the user home directory,
+ *   removes retired kit skills and their recorded adapter symlinks, then writes its lock file.
  */
 export const installGlobalLocalSkills = async (options = {}) => {
     if (options === null || typeof options !== "object" || Array.isArray(options)
@@ -314,7 +340,8 @@ export const installGlobalLocalSkills = async (options = {}) => {
         };
     }, Promise.resolve({ lock: readLockFile(lockRoot), changes: [] }));
 
-    if (result.changes.some(Boolean)) writeLockFile(lockRoot, result.lock);
+    const pruned = pruneRetiredSkills(result.lock, destRoot, keys);
+    if (pruned.changed || result.changes.some(Boolean)) writeLockFile(lockRoot, pruned.lock);
     const synced = keys.slice().sort().join(", ");
     consola.success(`Global local skills synced: ${synced || "(no local skill sets kit-global)"}`);
 };

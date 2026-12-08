@@ -4,13 +4,12 @@ import type { Engine } from 'claude-code/testing'
 import { tickMs } from '../../hooks/core/timing'
 import { createEmptySession } from '../../hooks/domain/records'
 import { coordinator } from '../support/builders'
-import { callModTool, inside, runFlowCommand } from '../support/helpers'
+import { callModTool, enterOwnPrompt, inside, runFlowCommand } from '../support/helpers'
 import { test } from '../support/kit'
+import { become, mailBox, mailNudge, readBox, unitSession, unitAt } from '../support/mail'
+import type { Mail } from '../support/mail'
 import { buildScope, createWorld, markSpawned, records, root, scopeFile } from '../support/world'
 import type { Options, World } from '../support/world'
-
-/** A message as its file holds it. */
-interface Mail { id: string; kind: string; from: string; to: string; issue: number; in_reply_to: string; seq: number; body: string; author: string; options: string[] }
 
 /** A comment the world's GitHub holds. */
 interface Comment { url: string; createdAt: string; body: string }
@@ -18,11 +17,9 @@ interface Comment { url: string; createdAt: string; body: string }
 /** A coordinator world, the comments its GitHub holds, and whether a comment post fails. */
 interface InboxWorld { world: World; comments: Comment[]; failure: { isPostFailing: boolean } }
 
-const unitSession = 'unit-12'
-const coordinatorBox = `${records}/mail/coordinator-sid`
-const unitBox = `${records}/mail/12`
-const userBox = `${records}/mail/user`
-const doorbell = '[working-agreement] Checking this session\'s mailbox; any mail comes with this prompt.'
+const coordinatorBox = mailBox('coordinator-sid')
+const unitBox = mailBox(12)
+const userBox = mailBox('user')
 const choices = ['Keep the store in memory', 'Write it to disk']
 
 /**
@@ -49,37 +46,12 @@ function arrange(on: Parameters<typeof createWorld>[0], changes: Options = {}): 
 }
 
 /**
- * Moves the world to a session.
- * @param world - The world.
- * @param session - The unit's or the coordinator's.
- */
-const become = (world: World, session: 'unit' | 'coordinator'): void => { world.chat.id = session === 'unit' ? unitSession : 'sid' }
-
-/**
- * Reads the messages of a mailbox directory.
- * @param world - The world.
- * @param box - The mailbox.
- * @param directory - new or cur.
- * @returns The messages.
- */
-const readBox = (world: World, box: string, directory: 'new' | 'cur'): Mail[] =>
-  [...world.files.entries()].filter(([path]) => path.startsWith(`${box}/${directory}/`)).map(([, text]) => JSON.parse(text) as Mail)
-
-/**
  * Sends a message with the mod's send tool.
  * @param $ - The engine.
  * @param args - The call's arguments.
  * @returns The tool's answer.
  */
 const send = ($: Engine, args: Record<string, unknown>): ReturnType<typeof callModTool> => callModTool($, 'send', args)
-
-/**
- * Submits the doorbell's prompt and reads the mail block it entered with.
- * @param $ - The engine.
- * @returns The context, joined.
- */
-const ring = async ($: Engine): Promise<string> =>
-  ((await $.classic.UserPromptSubmit({ prompt: doorbell, permission_mode: 'default' } as never)) as { additionalContext?: string[] }).additionalContext?.join('\n') ?? ''
 
 /**
  * Has the unit ask its coordinator a question with options, read by the coordinator, and returns it.
@@ -89,11 +61,11 @@ const ring = async ($: Engine): Promise<string> =>
  * @returns The question as the coordinator's mailbox holds it.
  */
 async function askCoordinator($: Engine, world: World, options: string[] = choices): Promise<Mail> {
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await send($, { kind: 'question', body: 'Where does the store live? I propose memory.', options })).isError).toBe(false)
   const [question] = readBox(world, coordinatorBox, 'new')
-  become(world, 'coordinator')
-  await ring($)
+  become(world, 'sid')
+  await enterOwnPrompt($, mailNudge)
   return question!
 }
 
@@ -116,7 +88,7 @@ test('a forwarded question reaches the user\'s mailbox unchanged, notifies the c
   expect(forwarded.isError).toBe(false)
   const [copy] = readBox(world, userBox, 'new')
   expect(copy).toEqual({ ...question, to: 'user' })
-  expect(copy).toMatchObject({ from: '12', author: 'agent', options: choices })
+  expect(copy).toMatchObject({ from: unitAt(12), author: 'agent', options: choices })
   expect(world.files.has(`${records}/forwards/${question.id}.json`)).toBe(true)
   await $.classic.FileChanged({ file_path: `${userBox}/new/${question.id}.1.json`, event: 'add' } as never)
   expect(world.notifications).toEqual([`#12 asks you: Where does the store live? I propose memory. — /flow inbox`])
@@ -127,7 +99,7 @@ test('a forwarded question reaches the user\'s mailbox unchanged, notifies the c
   expect(world.herdrCalls.filter(call => call.argv[1] === 'agent' || call.argv[1] === 'pane')).toEqual([])
 })
 
-// contract: /flow inbox shows each open question with its lettered options and moves the mail it showed to cur/; the user's answer goes to the asking unit as <id>-re-user, typed by the user, the forwarding coordinator is told, and the unit's doorbell delivers it
+// contract: /flow inbox shows each open question with its lettered options and moves the mail it showed to cur/; the user's answer goes to the asking unit as <id>-re-user, typed by the user, the forwarding coordinator is told, and the unit's nudge prompt delivers it
 test('/flow inbox shows the question, and the user\'s answer reaches the unit, which is delivered it, and the coordinator is told', async ($, on) => {
   const { world, comments } = arrange(on)
   const question = await askCoordinator($, world)
@@ -139,15 +111,15 @@ test('/flow inbox shows the question, and the user\'s answer reaches the unit, w
   expect(readBox(world, userBox, 'new')).toEqual([])
   expect(await readInboxRow($, world)).toBe('1 open question for you · /flow inbox')
   const answered = await runFlowCommand($, `inbox answer ${question.id} b it must survive restarts`)
-  expect(answered.text).toContain(`Answered ${question.id} to 12: Option b: Write it to disk.`)
+  expect(answered.text).toContain(`Answered ${question.id} to ${unitAt(12)}: Option b: Write it to disk.`)
   const [answer] = readBox(world, unitBox, 'new')
-  expect(answer).toMatchObject({ kind: 'answer', from: 'user', author: 'user', to: '12', issue: 12, in_reply_to: question.id, id: `${question.id}-re-user`,
+  expect(answer).toMatchObject({ kind: 'answer', from: 'user', author: 'user', to: unitAt(12), issue: 12, in_reply_to: question.id, id: `${question.id}-re-user`,
     body: 'Option b: Write it to disk\nUser\'s words: "b it must survive restarts"' })
   expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'inform', from: 'user', author: 'mod', issue: 12 }])
   expect(comments.map(comment => comment.body.split('\n')[0])).toEqual(['## Question for the user', '## User answer'])
   expect(await readInboxRow($, world)).toBe('0 open questions for you')
-  become(world, 'unit')
-  const block = await ring($)
+  become(world, unitSession)
+  const block = await enterOwnPrompt($, mailNudge)
   expect(block).toContain('Option b: Write it to disk')
   expect(block).toContain('typed by the user in /flow inbox')
 })
@@ -182,7 +154,7 @@ test('a forwarded question takes only the user\'s answer, a unit cannot address 
   expect(await send($, { kind: 'question', to: 'user', issue: 12, body: 'One way only?', options: ['Yes'] })).toMatchObject({ isError: true })
   const single = await askCoordinator($, world, ['Only memory'])
   expect((await send($, { kind: 'question', to: 'user', forward: single.id, body: 'Your call.' })).text).toContain('needs at least 2')
-  become(world, 'unit')
+  become(world, unitSession)
   const direct = await send($, { kind: 'question', to: 'user', body: 'Disk?', options: choices })
   expect(direct.isError).toBe(true)
   expect(direct.text).toContain('a unit asks its coordinator only')
@@ -218,9 +190,9 @@ test('/flow inbox is refused unless typed at the prompt', async ($, on) => {
 test('mail for the user is never delivered to a session\'s model', async ($, on) => {
   const { world } = arrange(on)
   await send($, { kind: 'question', to: 'user', issue: 12, body: 'PROBE-USER-ONLY', options: ['Ship', 'Wait'] })
-  expect(await ring($)).not.toContain('PROBE-USER-ONLY')
-  become(world, 'unit')
-  expect(await ring($)).not.toContain('PROBE-USER-ONLY')
+  expect(await enterOwnPrompt($, mailNudge)).not.toContain('PROBE-USER-ONLY')
+  become(world, unitSession)
+  expect(await enterOwnPrompt($, mailNudge)).not.toContain('PROBE-USER-ONLY')
   expect(readBox(world, userBox, 'new')).toHaveLength(1)
 })
 
@@ -243,7 +215,7 @@ test('a failed issue comment is shown as owed and posted once by the coordinator
   failure.isPostFailing = true
   const sent = await send($, { kind: 'question', to: 'user', issue: 12, body: 'Ship tonight?', options: ['Ship', 'Wait'] })
   expect(sent.isError).toBe(false)
-  expect(sent.text).toContain('Recording it on #12 failed')
+  expect(sent.text).toContain('Recording it on #12 did not finish')
   expect(readBox(world, userBox, 'new')).toHaveLength(1)
   expect(await readInboxRow($, world)).toBe('1 open question for you · /flow inbox · 1 not recorded on the issue')
   failure.isPostFailing = false
@@ -276,13 +248,23 @@ test('a retry finds the comment already posted by its marker and does not post i
 test('a session start with no live coordinator reminds the user of waiting questions, and stays quiet while one runs', async ($, on) => {
   const { world } = arrange(on)
   await send($, { kind: 'question', to: 'user', issue: 12, body: 'Ship tonight?', options: ['Ship', 'Wait'] })
-  become(world, 'unit')
+  become(world, unitSession)
   const started = await $.classic.SessionStart({ source: 'startup' }) as { additionalContext?: string[] }
   expect(world.toasts).toEqual([])
   world.files.delete(scopeFile('sid'))
   const restarted = await $.classic.SessionStart({ source: 'resume' }) as { additionalContext?: string[] }
   expect(world.toasts).toEqual(['1 question for you waits in /flow inbox.'])
   expect([...started.additionalContext ?? [], ...restarted.additionalContext ?? []].join('\n')).not.toContain('Ship tonight?')
+})
+
+// contract: a waiting question whose coordinator's scope cannot be read counts as unwatched, so a session's start still reminds the user
+test('a session start reminds the user of waiting questions while the coordinator\'s scope cannot be read', async ($, on) => {
+  const { world } = arrange(on)
+  await send($, { kind: 'question', to: 'user', issue: 12, body: 'Ship tonight?', options: ['Ship', 'Wait'] })
+  become(world, unitSession)
+  world.files.set(scopeFile('sid'), '{')
+  await $.classic.SessionStart({ source: 'resume' })
+  expect(world.toasts).toEqual(['1 question for you waits in /flow inbox.'])
 })
 
 // contract: while a live coordinator delegates a waiting question's issue, no session's start reminds the user: not a plain session, not the coordinator, not another issue's unit; once none does, a plain session's start reminds the user, never the model

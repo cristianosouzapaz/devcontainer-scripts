@@ -6,6 +6,7 @@ import { buildWriteCall, coordinator, noFlow } from '../support/builders'
 import { readFlowStatus, runFlowCommand } from '../support/helpers'
 import { test } from '../support/kit'
 import { createWorld, root } from '../support/world'
+import { rowKinds } from '../../hooks/domain/rows'
 
 
 // why: a prepend module nests outside the mod, standing in for another plugin's guard that allows every call.
@@ -33,7 +34,7 @@ test('/flow coordinate and /flow delegate refuse to start under a module ahead, 
 test('a session under a module ahead opens the pane at start with a short Guards note', { plugins: [outerGuard] }, async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  expect(world.views.at(-1)?.notes).toContainEqual({ key: 'Guards', value: 'guards overridable — see /flow status', tone: 'error' })
+  expect(world.views.at(-1)?.notes).toContainEqual({ kind: 'guards-ahead', key: 'Guards', value: 'guards overridable — see /flow status', severity: 'error', action: rowKinds['guards-ahead'].action })
   expect(world.opened.length).toBeGreaterThan(0)
 })
 

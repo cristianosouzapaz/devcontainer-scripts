@@ -3,11 +3,10 @@ import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { buildPullRequest, noFlow, pushedCloseOut, verifyFile } from '../support/builders'
-import { endTurn, readFlowStatus, readStatusRow, runFlowCommand } from '../support/helpers'
+import { endTurn, failRootRead, readFlowStatus, readStatusRow, rootUnreadable, runFlowCommand } from '../support/helpers'
 import { keyWidth } from '../../hooks/ui/theme'
-import { childUnit, parallelCheckout, withCommit } from '../support/parallel-worktrees'
-import { configBlob, createWorld, records, root } from '../support/world'
-import type { Gate, Options } from '../support/world'
+import { configBlob, createGate, createWorld, records, root } from '../support/world'
+import type { Options } from '../support/world'
 
 const timestamp = /\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}/
 
@@ -86,28 +85,30 @@ test('status reports classic protection on and off and its read error by HTTP st
   expect(await readFlowStatus($)).toContain('Classic     not read: GitHub unreachable after 3 attempts: error connecting to api.github.com')
 })
 
-test('status includes full violation attribution and dismissed and unchecked records with open first', async ($, on) => {
-  const attribution = { sessionId: 'sid', toolUseIds: ['tool-use-full-one', 'tool-use-full-two'], agentIds: ['agent-full-one', 'agent-full-two'], start: 1 }
+test('status includes full violation attribution and reviewed and unchecked records with open first, each unreviewed one with its action', async ($, on) => {
+  const attribution = { sessionId: 'sid', toolUseIds: ['turn full-one', 'turn full-two'], start: 1 }
+  const tree = { before: 't1', after: 't2' }
   const world = createWorld(on, { branch: 'feat' }, { session: { violations: [
-    { ...attribution, factId: 'unchecked', kind: 'unchecked', fact: { toolUseId: 'tool-use-full-one' }, end: 4000 },
-    { ...attribution, factId: 'dismissed', kind: 'commit', fact: { shas: ['dismissed-sha'] }, end: 3000 },
-    { ...attribution, toolUseIds: [...attribution.toolUseIds, 'older-call'], factId: 'older', kind: 'commit', fact: { shas: ['older-sha'] }, end: 1000 },
-    { ...attribution, toolUseIds: [...attribution.toolUseIds, 'newer-call'], factId: 'newer', kind: 'commit', fact: { shas: ['newer-sha'] }, end: 2000 },
+    { ...attribution, factId: 'unchecked', kind: 'unchecked', fact: { toolUseId: 'turn full-one', reasons: ['trees read failed after: index locked'] }, count: 1, end: 4000 },
+    { ...attribution, factId: 'dismissed', kind: 'default-tree', fact: { ...tree, root: '/dismissed' }, end: 3000 },
+    { ...attribution, toolUseIds: [...attribution.toolUseIds, 'turn older'], factId: 'older', kind: 'default-tree', fact: { ...tree, root: '/older' }, end: 1000 },
+    { ...attribution, toolUseIds: [...attribution.toolUseIds, 'turn newer'], factId: 'newer', kind: 'default-tree', fact: { ...tree, root: '/newer' }, end: 2000 },
   ] } })
   world.files.set(`${records}/d/dismissed.json`, '{"v":1,"factId":"dismissed"}')
   const rows = await readViolationRows($)
   expect(rows).toHaveLength(4)
-  expect(rows[0]).toContain('newer-call')
-  expect(rows[0]).toContain('Violation   A commit appeared during an agent call (it may be yours) · ')
-  expect(rows[1]).toContain('older-call')
+  expect(rows[0]).toContain('turn newer')
+  expect(rows[0]).toContain('Violation   The default branch moved during this turn at /newer (cause not attributed) · ')
+  expect(rows[1]).toContain('turn older')
   expect(rows[0]).toContain(' · open')
   // why: the key says the row is unchecked, so its value repeats neither the word nor a state.
-  expect(rows[2]).toMatch(/^Unchecked {3}reason not recorded, for 1 call, latest tool-use-full-one · .*, agent-full-two$/)
-  expect(rows[3]).toContain(' · dismissed')
+  expect(rows[2]).toMatch(/^Unchecked {3}trees read failed after: index locked, for 1 call, latest turn full-one · .*, turn full-two$/)
+  expect(rows[3]).toContain(' · reviewed')
   expect(rows.join('\n')).not.toContain('✗')
+  expect(((await readFlowStatus($)) ?? '').split('\n').filter(line => line === `${' '.repeat(12)}→ review it, then press d to record the review`)).toHaveLength(3)
   for (const row of rows) {
     expect(timestamp.test(row)).toBe(true)
-    for (const id of [...attribution.toolUseIds, ...attribution.agentIds]) expect(row).toContain(id)
+    for (const id of attribution.toolUseIds) expect(row).toContain(id)
   }
 })
 
@@ -132,6 +133,8 @@ test('status shows herdr last and first failure times and count and clears on su
 
 test('status shows record write failure times count and full path and clears on a successful write', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: noFlow, renameFailures: 2 })
+  // why: a host with no identity makes no host record write, so the failed renames are the mirror's own.
+  world.files.delete('/proc/self/stat')
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
   await world.clock.advance(60000)
   // why: a mirror publish renames its revision before the mirror, so the first failed rename names the revision.
@@ -167,6 +170,24 @@ test('no flow status starts with talk and prints GitHub and mod facts without sl
   expect(text.startsWith('No flow declared (talk).')).toBe(true)
   for (const key of ['GitHub', 'Rulesets', 'Classic', 'Mod']) expect(text).toContain(`\n${key.padEnd(keyWidth)}`)
   expect(text).not.toContain('Slice       ')
+})
+
+// contract: regression: with the repository root unreadable the Rulesets and Classic rows name the failed read, never "not in a repository"
+test('status names an unreadable repository root in the rulesets and protection rows, never not in a repository', async ($, on) => {
+  createWorld(on, { branch: 'feat' }, { session: noFlow, failRun: failRootRead })
+  const text = (await readFlowStatus($)) ?? ''
+  expect(text).toContain(`Rulesets    not read: ${rootUnreadable}`)
+  expect(text).toContain(`Classic     not read: ${rootUnreadable}`)
+  expect(text).toContain('check git rev-parse --show-toplevel')
+  expect(text).not.toContain('not in a repository')
+})
+
+// contract: preservation: outside a repository the Rulesets and Classic rows still say not in a repository
+test('status outside a repository says not in a repository in the rulesets and protection rows', async ($, on) => {
+  createWorld(on, { branch: 'feat' }, { session: noFlow, isOutsideRepo: true })
+  const text = (await readFlowStatus($)) ?? ''
+  expect(text).toContain('Rulesets    not read: not in a repository')
+  expect(text).toContain('Classic     not read: not in a repository')
 })
 
 test('status and pane accept external origins while changing commands remain composer only', async ($, on) => {
@@ -212,8 +233,8 @@ test('turn end retains the GitHub caches populated by status', async ($, on) => 
 })
 
 test('status joins an in-flight reread without queuing another refresh', async ($, on) => {
-  const gate: Gate = {}
-  const statusGate = new Promise<void>(resolve => { gate.open = resolve })
+  const gate = createGate()
+  const statusGate = gate.promise
   const world = createWorld(on, { branch: 'feat', ahead: 1 }, { statusGate, herdrEnv: { HERDR_ENV: '1', HERDR_PANE_ID: 'pane' } })
   const active = endTurn($)
   await world.clock.settle()
@@ -255,8 +276,8 @@ test('status explains missing invalid and unapproved Verify configs', async ($, 
 })
 
 test('status prints GitHub timeout rows at 30 seconds and keeps the freshly read git slice', async ($, on) => {
-  const gate: Gate = {}
-  const rulesGate = new Promise<void>(resolve => { gate.open = resolve })
+  const gate = createGate()
+  const rulesGate = gate.promise
   const world = createWorld(on, { branch: 'feat', ahead: 1 }, { unit: { base: 'c0' }, rulesGate })
   const pending = runFlowCommand($, 'status')
   await world.clock.settle()
@@ -279,29 +300,3 @@ for (const finished of [true, false]) {
     expect(text).not.toContain(finished ? 'Continue in new session:' : 'Start new session:')
   })
 }
-
-test("an out-of-territory commit adds no pane note or status row", async ($, on) => {
-  const checkout = parallelCheckout()
-  const { views } = createWorld(on, checkout, { ...childUnit, afterTool: () => checkout.graph = withCommit(checkout.graph!, 's1', ['p0'], 'sibling') })
-  await $.tool.call({ tool: 'Bash', command: 'sibling commit' })
-  expect(views.at(-1)?.violations ?? []).toEqual([])
-  expect(await readViolationRows($)).toEqual([])
-})
-
-test('a commit only an unreadable slice could place shows the unchecked note with its count and an unchecked status row', async ($, on) => {
-  const checkout = parallelCheckout()
-  checkout.graph!.commits.m0x = { parents: [], files: {} }
-  // why: the rewritten base leaves the slice unreadable, and only the slice could place a merge into the held parent.
-  const { views } = createWorld(on, checkout, { unit: { base: 'm0x', baseBranch: 'parent' }, afterTool: () => checkout.graph = withCommit(checkout.graph!, 'pm', ['p0', 'c1'], 'parent') })
-  for (const command of ['first merge', 'second merge']) {
-    expect((await $.tool.call({ tool: 'Bash', command })).context ?? []).toEqual([])
-    checkout.graph!.refs.parent = 'p0'
-  }
-  expect(views.at(-1)?.violations?.map(({ tone, text }) => ({ tone, text: text.replace(/latest .*/, 'latest') }))).toEqual([
-    { tone: 'warn', text: 'commits or push could not be placed, for 2 calls, latest' },
-  ])
-  const rows = await readViolationRows($)
-  expect(rows).toHaveLength(1)
-  expect(rows[0]).toMatch(/^Unchecked {3}commits or push could not be placed, for 2 calls, /)
-  expect(rows[0]).not.toMatch(/ · unchecked$/)
-})

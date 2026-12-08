@@ -3,11 +3,49 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { createEmptyUnit, parseObservedEnd, parseSession, parseUnitRecord, retainRuns } from '../../hooks/domain/records'
 import { conformanceGraph } from '../support/graph-fixture'
-import { buildParentGraph, buildSavedSession, buildVerifyRun, diagnosed, diagnoseRuns, diagnosisComment, noFlow, verifyFile } from '../support/builders'
+import { buildParentGraph, buildPullRequest, buildSavedSession, buildVerifyRun, diagnosed, diagnoseRuns, diagnosisComment, noFlow, verifyFile } from '../support/builders'
 import { declareFlow, endTurn, readCurrentStep, readFlowStatus, readStepStates } from '../support/helpers'
-import { common, createWorld, records, root } from '../support/world'
-import type { Gate, Options } from '../support/world'
+import { common, createGate, createTestPort, createWorld, records, root } from '../support/world'
+import { initializeSession, updateSession } from '../../hooks/core/session-records'
+import { readCommonDir } from '../../hooks/core/record-paths'
+import { pruneRecords } from '../../hooks/core/pruning'
+import { temporaryExpiryMs } from '../../hooks/core/timing'
+import type { Options } from '../support/world'
 
+// why: gh's own words when the TCP dial to api.github.com times out, a failure retried and then reported as unreachable.
+const dialTimeout = { exitCode: 1, stderr: 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout' }
+// why: gh's own words for a permission GitHub refuses, a failure no retry changes.
+const forbidden = { exitCode: 1, stderr: 'HTTP 403: Resource not accessible by integration' }
+
+/** git's own words when HEAD is corrupt, which it shares with a directory no repository owns. */
+const corruptHead = { exitCode: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git' }
+
+/** A turn's unchecked fact as the turn-end check writes it: one detailed reason and its count. */
+const turnUnchecked = { kind: 'unchecked', fact: { toolUseId: 'turn t1', reasons: ['trees read failed after: index locked'] },
+  factId: 'a'.repeat(40), toolUseIds: ['turn t1'], start: 1, end: 2, sessionId: 'sid', count: 1 }
+/** A turn's default-tree fact as the turn-end check writes it. */
+const turnDefaultTree = { kind: 'default-tree', fact: { root: '/repo', before: 't1', after: 't2' },
+  factId: 'b'.repeat(40), toolUseIds: ['turn t1'], start: 1, end: 2, sessionId: 'sid' }
+/** A pull request's protected fields, as a removed PR snapshot or PR fact held them. */
+const prFields = { state: 'OPEN', closedAt: null, autoMergeRequest: null, isInMergeQueue: false, reviews: { totalCount: 0 } }
+
+/**
+ * Tells an issue read apart from the other GraphQL reads that name an issue.
+ * @param args - The gh arguments.
+ * @returns Whether the call reads the issue itself.
+ */
+function isIssueRead(args: string[]): boolean {
+  return args.join(' ').includes('issue(number:') && !args.join(' ').includes('closedByPullRequestsReferences')
+}
+
+/**
+ * Tells a SHA comparison apart from the other gh calls.
+ * @param args - The gh arguments.
+ * @returns Whether the call compares two SHAs.
+ */
+function isComparison(args: string[]): boolean {
+  return args.join(' ').startsWith('api --include repos/{owner}/{repo}/compare/')
+}
 
 function recordPaths(files: Map<string, string>, kind: string): string[] {
   return [...files.keys()].filter(path => path.startsWith(`${records}/${kind}/`) && path.endsWith('.json'))
@@ -55,20 +93,26 @@ for (const malformed of ['{"v":2}', '{"v":1,"identity":{"branch":"feature","issu
   })
 }
 
-test('torn session mirrors are skipped when continuing another chat', async ($, on) => {
-  const { chat, files, sessions } = createWorld(on, { branch: 'feature' }, { session: noFlow })
-  await declareFlow($, 'small-feature', [1])
-  files.set(`${records}/s/sid.json`, '{')
-  chat.id = 'second'
-  await declareFlow($, 'small-feature', [1])
-  expect(sessions.get('second')?.units[0]?.skills).toEqual([])
-  expect(files.get(`${records}/s/sid.json`)).toBe('{')
-})
+for (const [name, text] of [['not JSON', '{'], ['no valid record', '{"sessionId":"sid"}']] as const) {
+  test(`another session's mirror that is ${name} refuses continuing that chat, naming the file and never suggesting its removal`, async ($, on) => {
+    const { chat, files, sessions } = createWorld(on, { branch: 'feature' }, { session: noFlow })
+    await declareFlow($, 'small-feature', [1])
+    const path = `${records}/s/sid.json`
+    files.set(path, text)
+    chat.id = 'second'
+    const refusal = (await declareFlow($, 'small-feature', [1])).deny ?? ''
+    expect(refusal).toContain(`the session mirror ${path} is unreadable`)
+    expect(refusal).toContain(`check \`jq . ${path}\``)
+    expect(refusal).not.toMatch(/delete|remove/i)
+    expect(sessions.get('second')?.units ?? []).toEqual([])
+    expect(files.get(path)).toBe(text)
+  })
+}
 
 test('strict parsers reject a malformed field anywhere without filling defaults', () => {
   const session = buildSavedSession()
   expect(parseSession(session)).toEqual(session)
-  for (const broken of [{ v: 2 }, { isLong: undefined }, { gh: 'bad' }, { info: { 1: { title: 'x', labels: [2] } } },
+  for (const broken of [{ v: 2 }, { isLong: undefined }, { gh: 'bad' }, { info: [] },
     { unit: { branch: 'feat', issues: [2, 1] } }, { units: [{ identity: { branch: 'feat', issues: [] }, skills: [], verify: 3 }] },
     { handoff: { state: 'failed' } }, { blocked: { edits: '1' } }]) expect(parseSession({ ...session, ...broken })).toBeNull()
   expect(parseUnitRecord({ v: 1, identity: { branch: 'feat', issues: [1, 1] }, flow: 'fix' })).toBeNull()
@@ -108,8 +152,76 @@ test('detached HEAD refuses a declaration', async ($, on) => {
 
 test('unreadable GitHub refuses non-default declarations even without issues', async ($, on) => {
   createWorld(on, { branch: 'feature' }, { session: noFlow, failing: 'gh' })
-  expect((await declareFlow($, 'small-feature', [1])).deny).toContain('GitHub unreachable — retry')
-  expect((await declareFlow($, 'small-feature')).deny).toContain('GitHub unreachable — retry')
+  expect((await declareFlow($, 'small-feature', [1])).deny).toContain('Cannot read GitHub: ')
+  expect((await declareFlow($, 'small-feature')).deny).toContain('Cannot read GitHub: ')
+})
+
+test('a logged-out probe refuses a declaration by its real cause, without a retry', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, isLoggedOut: true })
+  const deny = (await declareFlow($, 'small-feature', [1])).deny
+  expect(deny).toContain('Cannot read GitHub: not authenticated — run gh auth login')
+  expect(deny).not.toContain('declare again')
+  expect(deny).not.toContain('unreachable')
+})
+
+test('a probe failing after a remembered issue-read failure refuses a declaration by the probe\'s own cause', async ($, on) => {
+  const limited = { exitCode: 1, stdout: 'retry-after: 60\n', stderr: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' }
+  const options: Options = { session: noFlow, gh: args => args.join(' ').includes('/comments') ? limited : undefined }
+  const { clock } = createWorld(on, { branch: 'feature' }, options)
+  expect((await declareFlow($, 'fix', [1])).deny).toBeUndefined()
+  options.isLoggedOut = true
+  await clock.advance(61000)
+  const deny = (await declareFlow($, 'fix', [1])).deny
+  expect(deny).toContain('Cannot read GitHub: not authenticated — run gh auth login')
+  expect(deny).not.toContain('rate limited')
+})
+
+test('a probe that cannot connect refuses a declaration with its error and offers another declaration', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, gh: args => args.join(' ').startsWith('api user') ? dialTimeout : undefined })
+  expect((await declareFlow($, 'small-feature', [1])).deny).toContain(`Cannot read GitHub: GitHub unreachable after 3 attempts: ${dialTimeout.stderr} — declare again.`)
+})
+
+test('a permanent failure of the pull request read refuses a declaration with its error, without a retry', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, gh: args => args.join(' ').includes('head=feature') ? forbidden : undefined })
+  const deny = (await declareFlow($, 'small-feature', [1])).deny
+  expect(deny).toContain(`Cannot read the branch's pull requests: ${forbidden.stderr}`)
+  expect(deny).not.toContain('declare again')
+})
+
+test('a rate-limited issue read refuses a declaration with its wait, without a retry', async ($, on) => {
+  const limited = { exitCode: 1, stdout: 'retry-after: 60\n', stderr: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' }
+  createWorld(on, { branch: 'feature' }, { session: noFlow, gh: args => isIssueRead(args) ? limited : undefined })
+  const deny = (await declareFlow($, 'small-feature', [3])).deny
+  expect(deny).toContain('Cannot read issue #3: rate limited, retry after 60 s')
+  expect(deny).not.toContain('declare again')
+  expect(deny).not.toContain('unreachable')
+})
+
+test('an issue read that cannot connect refuses a declaration with its error and offers another declaration', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, gh: args => isIssueRead(args) ? dialTimeout : undefined })
+  expect((await declareFlow($, 'small-feature', [3])).deny).toContain(`Cannot read issue #3: GitHub unreachable after 3 attempts: ${dialTimeout.stderr} — declare again.`)
+})
+
+test('a missing issue still refuses a declaration with a check of its number', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, missing: [3] })
+  const deny = (await declareFlow($, 'small-feature', [3])).deny
+  expect(deny).toContain('Issue #3: not found — check the number.')
+  expect(deny).not.toContain('Cannot read')
+})
+
+test("a comparison that cannot connect while reading the previous unit's conclusion refuses a declaration and offers another", async ($, on) => {
+  createWorld(on, { branch: 'feat', graph: structuredClone(conformanceGraph) }, { session: { issues: [] }, unit: { base: 'm1' },
+    prs: [buildPullRequest({ state: 'MERGED', headRefOid: 'f1', headRefName: 'feat' })], gh: args => isComparison(args) ? dialTimeout : undefined })
+  expect((await declareFlow($, 'small-feature', [1])).deny).toContain(`Cannot read the previous unit's conclusion: GitHub unreachable after 3 attempts: ${dialTimeout.stderr} — declare again.`)
+})
+
+test("a permanent comparison failure while reading the unit's conclusion refuses a declaration with its error, without a retry", async ($, on) => {
+  createWorld(on, { branch: 'feat', graph: structuredClone(conformanceGraph) }, { unit: { base: 'm1' },
+    prs: [buildPullRequest({ state: 'MERGED', headRefOid: 'f1', headRefName: 'feat' })], gh: args => isComparison(args) ? forbidden : undefined })
+  const deny = (await declareFlow($, 'small-feature', [1])).deny
+  expect(deny).toContain(`Cannot read the unit's conclusion: ${forbidden.stderr}`)
+  expect(deny).not.toContain('declare again')
+  expect(deny).not.toContain('unreachable')
 })
 
 test('startup repairs a deleted mirror on the 60 second tick', async ($, on) => {
@@ -150,14 +262,14 @@ test('HEAD file changes refresh the declared branch and GitHub, while index chan
 })
 
 test('overlapping signals coalesce into one queued read and a full signal upgrades a local one', async ($, on) => {
-  const gate: Gate = {}
+  const gate = createGate()
   const options: Options = { session: noFlow }
   const checkout = { branch: 'feature', ahead: 0 }
   const world = createWorld(on, checkout, options)
   const { clock, runs } = world
   await declareFlow($, 'small-feature')
   await clock.advance(61000)
-  options.statusGate = new Promise<void>(resolve => { gate.open = resolve })
+  options.statusGate = gate.promise
   const before = runs.length
   checkout.ahead = 1
   const first = $.classic.FileChanged({ file_path: `${common}/HEAD`, event: 'change' })
@@ -166,7 +278,7 @@ test('overlapping signals coalesce into one queued read and a full signal upgrad
   const third = endTurn($)
   await clock.settle()
   expect(runs.slice(before).some(command => command.includes('status --porcelain=v2'))).toBe(true)
-  gate.open?.()
+  gate.open()
   await Promise.all([first, second, third])
   expect((await readStepStates(world)).Commit).toBe('done')
   expect(runs.slice(before).some(command => command.startsWith('gh '))).toBe(true)
@@ -193,7 +305,6 @@ test('evidence prefers this chat then other session filenames, with a union of s
   for (const name of ['b', 'a']) files.set(`${records}/s/${name}.json`, JSON.stringify({ ...base, sessionId: name,
     unit: identity, units: [{ identity, skills: [name], verifyRuns: [], runs: [], approval: name }],
   }))
-  files.set(`${records}/s/0.json`, '{')
   await declareFlow($, 'small-feature', [1])
   const entry = sessions.get('sid')?.units[0]
   expect(entry?.skills).toEqual(['own', 'a', 'b'])
@@ -206,12 +317,81 @@ test('declaring outside a repository refuses the declaration', async ($, on) => 
   expect((await declareFlow($, 'small-feature')).deny).toContain('check out a branch first')
 })
 
-test('startup treats a session mirror that is JSON but no valid record as absent', async ($, on) => {
-  const { files, sessions } = createWorld(on, { branch: 'feature' }, { session: noFlow, isStateAbsent: true })
-  files.set(`${records}/s/sid.json`, '{"v":2}')
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  expect(sessions.get('sid')?.unit).toBeNull()
-  expect(files.get(`${records}/s/sid.json`)).toBe('{"v":2}')
+for (const [name, text, defect] of [
+  ['that is not JSON', '{', 'not JSON'],
+  ['that is JSON but no valid record', '{"v":2}', 'it holds no valid session record'],
+  ['that names another session', JSON.stringify({ ...buildSavedSession(), sessionId: 'other' }), 'it names session other, not sid'],
+] as const) {
+  test(`the seed from a mirror ${name} throws naming the file and writes nothing`, async (_$, on) => {
+    const world = createWorld(on, { branch: 'feature' }, { session: noFlow, isStateAbsent: true })
+    const path = `${records}/s/sid.json`
+    world.files.set(path, text)
+    await expect(initializeSession(createTestPort(world))).rejects.toThrow(`the session mirror ${path} is unreadable`)
+    await expect(initializeSession(createTestPort(world))).rejects.toThrow(defect)
+    expect(world.peekSessionState().value).toBeUndefined()
+    expect(world.files.get(path)).toBe(text)
+  })
+}
+
+/**
+ * Builds a session mirror holding the given violations and extra session keys.
+ * @param violations - The violations the session holds.
+ * @param extra - Further session keys.
+ * @returns The mirror's text.
+ */
+function mirrorWith(violations: object[], extra: object = {}): string {
+  return JSON.stringify({ ...buildSavedSession(), violations, ...extra })
+}
+
+for (const [name, text] of [
+  ...['refs read failed before', 'refs read failed after', 'trees read failed before', 'trees read failed after', 'PR read failed before', 'PR read failed after',
+    'repository read failed before', 'repository read failed after', 'commit reachability read failed', 'commits or push could not be placed', 'delegation read failed',
+  ].map(reason => [`an unchecked reason "${reason}"`, mirrorWith([{ ...turnUnchecked, fact: { ...turnUnchecked.fact, reasons: [reason] } }])]),
+  ['an unchecked fact without reasons', mirrorWith([{ ...turnUnchecked, fact: { toolUseId: 'turn t1' } }])],
+  ['an unchecked fact without count', mirrorWith([{ ...turnUnchecked, count: undefined }])],
+  ['a commit violation', mirrorWith([{ ...turnDefaultTree, kind: 'commit', fact: { shas: ['c1'] } }])],
+  ['a commit violation with its checkouts', mirrorWith([{ ...turnDefaultTree, kind: 'commit', fact: { shas: ['c1'] }, checkouts: [{ root: '/repo', branch: 'main' }] }])],
+  ['a push violation', mirrorWith([{ ...turnDefaultTree, kind: 'push', fact: { ref: 'refs/remotes/origin/main', before: null, after: 'c1' } }])],
+  ['a pr violation', mirrorWith([{ ...turnDefaultTree, kind: 'pr', fact: { number: 1, before: prFields, after: { ...prFields, state: 'MERGED' } } }])],
+  ['a violation with agent ids', mirrorWith([{ ...turnDefaultTree, agentIds: [] }])],
+  ['a PR snapshot', mirrorWith([turnDefaultTree], { prSnapshot: { unit: { branch: 'feature', issues: [1] }, number: 1, fields: prFields } })],
+  ['a fact attributed to a call only', mirrorWith([{ ...turnDefaultTree, toolUseIds: ['call'] }])],
+  ['a fact attributed to a call and a turn', mirrorWith([{ ...turnDefaultTree, toolUseIds: ['call', 'turn t1'] }])],
+  ['a fact attributed to an empty turn', mirrorWith([{ ...turnDefaultTree, toolUseIds: ['turn '] }])],
+  ['an unchecked fact attributed to a call only', mirrorWith([{ ...turnUnchecked, toolUseIds: ['call'], fact: { ...turnUnchecked.fact, toolUseId: 'call' } }])],
+  ['an unchecked fact with no reason', mirrorWith([{ ...turnUnchecked, fact: { ...turnUnchecked.fact, reasons: [] } }])],
+  ['an unchecked reason with an empty detail', mirrorWith([{ ...turnUnchecked, fact: { ...turnUnchecked.fact, reasons: ['trees read failed before: '] } }])],
+  ['checkouts on a default-tree fact', mirrorWith([{ ...turnDefaultTree, checkouts: [] }])],
+  ['an unchecked call absent from its attribution', mirrorWith([{ ...turnUnchecked, fact: { ...turnUnchecked.fact, toolUseId: 'turn t2' } }])],
+  ['an unknown violation key', mirrorWith([{ ...turnDefaultTree, note: 'x' }])],
+] as [string, string][]) {
+  // contract: a mirror holding a removed or malformed violation shape seeds no session: the seed names the file as holding no valid session record and writes nothing
+  test(`a mirror holding a removed shape is unreadable: ${name}`, async (_$, on) => {
+    const world = createWorld(on, { branch: 'feature' }, { session: noFlow, isStateAbsent: true })
+    const path = `${records}/s/sid.json`
+    world.files.set(path, text)
+    await expect(initializeSession(createTestPort(world))).rejects.toThrow(`the session mirror ${path} is unreadable`)
+    await expect(initializeSession(createTestPort(world))).rejects.toThrow('it holds no valid session record')
+    expect(world.peekSessionState().value).toBeUndefined()
+    expect(world.files.get(path)).toBe(text)
+  })
+}
+
+// contract: a mirror holding the turn-end check's live facts seeds the session with them: a fact seen in several turns, and an unchecked fact with a reason for each end
+test('a mirror holding turn default-tree facts and turn unchecked facts seeds the session', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feature' }, { session: noFlow, isStateAbsent: true })
+  const violations = [turnDefaultTree, { ...turnDefaultTree, factId: 'c'.repeat(40), toolUseIds: ['turn t1', 'turn t2'] }, turnUnchecked,
+    { ...turnUnchecked, factId: 'd'.repeat(40), fact: { ...turnUnchecked.fact, reasons: ['trees read failed before: index locked', 'trees read failed after: index locked'] } }]
+  world.files.set(`${records}/s/sid.json`, mirrorWith(violations))
+  await initializeSession(createTestPort(world))
+  expect(world.peekSessionState().value).toMatchObject({ sessionId: 'sid', violations })
+})
+
+test('the seed from a mirror confirmed missing starts an empty record', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feature' }, { session: noFlow, isStateAbsent: true })
+  world.files.delete(`${records}/s/sid.json`)
+  await initializeSession(createTestPort(world))
+  expect(world.peekSessionState().value).toMatchObject({ sessionId: 'sid', unit: null })
 })
 
 test('declaration retries a missed state compare and one failed rename without temporary leftovers', async ($, on) => {
@@ -226,14 +406,13 @@ test('a second failed rename refuses declaration with its error', async ($, on) 
   expect((await declareFlow($, 'small-feature')).deny).toContain('rename failed')
 })
 
-test('classic startup merges the four git watch paths, the user\'s mailbox and the mail root with the existing chain result', async ($, on) => {
+test('classic startup merges the four git watch paths and the user\'s mailbox with the existing chain result', async ($, on) => {
   createWorld(on, { branch: 'feature' }, { watchPaths: ['/other'] })
   const result = await $.classic.SessionStart({ source: 'startup' })
-  const mail = `${common}/working-agreement/mail`
-  expect(result.watchPaths).toEqual(['/other', `${common}/HEAD`, `${common}/packed-refs`, `${common}/refs`, `${common}/worktrees`, `${mail}/user/new`, mail])
+  expect(result.watchPaths).toEqual(['/other', `${common}/HEAD`, `${common}/packed-refs`, `${common}/refs`, `${common}/worktrees`, `${common}/working-agreement/mail/user/new`])
 })
 
-test('strict run and comment records reject malformed boundary facts and retired diagnosis state', () => {
+test('strict run records reject malformed boundary facts and retired diagnosis state, and a malformed cached comment row is dropped', () => {
   const session = buildSavedSession()
   const entry = { ...createEmptyUnit(), identity: { branch: 'fix', issues: [1] }, ...diagnosed }
   expect(parseSession({ ...session, units: [entry] })?.units[0]).toEqual(entry)
@@ -251,8 +430,21 @@ test('strict run and comment records reject malformed boundary facts and retired
   expect(parseSession({ ...session, info: { 1: issue } })?.info[1]).toEqual(issue)
   expect(parseSession({ ...session, info: { 1: { ...issue, comments: { error: 'unreadable' } } } })?.info[1]).toEqual({ ...issue, comments: { error: 'unreadable' } })
   for (const comment of [{ url: 'url' }, { ...diagnosisComment, createdAt: 'invalid' }, { ...diagnosisComment, extra: true }]) {
-    expect(parseSession({ ...session, info: { 1: { ...issue, comments: [comment] } } })).toBeNull()
+    expect(parseSession({ ...session, info: { 1: { ...issue, comments: [comment] } } })?.info).toEqual({})
   }
+})
+
+// contract: a cached issue info row that fails validation is dropped, so the next sync reads it again, while the rest of the record and every non-cache field are still validated
+test('a session drops a cached info row that no longer validates and keeps the rest, and stays rejected when a non-cache field is invalid', () => {
+  const session = buildSavedSession()
+  const good = { title: 'kept', labels: [], subIssues: [{ number: 9, state: 'open', labels: [] }] }
+  const stale = { title: 'stale', labels: [], subIssues: [{ state: 'open', labels: ['ready-for-agent'] }] }
+  const input = { ...session, info: { 1: good, 2: stale, 3: 'garbage' } }
+  expect(parseSession(input)).toEqual({ ...session, info: { 1: good } })
+  expect(input.info).toEqual({ 1: good, 2: stale, 3: 'garbage' })
+  expect(parseSession({ ...session, info: [] })).toBeNull()
+  expect(parseSession({ ...session, info: { 2: stale }, blocked: { edits: -1 } })).toBeNull()
+  expect(parseSession({ ...session, info: { 2: stale }, units: [{ identity: { branch: '', issues: [] } }] })).toBeNull()
 })
 
 test('run history keeps every argv, newest first and deduplicated, whatever the contribution order', () => {
@@ -325,7 +517,7 @@ test("merged sessions take the approval and its pinned red from one entry, never
   expect(sessions.get('sid')?.units[0]?.approvedRed).toBeUndefined()
 })
 
-test('a unit recorded on the default branch before parent branches existed stays on it, even after re-declaring', async ($, on) => {
+test('a unit recorded on the default branch stays on it while a parent branch exists, even after re-declaring', async ($, on) => {
   const { sessions } = createWorld(on, { branch: 'b', graph: buildParentGraph() }, { unit: { base: 'c0', baseBranch: 'main' } })
   expect(await readFlowStatus($)).toContain('Slice       c0..b1\n')
   expect((await declareFlow($, 'small-feature', [1])).result).toContain('base from main.')
@@ -360,4 +552,53 @@ test('re-declaring a unit recorded with a base and no base branch keeps both and
   expect((await declareFlow($, 'small-feature', [1])).result).toContain('Flow declared: Small feature for #1, base kept from the record.')
   expect(sessions.get('sid')?.units[0]?.base).toBe('p1')
   expect(sessions.get('sid')?.units[0]?.baseBranch).toBeUndefined()
+})
+
+/**
+ * Fails the session's common-directory read as a corrupt HEAD does.
+ * @param argv - The process argv.
+ * @returns git's answer for the common-directory read, else nothing.
+ */
+const failCommonDir: NonNullable<Options['failRun']> = argv => argv.filter(arg => arg !== '--no-optional-locks').join(' ') === 'git rev-parse --path-format=absolute --git-common-dir' ? corruptHead : undefined
+
+// contract: regression: a failed common-directory read came back null, the same answer as outside a repository
+test('the common-directory read of a corrupt repository is unreadable, naming git\'s error, the walk and the check', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feature' }, { failRun: failCommonDir })
+  expect(await readCommonDir(createTestPort(world))).toEqual({ kind: 'unreadable', failure: {
+    what: 'the git common directory', error: `${corruptHead.stderr}; the discovery walk answered: unreadable ${root}/.git`, check: '`git rev-parse --git-common-dir`' } })
+})
+
+// contract: outside a repository the common-directory read answers absent, the only answer that proves no repository
+test('the common-directory read outside a repository is absent', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feature' }, { isOutsideRepo: true })
+  expect(await readCommonDir(createTestPort(world))).toEqual({ kind: 'absent' })
+})
+
+// contract: regression: a session write with the common directory unreadable answered written, as if its mirror were outside a repository
+test('a session write with the common directory unreadable answers unmirrored with the failed read', async (_$, on) => {
+  const fault = { isArmed: false }
+  // why: a flowless session holds no unit, so its own read needs no identity hash and the target reader is the first to meet the fault.
+  const world = createWorld(on, { branch: 'feature' }, { session: noFlow, failRun: argv => fault.isArmed ? failCommonDir(argv) : undefined })
+  await world.ready
+  fault.isArmed = true
+  const written = await updateSession(createTestPort(world), session => ({ ...session, gh: 'connected' }))
+  expect(written?.kind).toBe('unmirrored')
+  expect(written?.kind === 'unmirrored' ? written.error : '').toContain('the git common directory is unreadable')
+})
+
+// contract: preservation: pruning with the common directory unreadable removes no record
+test('pruning with the common directory unreadable removes no expired mirror and no run file', async (_$, on) => {
+  const fault = { isArmed: false }
+  // why: a flowless session holds no unit, so its own read needs no identity hash and the target reader is the first to meet the fault.
+  const world = createWorld(on, { branch: 'feature' }, { session: noFlow, failRun: argv => fault.isArmed ? failCommonDir(argv) : undefined })
+  await world.ready
+  const expired = `${records}/s/expired.json`
+  world.files.set(expired, JSON.stringify({ ...world.sessions.get('sid')!, sessionId: 'expired', unit: null, units: [] }))
+  world.modified.set(expired, world.clock.now() - temporaryExpiryMs - 1)
+  const run = `${records}/runs/1-1-gone.json`
+  world.files.set(run, 'run file')
+  fault.isArmed = true
+  await pruneRecords(createTestPort(world))
+  expect(world.files.has(expired)).toBe(true)
+  expect(world.files.has(run)).toBe(true)
 })

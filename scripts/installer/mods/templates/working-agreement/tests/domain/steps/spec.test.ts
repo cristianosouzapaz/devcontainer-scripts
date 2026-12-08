@@ -14,23 +14,24 @@ const grilled = {
 
 const specDone: Options = { unit: { skills: ['grilling', 'to-spec'] }, issueLabels: { 1: ['ready-for-agent'] } }
 
-test('Grill stays current while /to-spec runs without the GitHub label', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, grilled)
-  await startSkill($, 'to-spec')
-  expect(await readCurrentStep($)).toBe('Grill')
-})
-
-test('Grill names /to-spec as the user\'s next step', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, grilled)
-  const context = await readPromptContext($)
-  expect(context).toContain('current step: Grill')
-  expect(context).toContain('tell them to run /to-spec')
-})
-
-test('an issue without ready-for-agent keeps Grill current', async ($, on) => {
+test('Spec stays current, shown as started, while /to-spec runs without the GitHub label', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { ...grilled, issueLabels: { 1: ['needs-info'] } })
   await startSkill($, 'to-spec')
-  expect(await readCurrentStep($)).toBe('Grill')
+  expect(await readCurrentStep($)).toBe('Spec')
+  expect(await readFlowStatus($)).toContain('/to-spec started')
+})
+
+test('Spec after grilling names /to-spec as the user\'s step', async ($, on) => {
+  createWorld(on, { branch: 'feat' }, grilled)
+  const context = await readPromptContext($)
+  expect(context).toContain('current step: Spec')
+  expect(context).toContain('stop and ask them to run /to-spec')
+})
+
+test('an issue without ready-for-agent keeps Spec current', async ($, on) => {
+  createWorld(on, { branch: 'feat' }, { ...grilled, issueLabels: { 1: ['needs-info'] } })
+  await startSkill($, 'to-spec')
+  expect(await readCurrentStep($)).toBe('Spec')
 })
 
 test('a ready-for-agent set on GitHub with no command ends Spec on the periodic refresh', async ($, on) => {
@@ -47,11 +48,11 @@ test('a ready-for-agent set before /to-spec starts completes Grill and Spec', as
   expect(await readCurrentStep($)).toBe('Code')
 })
 
-test('Grill stays current from the labels alone once /grilling and /to-spec have run', async ($, on) => {
+test('Spec stays current without the issue facts once /grilling and /to-spec have run', async ($, on) => {
   createWorld(on, { branch: 'feat' }, {
     ...grilled, session: { info: {} }, unit: { skills: ['grilling', 'to-spec'] }, isLoggedOut: true,
   })
-  expect(await readCurrentStep($)).toBe('Grill')
+  expect(await readCurrentStep($)).toBe('Spec')
 })
 
 test('a ready-for-agent already on the declared issue marks Spec done before /to-spec starts', async ($, on) => {
@@ -66,7 +67,7 @@ test('a ready-for-agent removed on GitHub reopens Spec on the periodic refresh',
   expect(await readCurrentStep($)).toBe('Code')
   options.issueLabels = { 1: [] }
   await clock.advance(61000)
-  expect(await readCurrentStep($)).toBe('Grill')
+  expect(await readCurrentStep($)).toBe('Spec')
 })
 
 test('one unready issue keeps Spec and Grill open when two issues are declared', async ($, on) => {
@@ -92,11 +93,11 @@ test('a Small feature declared on an issue without the label starts at Grill', a
 })
 
 
-test('a failed read-back leaves Grill current while gh is logged out', async ($, on) => {
+test('a failed read-back leaves Spec current while gh is logged out', async ($, on) => {
   const { clock } = createWorld(on, { branch: 'feat' }, {
     ...specDone, session: { info: { 1: { title: 'feat', labels: ['needs-info'] } } }, isLoggedOut: true,
   })
   await startSkill($, 'to-spec')
   await clock.advance(61000)
-  expect(await readCurrentStep($)).toBe('Grill')
+  expect(await readCurrentStep($)).toBe('Spec')
 })

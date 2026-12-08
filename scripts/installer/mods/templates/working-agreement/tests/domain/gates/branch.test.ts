@@ -127,3 +127,24 @@ test('a default-branch unit asks to re-declare on its branch', async ($, on) => 
   expect(context).toContain('current step: Code')
   expect(context).toContain("re-declare on the unit's branch")
 })
+
+for (const [read, command] of [
+  ['its checkout read', 'rev-parse --path-format=absolute --git-common-dir --show-toplevel'],
+  ['its ignore check', 'check-ignore --'],
+  ['its HEAD read', 'symbolic-ref -q HEAD'],
+] as const) {
+  // contract: a write on the default branch whose guard read a signal ended is denied, never allowed as outside a checkout, ignored or detached
+  test(`a write on the default branch whose ${read} a signal ended is denied`, async ($, on) => {
+    const world = createWorld(on, { branch: 'main' }, { failRun: argv => argv.join(' ').includes(command) ? { signal: 'SIGKILL' } : undefined })
+    const result = await $.tool.call(buildWriteCall('src/a.ts'))
+    expect(result.deny).toContain('SIGKILL')
+    expect(world.runs.some(run => run.includes(command))).toBe(true)
+  })
+}
+
+// contract: a HEAD read that exits 1 on its own, a detached HEAD, still allows the write
+test('a detached HEAD read as exit 1 still allows the write', async ($, on) => {
+  const world = createWorld(on, { branch: 'main' }, { failRun: argv => argv.join(' ').includes('symbolic-ref -q HEAD') ? { exitCode: 1 } : undefined })
+  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  expect(world.runs.some(run => run.includes('symbolic-ref -q HEAD'))).toBe(true)
+})

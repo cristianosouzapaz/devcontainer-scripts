@@ -1,21 +1,20 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
+import { sendNudged } from '../../hooks/core/mailbox'
+import { describeNudge } from '../../hooks/core/nudge'
 import { createEmptySession } from '../../hooks/domain/records'
 import { coordinator } from '../support/builders'
-import { callModTool, inside, startSession } from '../support/helpers'
+import { callModTool, enterOwnPrompt, inside, startSession } from '../support/helpers'
 import { test } from '../support/kit'
-import { tickMs } from '../../hooks/core/timing'
-import { buildScope, buildStat, coordinatorHost, createWorld, markSpawned, records, root, scopeFile } from '../support/world'
+import { become, mailBox, mailNudge, readBox, unitSession, unitAt } from '../support/mail'
+import { buildScope, buildStat, coordinatorHost, createTestPort, createWorld, markSpawned, records, root, scopeFile } from '../support/world'
 import type { Options, World } from '../support/world'
 
-/** A message as its file holds it. */
-interface Mail { id: string; kind: string; from: string; to: string; issue: number; in_reply_to: string; body: string; refs: string[] }
-
-const unitSession = 'unit-12'
-const coordinatorBox = `${records}/mail/coordinator-sid`
-const unitBox = `${records}/mail/12`
-const doorbell = '[working-agreement] Checking this session\'s mailbox; any mail comes with this prompt.'
+/** The coordinator's mailbox. */
+const coordinatorBox = mailBox('coordinator-sid')
+/** The mailbox of issue 12's unit. */
+const unitBox = mailBox(12)
 
 /**
  * Builds a coordinator world, session sid, that delegates issue 12 to the unit session spawn started for it.
@@ -32,37 +31,12 @@ function arrange(on: Parameters<typeof createWorld>[0], changes: Options = {}): 
 }
 
 /**
- * Moves the world to a session.
- * @param world - The world.
- * @param session - The unit's or the coordinator's.
- */
-const become = (world: World, session: 'unit' | 'coordinator'): void => { world.chat.id = session === 'unit' ? unitSession : 'sid' }
-
-/**
- * Reads the messages of a mailbox directory.
- * @param world - The world.
- * @param box - The mailbox.
- * @param directory - new or cur.
- * @returns The messages.
- */
-const readBox = (world: World, box: string, directory: 'new' | 'cur'): Mail[] =>
-  [...world.files.entries()].filter(([path]) => path.startsWith(`${box}/${directory}/`)).map(([, text]) => JSON.parse(text) as Mail)
-
-/**
  * Sends a message with the mod's send tool.
  * @param $ - The engine.
  * @param args - The call's arguments.
  * @returns The tool's answer.
  */
 const send = ($: Engine, args: Record<string, unknown>): ReturnType<typeof callModTool> => callModTool($, 'send', args)
-
-/**
- * Submits the doorbell's prompt and reads the context it entered with.
- * @param $ - The engine.
- * @returns The context, joined.
- */
-const ring = async ($: Engine): Promise<string> =>
-  ((await $.classic.UserPromptSubmit({ prompt: doorbell, permission_mode: 'default' } as never)) as { additionalContext?: string[] }).additionalContext?.join('\n') ?? ''
 
 /**
  * Has the coordinator assign work to the unit and returns the assign's id, read by the unit.
@@ -73,28 +47,29 @@ const ring = async ($: Engine): Promise<string> =>
 async function assign($: Engine, world: World): Promise<string> {
   await callModTool($, 'unit_prompt', { number: 12, text: 'Build the store.', kind: 'assign' })
   const [message] = readBox(world, unitBox, 'new')
-  become(world, 'unit')
-  await ring($)
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
   return message!.id
 }
 
-// contract: a unit's question and blocked reach the coordinator's mailbox from the unit's own address and ring the coordinator's doorbell, whose prompt delivers them
-test('a unit\'s question and blocked reach its coordinator, whose doorbell prompt delivers them', async ($, on) => {
+// contract: a unit's question and blocked reach the coordinator's mailbox from the unit's own address, each nudging the session id of the coordinator-<session> address once; the nudge's prompt delivers them
+test('a unit\'s question and blocked reach its coordinator, nudge its session, and its nudge prompt delivers them', async ($, on) => {
   const world = arrange(on)
-  become(world, 'unit')
-  expect((await send($, { kind: 'question', body: 'Store A or B? I propose A.' })).isError).toBe(false)
+  become(world, unitSession)
+  const asked = await send($, { kind: 'question', body: 'Store A or B? I propose A.' })
+  expect(asked.isError).toBe(false)
+  expect(asked.text).toContain('queued')
   expect((await send($, { kind: 'blocked', body: 'Needs /to-spec from the user.', refs: ['https://example.test/1'] })).isError).toBe(false)
   const sent = readBox(world, coordinatorBox, 'new')
   expect(sent.map(({ kind, from, to, issue, in_reply_to: reply }) => ({ kind, from, to, issue, reply })).sort((a, b) => a.kind.localeCompare(b.kind))).toEqual([
-    { kind: 'blocked', from: '12', to: 'coordinator-sid', issue: 12, reply: '' },
-    { kind: 'question', from: '12', to: 'coordinator-sid', issue: 12, reply: '' },
+    { kind: 'blocked', from: unitAt(12), to: 'coordinator-sid', issue: 12, reply: '' },
+    { kind: 'question', from: unitAt(12), to: 'coordinator-sid', issue: 12, reply: '' },
   ])
-  become(world, 'coordinator')
+  expect(world.sends.map(({ to, text }) => ({ to, text })).sort((a, b) => a.text.localeCompare(b.text))).toEqual(sent.map(({ id }) => ({ to: 'sid', text: `mail ${id}.1 for coordinator-sid` }))
+    .sort((a, b) => a.text.localeCompare(b.text)))
+  become(world, 'sid')
   await startSession($)
-  await $.classic.FileChanged({ file_path: `${coordinatorBox}/new/${sent[0]!.id}.1.json`, event: 'add' } as never)
-  await world.clock.settle()
-  expect(world.prompts.filter(prompt => prompt === doorbell)).toHaveLength(1)
-  const block = await ring($)
+  const block = await enterOwnPrompt($, mailNudge)
   expect(block).toContain('Store A or B?')
   expect(block).toContain('Needs /to-spec')
   expect(readBox(world, coordinatorBox, 'new')).toEqual([])
@@ -103,30 +78,30 @@ test('a unit\'s question and blocked reach its coordinator, whose doorbell promp
 // contract: the coordinator's answer goes back to the unit's mailbox with in_reply_to and an id derived from the question and its sender
 test('the coordinator\'s answer reaches the unit, in reply to its question, under a derived id', async ($, on) => {
   const world = arrange(on)
-  become(world, 'unit')
+  become(world, unitSession)
   await send($, { kind: 'question', body: 'Store A or B?' })
   const [question] = readBox(world, coordinatorBox, 'new')
-  become(world, 'coordinator')
-  await ring($)
+  become(world, 'sid')
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'answer', body: 'Take A.', in_reply_to: question!.id })).isError).toBe(false)
   const [answer] = readBox(world, unitBox, 'new')
-  expect(answer).toMatchObject({ kind: 'answer', from: 'coordinator-sid', to: '12', issue: 12, in_reply_to: question!.id, id: `${question!.id}-re-coordinator-sid` })
-  become(world, 'unit')
-  expect(await ring($)).toContain('Take A.')
+  expect(answer).toMatchObject({ kind: 'answer', from: 'coordinator-sid', to: unitAt(12), issue: 12, in_reply_to: question!.id, id: `${question!.id}-re-coordinator-sid` })
+  become(world, unitSession)
+  expect(await enterOwnPrompt($, mailNudge)).toContain('Take A.')
 })
 
 // contract: a second reply to one message collides on its derived id and is refused, even after the first one was read
 test('a message is replied to once: a second reply is refused, even once the first was read', async ($, on) => {
   const world = arrange(on)
-  become(world, 'unit')
+  become(world, unitSession)
   await send($, { kind: 'question', body: 'Store A or B?' })
   const [question] = readBox(world, coordinatorBox, 'new')
-  become(world, 'coordinator')
-  await ring($)
+  become(world, 'sid')
+  await enterOwnPrompt($, mailNudge)
   await send($, { kind: 'answer', body: 'Take A.', in_reply_to: question!.id })
-  become(world, 'unit')
-  await ring($)
-  become(world, 'coordinator')
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
+  become(world, 'sid')
   const second = await send($, { kind: 'answer', body: 'No, B.', in_reply_to: question!.id })
   expect(second.isError).toBe(true)
   expect(second.text).toContain('replied to once')
@@ -137,11 +112,11 @@ test('a message is replied to once: a second reply is refused, even once the fir
 test('send refuses a reply the legal-reply map forbids', async ($, on) => {
   const world = arrange(on)
   const assignId = await assign($, world)
-  become(world, 'coordinator')
+  become(world, 'sid')
   await callModTool($, 'unit_prompt', { number: 12, text: 'FYI.' })
   const inform = readBox(world, unitBox, 'new')[0]!.id
-  become(world, 'unit')
-  await ring($)
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'answer', body: 'x', in_reply_to: assignId })).text).toContain('an assign is replied to only with done')
   expect((await send($, { kind: 'done', body: 'x', in_reply_to: inform })).text).toContain('an inform takes no reply')
   expect((await send($, { kind: 'blocked', body: 'x', in_reply_to: assignId })).text).toContain('never a reply')
@@ -150,13 +125,13 @@ test('send refuses a reply the legal-reply map forbids', async ($, on) => {
   expect((await send($, { kind: 'done', body: 'x', in_reply_to: 'nothing-here' })).text).toContain('no message nothing-here')
   await send($, { kind: 'question', body: 'Store A or B?' })
   const question = readBox(world, coordinatorBox, 'new')[0]!.id
-  become(world, 'coordinator')
-  await ring($)
+  become(world, 'sid')
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'done', body: 'x', in_reply_to: question })).text).toContain('a question is replied to only with answer')
   await send($, { kind: 'answer', body: 'A.', in_reply_to: question })
   const answer = readBox(world, unitBox, 'new')[0]!.id
-  become(world, 'unit')
-  await ring($)
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'answer', body: 'x', in_reply_to: answer })).text).toContain('an answer takes no reply')
   expect(readBox(world, coordinatorBox, 'new')).toEqual([])
 })
@@ -164,23 +139,47 @@ test('send refuses a reply the legal-reply map forbids', async ($, on) => {
 // contract: a send from a session whose spawn records cannot be read is refused with the read's error, sends nothing, and never says the session has no mailbox
 test('a send whose own mailbox addresses cannot be read is refused, naming the error, and sends nothing', async ($, on) => {
   const world = arrange(on, { listFails: directory => directory === `${records}/spawn` })
-  become(world, 'unit')
+  become(world, unitSession)
   const sent = await send($, { kind: 'inform', body: 'Found: the parser also drops tabs.' })
   expect(sent).toEqual({ isError: true, text: expect.stringMatching(/^\[working-agreement\] send refused: this session's mailbox addresses could not be read \(.+\), so nothing was sent; retry the send/) })
   expect(readBox(world, coordinatorBox, 'new')).toEqual([])
 })
 
+// contract: regression: a send with an unreadable git common directory was refused as "not inside a git repository", hiding the failed read
+test('a send whose git common directory is unreadable is refused naming the read and its check, and sends nothing', async ($, on) => {
+  const fault = { isArmed: false }
+  const world = arrange(on, { failRun: argv => fault.isArmed && argv.filter(arg => arg !== '--no-optional-locks').join(' ') === 'git rev-parse --path-format=absolute --git-common-dir'
+    ? { exitCode: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git' } : undefined })
+  become(world, unitSession)
+  fault.isArmed = true
+  const sent = await send($, { kind: 'inform', body: 'Found: the parser also drops tabs.' })
+  expect(sent.isError).toBe(true)
+  expect(sent.text).toContain('the git common directory is unreadable: fatal: not a git repository')
+  expect(sent.text).toContain('check `git rev-parse --git-common-dir`')
+  expect(sent.text).not.toContain('not inside a git repository')
+  fault.isArmed = false
+  expect(readBox(world, coordinatorBox, 'new')).toEqual([])
+})
+
+// contract: preservation: outside a repository a send is still refused as not inside a git repository
+test('a send outside a repository is refused as not inside a git repository', async ($, on) => {
+  createWorld(on, { branch: 'main' }, { isOutsideRepo: true })
+  const sent = await send($, { kind: 'inform', body: 'Found: the parser also drops tabs.' })
+  expect(sent.isError).toBe(true)
+  expect(sent.text).toContain('not inside a git repository')
+})
+
 // contract: a unit that owes nothing reports with an inform: it reaches the live coordinator's new/ as the agent's, opens no conversation, and a reply to it is refused
 test('a unit that owes nothing sends its coordinator an inform, which takes no reply', async ($, on) => {
   const world = arrange(on)
-  become(world, 'unit')
+  become(world, unitSession)
   const sent = await send($, { kind: 'inform', body: 'Found: the parser also drops tabs.' })
   const [inform] = readBox(world, coordinatorBox, 'new')
-  expect(inform).toMatchObject({ kind: 'inform', from: '12', to: 'coordinator-sid', issue: 12, in_reply_to: '', author: 'agent' })
+  expect(inform).toMatchObject({ kind: 'inform', from: unitAt(12), to: 'coordinator-sid', issue: 12, in_reply_to: '', author: 'agent' })
   expect(sent.isError).toBe(false)
   expect(sent.text).toContain(`Sent inform ${inform!.id} to the coordinator (coordinator-sid); it takes no reply.`)
-  become(world, 'coordinator')
-  expect(await ring($)).toContain('the parser also drops tabs')
+  become(world, 'sid')
+  expect(await enterOwnPrompt($, mailNudge)).toContain('the parser also drops tabs')
   expect((await send($, { kind: 'answer', body: 'Thanks.', in_reply_to: inform!.id })).text).toContain('an inform takes no reply')
   expect(readBox(world, unitBox, 'new')).toEqual([])
 })
@@ -201,11 +200,11 @@ test('an inform is refused while an assign is owed, as a reply, and from a coord
 test('an inform is refused while a cancel is owed, naming the cancel', async ($, on) => {
   const world = arrange(on)
   await assign($, world)
-  become(world, 'coordinator')
+  become(world, 'sid')
   expect((await callModTool($, 'unit_prompt', { number: 12, text: 'Stop.', kind: 'cancel' })).isError).toBe(false)
   const [cancel] = readBox(world, unitBox, 'new')
-  become(world, 'unit')
-  await ring($)
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
   const refused = await send($, { kind: 'inform', body: 'Found a fact.' })
   expect(refused).toMatchObject({ isError: true })
   expect(refused.text).toContain(`cancel ${cancel!.id} is open: put this in its done`)
@@ -229,7 +228,7 @@ test('an inform is refused as unknown when the unit\'s mailbox cannot be listed'
 test('a unit\'s inform or question is refused as unknown while its coordinator\'s liveness cannot be read', async ($, on) => {
   const world = arrange(on)
   world.files.set(scopeFile('sid'), buildScope('sid', [12], null))
-  become(world, 'unit')
+  become(world, unitSession)
   for (const kind of ['inform', 'question']) {
     const refused = await send($, { kind, body: 'Found a fact.' })
     expect(refused).toMatchObject({ isError: true })
@@ -242,7 +241,7 @@ test('a unit\'s inform or question is refused as unknown while its coordinator\'
 // contract: a coordinator whose process record is present but cannot be read is not judged ended: the inform is refused as unknown, with how to check, and nothing is written
 test('a unit\'s question or inform is refused as unknown, never as no running coordinator, while its coordinator\'s process cannot be read', async ($, on) => {
   const world = arrange(on, { failRead: path => path === `/proc/${coordinatorHost.pid}/stat` })
-  become(world, 'unit')
+  become(world, unitSession)
   for (const kind of ['question', 'inform']) {
     const refused = await send($, { kind, body: 'Found a fact.' })
     expect(refused.isError).toBe(true)
@@ -257,7 +256,7 @@ test('a unit\'s question or inform is refused as unknown, never as no running co
 test('a unit\'s question is refused as unknown while its coordinator\'s process cannot be read and its existence check rejects', async ($, on) => {
   const stat = `/proc/${coordinatorHost.pid}/stat`
   const world = arrange(on, { failRead: path => path === stat, existsFault: path => path === stat ? 'reject' : undefined })
-  become(world, 'unit')
+  become(world, unitSession)
   const refused = await send($, { kind: 'question', body: 'Store A or B?' })
   expect(refused.isError).toBe(true)
   expect(refused.text).not.toContain('no running coordinator delegates')
@@ -269,7 +268,7 @@ test('a unit\'s question is refused as unknown while its coordinator\'s process 
 test('a unit\'s question is refused as unknown while its coordinator\'s unreadable process record is missed by exists but found by stat', async ($, on) => {
   const stat = `/proc/${coordinatorHost.pid}/stat`
   const world = arrange(on, { failRead: path => path === stat, existsFault: path => path === stat ? 'absent' : undefined })
-  become(world, 'unit')
+  become(world, unitSession)
   const refused = await send($, { kind: 'question', body: 'Store A or B?' })
   expect(refused.isError).toBe(true)
   expect(refused.text).not.toContain('no running coordinator delegates')
@@ -280,11 +279,11 @@ test('a unit\'s question is refused as unknown while its coordinator\'s unreadab
 // contract: a step whose done the mod still owes never blocks the unit's inform
 test('a unit owing only a step sends its inform', async ($, on) => {
   const world = arrange(on)
-  world.files.set(`${unitBox}/cur/st.1.json`, JSON.stringify({ v: 2, id: 'st', kind: 'step', from: 'coordinator-sid', to: '12', issue: 12, in_reply_to: '', seq: 1,
+  world.files.set(`${unitBox}/cur/st.1.json`, JSON.stringify({ v: 2, id: 'st', kind: 'step', from: 'coordinator-sid', to: unitAt(12), issue: 12, in_reply_to: '', seq: 1,
     created_at: '2026-11-03T00:00:00.000Z', expects: '', attempt: 1, body: '/flow approve x', refs: [], author: 'agent', options: [] }))
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await send($, { kind: 'inform', body: 'Found a fact.' })).isError).toBe(false)
-  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'inform', from: '12', body: 'Found a fact.' }])
+  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'inform', from: unitAt(12), body: 'Found a fact.' }])
 })
 
 // contract: an assign stays open through a blocked: the blocked is answered on its own, and the assign still takes its done
@@ -293,13 +292,13 @@ test('an assign stays open through a blocked until its done', async ($, on) => {
   const assignId = await assign($, world)
   await send($, { kind: 'blocked', body: 'Needs the user.' })
   const blocked = readBox(world, coordinatorBox, 'new')[0]!.id
-  become(world, 'coordinator')
-  await ring($)
+  become(world, 'sid')
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'answer', body: 'Lifted.', in_reply_to: blocked })).isError).toBe(false)
-  become(world, 'unit')
-  await ring($)
+  become(world, unitSession)
+  await enterOwnPrompt($, mailNudge)
   expect((await send($, { kind: 'done', body: 'Built.', in_reply_to: assignId })).isError).toBe(false)
-  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'done', in_reply_to: assignId, from: '12', issue: 12 }])
+  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'done', in_reply_to: assignId, from: unitAt(12), issue: 12 }])
 })
 
 // contract: only a delegated unit opens a conversation with send: a coordinator, and a unit whose coordinator no longer runs, are refused
@@ -307,7 +306,7 @@ test('a coordinator opens no conversation with send, and a unit with no running 
   const world = arrange(on)
   expect((await send($, { kind: 'question', body: 'x' })).text).toContain('a coordinator messages a unit with unit_prompt')
   world.files.delete(scopeFile('sid'))
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await send($, { kind: 'question', body: 'x' })).text).toContain('no running coordinator delegates #12')
   expect([...world.files.keys()].filter(path => path.includes('/new/'))).toEqual([])
 })
@@ -317,10 +316,9 @@ test('a coordinator opens no conversation with send, and a unit with no running 
  * @param world - The world.
  * @param pid - The new process.
  * @param start - Its start time in clock ticks.
- * @param ended - The process that ends.
  */
-function replaceProcess(world: World, pid: number, start: string, ended: number = coordinatorHost.pid): void {
-  world.files.delete(`/proc/${ended}/stat`)
+function replaceProcess(world: World, pid: number, start: string): void {
+  world.files.delete(`/proc/${coordinatorHost.pid}/stat`)
   world.files.set(`/proc/${pid}/stat`, buildStat(pid, start))
   world.files.set('/proc/self/stat', buildStat(pid, start))
 }
@@ -330,43 +328,54 @@ test('a unit\'s send right after its coordinator resumes reaches the coordinator
   const world = arrange(on)
   replaceProcess(world, 321, '4500')
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await send($, { kind: 'question', body: 'Store A or B?' })).isError).toBe(false)
-  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'question', from: '12' }])
+  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'question', from: unitAt(12) }])
 })
 
 // contract: a coordinator whose process ended and that was not resumed is still judged gone, and a unit's send is refused
 test('a unit\'s send is refused while its ended coordinator is not resumed', async ($, on) => {
   const world = arrange(on)
   world.files.delete(`/proc/${coordinatorHost.pid}/stat`)
-  become(world, 'unit')
+  become(world, unitSession)
   expect((await send($, { kind: 'question', body: 'x' })).text).toContain('no running coordinator delegates #12')
   expect(readBox(world, coordinatorBox, 'new')).toEqual([])
 })
 
-// contract: the coordinator's tick still records its process when it changes after the start, as a reload does
-test('the coordinator\'s tick records its new process after a reload, so a unit\'s send reaches it', async ($, on) => {
+// contract: a coordinator with a scope nudges its live unit with one send to the unit's spawn-record session id, text mail <id>.1 for <issue>, and the nudge's SendMessage passes the coordinator's tool.call and tool.check guards
+test('a coordinator\'s unit_prompt nudges the unit\'s session, and the nudge passes the coordinator\'s guards', async ($, on) => {
   const world = arrange(on)
-  replaceProcess(world, 321, '4500')
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  replaceProcess(world, 555, '8000', 321)
-  await world.clock.advance(tickMs)
-  become(world, 'unit')
-  expect((await send($, { kind: 'question', body: 'Store A or B?' })).isError).toBe(false)
-  expect(readBox(world, coordinatorBox, 'new')).toMatchObject([{ kind: 'question', from: '12' }])
+  world.guards.engine = $
+  const answer = await callModTool($, 'unit_prompt', { number: 12, text: 'Build the store.', kind: 'assign' })
+  const [message] = readBox(world, unitBox, 'new')
+  expect(world.sends.map(({ to, text, deny }) => ({ to, text, deny }))).toEqual([{ to: unitSession, text: `mail ${message!.id}.1 for ${unitAt(12)}`, deny: undefined }])
+  expect(world.sends[0]?.decision).not.toBe('deny')
+  expect(answer.text).toContain('queued')
+  expect(answer.text).not.toContain('starts a turn')
 })
 
-// contract: every session's start watches the mail root, so a session that becomes the coordinator later still hears its doorbell
-test('a session watches the mail root from its start, so a coordinator made later hears its doorbell', async ($, on) => {
-  const world = arrange(on)
-  const start = await $.classic.SessionStart({ source: 'startup' } as never)
-  expect((start as { watchPaths?: string[] }).watchPaths).toContain(`${records}/mail`)
-  become(world, 'unit')
-  await send($, { kind: 'question', body: 'x' })
-  become(world, 'coordinator')
-  await startSession($)
-  const [question] = readBox(world, coordinatorBox, 'new')
-  await $.classic.FileChanged({ file_path: `${coordinatorBox}/new/${question!.id}.1.json`, event: 'add' } as never)
-  await world.clock.settle()
-  expect(world.prompts.filter(prompt => prompt === doorbell)).toHaveLength(1)
+// contract: a refused nudge (receiver gone) is named with the engine's reason in the tool's answer, never read as delivered, and the mail stays in the receiver's new/
+test('a nudge the engine refuses is named with its reason, and the mail waits in new/', async ($, on) => {
+  const world = arrange(on, { sendAnswer: () => ({ isDelivered: false, reason: 'no live session on this machine has id unit-12' }) })
+  const answer = await callModTool($, 'unit_prompt', { number: 12, text: 'Build the store.', kind: 'assign' })
+  expect(answer.isError).toBe(false)
+  expect(answer.text).toContain('was refused (no live session on this machine has id unit-12)')
+  expect(answer.text).toContain('waits in its new/')
+  expect(answer.text).not.toContain('queued')
+  expect(readBox(world, unitBox, 'new')).toHaveLength(1)
+})
+
+// contract: a receiver session id that cannot be read sends no nudge, says so, and leaves the mail in new/; mail to the user's mailbox sends no nudge and says nothing of one
+test('an unreadable receiver session id sends no nudge and says so; mail to the user sends none', async (_$, on) => {
+  const failing = { isOn: true }
+  const world = arrange(on, { failRead: path => failing.isOn && path === `${records}/spawn/12.json` })
+  const port = createTestPort(world)
+  const sent = await sendNudged(port, { kind: 'inform', to: unitAt(12), issue: 12, body: 'Unaddressed.' })
+  expect(sent.isOk && sent.value.nudge.kind).toBe('unaddressed')
+  expect(sent.isOk ? describeNudge(sent.value.nudge) : '').toContain('No nudge was sent, since the receiver\'s session id cannot be read')
+  failing.isOn = false
+  const toUser = await sendNudged(port, { kind: 'inform', author: 'mod', to: 'user', issue: 12, body: 'For you.' })
+  expect(toUser.isOk && describeNudge(toUser.value.nudge)).toBe('')
+  expect(world.sends).toEqual([])
+  expect(readBox(world, unitBox, 'new').map(mail => mail.body)).toEqual(['Unaddressed.'])
 })

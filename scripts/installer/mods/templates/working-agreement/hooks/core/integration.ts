@@ -1,16 +1,16 @@
 import type { Identity, PullRequest, Unit, UnitEntry } from '../domain/records'
 import { isIntegrationBranch } from '../domain/requirements'
-import type { ChildIntegration, ChildUnit, Integration, UnitSlice } from '../domain/step-states'
-import { findWorktreeRoot, readLocalBranches } from '../lib/git'
+import type { ChildIntegration, ChildUnit, Integration, SliceRead } from '../domain/step-states'
+import { locateWorktreeRoot, readLocalBranches } from '../lib/git'
 import type { GitState } from '../lib/git'
 import type { PullRequestCandidate } from '../lib/github'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
-import { isReachableFromParent, knownEnd, readChildEnd } from './child-end'
+import { judgeReachableFromParent, knownEnd, readChildEnd } from './child-end'
 import type { ChildEnd } from './child-end'
 import type { EnginePort } from './engine-port'
 import { isInsideHerdr, spawnGuide } from './herdr-worktrees'
-import { readBaseBranchUnits } from './record-store'
+import { readBaseBranchUnits } from './branch-units'
 import { examineCandidates, filterByComparison, isContaining, isDescending, readCandidates, readConclusion, readIssueState } from './unit-github'
 import { readUnitSlice } from './unit-slice'
 
@@ -59,22 +59,24 @@ type ParentDelivery = ParentPullRequest | NoParentPullRequest
  * @param unit - The child's merged evidence.
  * @param parent - The child's parent branch.
  * @param git - The checkout's repository and default branch.
- * @param slice - The child's slice, null when it could not be read.
+ * @param slice - The child's slice read; one that failed fails the conclusion, never passing for a deleted branch.
  * @param isLocal - Whether cached GitHub facts remain usable regardless of age.
  * @param isForced - Whether the GitHub facts must be refreshed.
  * @param branches - The local branches, read once for every child a caller judges; read here when omitted.
  * @returns The child branch's PRs, its conclusion and, unless concluded, its integration.
  */
-export async function judgeChild(port: EnginePort, identity: Identity, unit: Unit, parent: string, git: GitState, slice: UnitSlice | null,
+export async function judgeChild(port: EnginePort, identity: Identity, unit: Unit, parent: string, git: GitState, slice: SliceRead,
   isLocal = false, isForced = false, branches?: Set<string> | null): Promise<ChildJudgement> {
   const candidates = await readCandidates(port, identity.branch, isLocal, isForced)
   // why: a child is delivered by its parent's PR into the default branch, so one read of the parent's PRs serves both its conclusion and its Integrate.
   const parentCandidates = await readCandidates(port, parent, isLocal, isForced)
   const examined = examineCandidates(candidates, parentCandidates)
+  // read site: integration.judgeChild
   const end = await readChildEnd(port, identity, unit, slice, branches)
-  const conclusion = examined.isOk ? await readConclusion(port, identity, unit, examined.value, git.base, true, knownEnd(end)) : examined
+  if (!end.isOk) return { candidates, conclusion: end }
+  const conclusion = examined.isOk ? await readConclusion(port, identity, unit, examined.value, git.base, true, knownEnd(end.value)) : examined
   if (conclusion.isOk && conclusion.value) return { candidates, conclusion }
-  return { candidates, conclusion, integration: await readChildIntegration(port, identity, parent, unit.base, end, git, candidates, parentCandidates) }
+  return { candidates, conclusion, integration: await readChildIntegration(port, identity, parent, unit.base, end.value, git, candidates, parentCandidates) }
 }
 
 /**
@@ -94,12 +96,23 @@ export async function guideMerge(port: EnginePort, integration: ChildIntegration
  * @param port - The engine calls.
  * @param parent - The parent branch.
  * @returns Inside herdr, the spawn guidance, the child's issue blocked by the parent's; otherwise a `git -C` worktree add in the parent's worktree,
- * or a branch cut when no worktree holds the parent.
+ * a branch cut when no worktree holds the parent, or no command when the worktree list cannot be read.
  */
 export async function composeCutCommand(port: EnginePort, parent: string): Promise<string> {
-  const root = await findWorktreeRoot(port.processes, parent)
   if (await isInsideHerdr(port)) return `${spawnGuide}, its branch cut from ${quoteArgument(parent)} when its issue is blocked by this unit's issue`
-  return root ? `git -C ${quoteArgument(root)} worktree add -b <child-branch> <path> ${quoteArgument(parent)}` : `git branch <child-branch> ${quoteArgument(parent)}`
+  const root = await locateWorktreeRoot(port.processes, parent)
+  if (!root.isOk) return describeUnlocated(parent, root.error)
+  return root.value ? `git -C ${quoteArgument(root.value)} worktree add -b <child-branch> <path> ${quoteArgument(parent)}` : `git branch <child-branch> ${quoteArgument(parent)}`
+}
+
+/**
+ * Words the refusal to compose a command for a parent whose worktree cannot be located, since a fallback would assume it is checked out nowhere.
+ * @param parent - The parent branch.
+ * @param error - Why the worktree list cannot be read.
+ * @returns The refusal.
+ */
+function describeUnlocated(parent: string, error: string): string {
+  return `no command: the worktree list cannot be read (${error}), so whether a worktree holds ${quoteArgument(parent)} is unknown; check git worktree list --porcelain`
 }
 
 /**
@@ -161,17 +174,19 @@ async function describeChild(port: EnginePort, entry: UnitEntry, judged: ChildJu
  * @param identity - The child unit's branch.
  * @param parent - The child's parent branch.
  * @param base - The child's recorded base, which a parent PR's head must descend from to strand it.
- * @param end - The child's live or observed slice end, undefined when it could not be read.
+ * @param end - The child's live or observed slice end, or why it is unknown.
  * @param git - The checkout's repository and default branch.
  * @param candidates - The child branch's PRs, as read for its delivery.
  * @param parentCandidates - The parent branch's PRs, as read for the child's conclusion.
  * @returns The judged integration, or undefined when a read failed and a retry may succeed.
  */
-async function readChildIntegration(port: EnginePort, identity: Identity, parent: string, base: string | undefined, end: ChildEnd | undefined, git: GitState,
+async function readChildIntegration(port: EnginePort, identity: Identity, parent: string, base: string | undefined, end: ChildEnd, git: GitState,
   candidates: Result<PullRequestCandidate[]>, parentCandidates: Result<PullRequestCandidate[]>): Promise<ChildIntegration | undefined> {
-  if (!end) return undefined
-  if (!('end' in end)) return { parent, state: 'unknown-end', branch: identity.branch, end: end.state }
-  const isIntegrated = !!end.end && await isReachableFromParent(port, parent, end.end)
+  if (end.state === 'unknown') return { parent, state: 'unknown-end', branch: identity.branch, end: end.cause }
+  // read site: integration.readChildIntegration
+  const reach = end.end ? await judgeReachableFromParent(port, parent, end.end) : null
+  if (reach?.kind === 'unreadable') return { parent, state: 'unknown-end', branch: identity.branch, end: reach }
+  const isIntegrated = reach?.kind === 'yes'
   // why: A merge names the child's branch, so once it is gone the user restores it at the end the sessions saw.
   if (end.state === 'observed' && !isIntegrated) {
     return { parent, state: 'deleted-unmerged', branch: identity.branch, end: end.end, command: `git branch ${quoteArgument(identity.branch)} ${quoteArgument(end.end)}` }
@@ -224,10 +239,13 @@ async function readParentDelivery(port: EnginePort, base: string | undefined, en
  * @param parent - The parent branch.
  * @param children - The children, merged in this order: a bound commit is merged as itself, under the message its branch's merge would carry,
  * so the command merges that commit whatever the branch points to when the user runs it.
- * @returns `git -C` merges in the parent's worktree, or one switch to the parent followed by the merges when no worktree holds it.
+ * @returns `git -C` merges in the parent's worktree, one switch to the parent followed by the merges when no worktree holds it, or no
+ * command when the worktree list cannot be read.
  */
 export async function composeMergeCommand(port: EnginePort, parent: string, children: MergeEntry[]): Promise<string> {
-  const root = await findWorktreeRoot(port.processes, parent)
+  const located = await locateWorktreeRoot(port.processes, parent)
+  if (!located.isOk) return describeUnlocated(parent, located.error)
+  const root = located.value
   const merges = children.map(({ branch, sha }) => `${root ? `git -C ${quoteArgument(root)}` : 'git'} merge --no-ff `
     + (sha ? `-m ${quoteMessage(`Merge branch '${branch}' into ${parent}`)} ${quoteArgument(sha)}` : quoteArgument(branch)))
   return [...root ? [] : [`git switch ${quoteArgument(parent)}`], ...merges].join(' && ')

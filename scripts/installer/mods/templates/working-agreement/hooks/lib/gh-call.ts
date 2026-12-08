@@ -14,11 +14,27 @@ type GhFailure = 'never-sent' | 'unknown' | 'server' | 'not-found' | 'rate-limit
 /** What a gh call may change: nothing, something a repeat leaves as it is, or something a repeat would duplicate. */
 export type GhEffect = 'read' | 'idempotent' | 'once'
 
-/** A gh call's last attempt, its failure class (null when it exited zero) and how many attempts it took. */
-export interface GhCall { run: ProcessResult; failure: GhFailure | null; attempts: number }
+/**
+ * A gh call's last attempt, its failure class (null when it exited zero), how many attempts it took, and whether any attempt failed
+ * transiently, so a write it carried may have landed whatever the last attempt says.
+ */
+export interface GhCall { run: ProcessResult; failure: GhFailure | null; attempts: number; hasTransientAttempt: boolean }
+
+/** A failed write, marked when a write it made may have landed. */
+interface FailedWrite { isOutcomeUnknown?: true }
+
+/** How a failed write the read-back does not show is judged: it may still land, or it was refused. */
+export type Unlanded = 'unknown' | 'refused'
 
 /** The start of the failure a read reports for an object GitHub says does not exist; gh's own error follows it. */
 export const notFound = 'not found'
+
+/** The start of the failure a read reports when GitHub could not be reached after every retry; gh's own error follows it. */
+export const unreachable = 'GitHub unreachable'
+
+/** Seconds to wait before reading back a write that failed. */
+// why: no GitHub page documents a lag between a write and a read, so the wait is a heuristic; correctness rests on isOutcomeUnknown.
+export const settleSeconds = 2
 
 // why: three attempts, each cut by its own timeout, bound a call; one client retrying a short blip needs no more.
 const policy: RetryPolicy = { maxAttempts: 3, delaySeconds: 1 }
@@ -30,7 +46,7 @@ const transient = new Set<GhFailure>(['never-sent', 'unknown', 'server'])
  * @returns The failure class, or null for exit zero.
  */
 function classifyGh(run: ProcessResult): GhFailure | null {
-  if (!run.isOk) return run.kind === 'timeout' ? 'unknown' : 'permanent'
+  if (!run.isOk) return run.kind === 'spawn' ? 'permanent' : 'unknown'
   const { exitCode, stdout, stderr } = run.value
   if (exitCode === 0) return null
   if (exitCode === 4) return 'permanent'
@@ -85,12 +101,17 @@ function firstLine(run: ProcessResult): string {
  */
 export async function callGh(processes: ProcessPort, args: string[], effect: GhEffect = 'read', timeoutMs?: number): Promise<GhCall> {
   const commandLine = ['gh', ...args]
+  const seen = { hasTransientAttempt: false }
   const { result, attempts } = await retry(() => runProcess(processes, commandLine, timeoutMs), {
-    policy, classify: run => judge(classifyGh(run), effect),
+    policy, classify: run => {
+      const failure = classifyGh(run)
+      if (failure !== null && transient.has(failure)) seen.hasTransientAttempt = true
+      return judge(failure, effect)
+    },
     sleep: async seconds => { await runProcess(processes, ['sleep', String(seconds)]) },
     onRetry: (attempt, run) => processes.onRetry?.({ command: commandLine.slice(0, 3).join(' '), attempt, error: firstLine(run) }),
   })
-  return { run: result, failure: classifyGh(result), attempts }
+  return { run: result, failure: classifyGh(result), attempts, hasTransientAttempt: seen.hasTransientAttempt }
 }
 
 /**
@@ -102,7 +123,7 @@ export async function callGh(processes: ProcessPort, args: string[], effect: GhE
 export function readGhOutput(call: GhCall, fallback = 'exited non-zero'): Result<ProcessOutput> {
   const { run, failure, attempts } = call
   if (failure === null && run.isOk) return succeed(run.value)
-  if (failure !== null && transient.has(failure)) return fail(`GitHub unreachable after ${attempts} attempt${attempts === 1 ? '' : 's'}: ${firstLine(run)}`)
+  if (failure !== null && transient.has(failure)) return fail(`${unreachable} after ${attempts} attempt${attempts === 1 ? '' : 's'}: ${firstLine(run)}`)
   const stderr = run.isOk ? readErrorLine(run.value.stderr) : ''
   const withStderr = (label: string): string => stderr ? `${label}: ${stderr}` : label
   if (failure === 'not-found') return fail(withStderr(notFound))
@@ -114,11 +135,30 @@ export function readGhOutput(call: GhCall, fallback = 'exited non-zero'): Result
 }
 
 /**
- * Tells whether a call failed transiently, so a write it made may or may not have landed: even a request never sent
- * may follow an earlier request of the same gh command that did.
+ * Tells whether a failed call's outcome is unknown: any of its attempts failed transiently, so a write it made may or may not have
+ * landed, even when a later attempt failed for good. Even a request never sent may follow an earlier request of the same gh command
+ * that did.
  * @param call - The call.
  * @returns Whether its outcome is unknown.
  */
 export function isOutcomeUnknown(call: GhCall): boolean {
-  return call.failure !== null && transient.has(call.failure)
+  return call.failure !== null && call.hasTransientAttempt
 }
+
+/**
+ * Reads back a write that failed, after the settle wait.
+ * @param processes - The engine's process runner.
+ * @param read - The caller's read-back.
+ * @returns What the read-back returned.
+ */
+export async function readBackFailedWrite<T>(processes: ProcessPort, read: (processes: ProcessPort) => Promise<T>): Promise<T> {
+  await runProcess(processes, ['sleep', String(settleSeconds)])
+  return read(processes)
+}
+
+/**
+ * Judges a failed write whose two-valued read-back does not show it: one that may still land is unknown, any other refused.
+ * @param failure - gh's failure.
+ * @returns The verdict.
+ */
+export const judgeUnlanded = (failure: FailedWrite): Unlanded => failure.isOutcomeUnknown ? 'unknown' : 'refused'

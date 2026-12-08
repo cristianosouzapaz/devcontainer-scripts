@@ -102,13 +102,14 @@ test('Integrate before the merge into the parent shows the step alone', async ($
   expect(await readStepRow($, '▸')).toBe('▸ Integrate')
 })
 
+// contract: a Verify waiting its turn in the queue makes Verify the current step row, alone, while the Queue row carries the wait
 test('a Verify waiting its turn in the queue keeps its waiting fact while the step row stays alone', async ($, on) => {
   const world = createWorld(on, buildChanged(), { verifyFile, approvedConfig: verifyFile })
   seedVerifyHolder(world)
   const run = $.tool.call({ tool: 'mcp__working-agreement__verify' })
   await world.clock.settle()
-  expect(world.views.at(-1)?.notes).toContainEqual({ key: 'Queue', value: 'Verify waiting: 1 ahead (holder: unknown)', tone: 'text' })
-  expect(await readStepRow($, '▸')).toBe('▸ Code')
+  expect(world.views.at(-1)?.notes).toContainEqual({ kind: 'queue', key: 'Queue', value: 'Verify waiting: 1 ahead (holder: unknown)', severity: 'info' })
+  expect(await readStepRow($, '▸')).toBe('▸ Verify')
   expect(await readFlowStatus($)).toContain('Verify waiting: 1 ahead (holder: unknown)')
   releaseVerifyHolder(world)
   await world.clock.advance(1000)

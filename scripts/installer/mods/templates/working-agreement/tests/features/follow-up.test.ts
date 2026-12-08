@@ -5,7 +5,7 @@ import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, noFlow } from '../support/builders'
 import { declareFlow, readFlowStatus, readPromptContext, runFlowCommand } from '../support/helpers'
 import { buildChildEntry, buildRoundPullRequest, parentCheckout, roundCloseOut, seedChildren, withCommit } from '../support/parallel-worktrees'
-import { createWorld, records } from '../support/world'
+import { commitOid, createWorld, records } from '../support/world'
 import type { Checkout, Options } from '../support/world'
 
 const closing = { number: 5, state: 'OPEN', headRefName: 'feature', isCrossRepository: false, baseRepository: { nameWithOwner: 'owner/repo' } }
@@ -64,7 +64,19 @@ for (const source of [{ ...intoNext, body: 'Mentions #1 only' }, { ...intoNext, 
 for (const extra of [{ isLoggedOut: true }, { failing: 'gh api graphql' }, { closingHasNextPage: true }, { timelineHasNextPage: true }]) {
   test(`an unreadable or partial Follow-up lookup is refused: ${JSON.stringify(extra)}`, async ($, on) => {
     createWorld(on, { branch: 'feature' }, { session: noFlow, closingPrs: { 1: [closing] }, ...extra })
-    expect((await runFlowCommand($, 'follow-up #1')).text).toContain('GitHub unreachable — retry')
+    expect((await runFlowCommand($, 'follow-up #1')).text).toContain('Cannot read ')
+  })
+}
+
+for (const [name, answer, isTransient] of [
+  ['a permanent failure', { exitCode: 1, stderr: 'HTTP 403: Resource not accessible by integration' }, false],
+  ['a transient failure', { exitCode: 1, stderr: 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout' }, true],
+] as const) {
+  test(`a Follow-up closing-PR read that meets ${name} names it, and offers another declaration only when transient`, async ($, on) => {
+    createWorld(on, { branch: 'feature' }, { session: noFlow, closingPrs: { 1: [closing] }, gh: args => args.join(' ').includes('closedByPullRequestsReferences') ? answer : undefined })
+    const text = (await runFlowCommand($, 'follow-up #1')).text
+    expect(text).toContain(`Cannot read the pull requests that close #1: ${isTransient ? 'GitHub unreachable after 3 attempts: ' : ''}${answer.stderr}`)
+    expect(text?.includes('declare again')).toBe(isTransient)
   })
 }
 
@@ -246,12 +258,12 @@ test('an unreadable session mirror refuses the Follow-up instead of dropping the
   const world = createWorld(on, { branch: 'feature', ahead: 2 }, { session: noFlow, closingPrs: { 1: [closing] } })
   await world.ready
   world.files.set(`${records}/s/broken.json`, '{')
-  expect((await runFlowCommand($, 'follow-up #1')).text).toContain('Cannot read the units of feature: unreadable session mirror broken.json — retry.')
+  expect((await runFlowCommand($, 'follow-up #1')).text).toContain(`the session mirror ${records}/s/broken.json is unreadable: not JSON`)
 })
 
 test('a concluded unit the sweep kept never counts as another unit on the branch', async ($, on) => {
   // why: An unreadable PR list of another branch keeps every record in the sweep, so only the entry judgement sees the conclusion.
-  const options: Options = { session: noFlow, closingPrs: { 362: [closingFrom('par', 'MERGED')] }, prs: [buildParentPullRequest({ number: 363, headRefOid: 'ma' })],
+  const options: Options = { session: noFlow, closingPrs: { 362: [closingFrom('par', 'MERGED')] }, prs: [buildParentPullRequest({ number: 363, headRefOid: commitOid('ma') })],
     failing: 'gh api graphql -F owner={owner} -F name={repo} -f head=other ' }
   const world = createWorld(on, parentCheckout({ par: 'ma' }), options)
   await world.ready
@@ -274,5 +286,46 @@ test("an unreadable slice of the declared unit refuses the Follow-up instead of 
   createWorld(on, { branch: 'feature', ahead: 2 }, options)
   await declareFlow($, 'small-feature', [1])
   options.failing = 'git worktree list --porcelain'
-  expect((await runFlowCommand($, 'follow-up #1')).text).toContain('Cannot read the units of feature: unit slice unreadable — retry.')
+  expect((await runFlowCommand($, 'follow-up #1')).text).toContain("Cannot read the unit's slice: the worktree list is unreadable: ")
+})
+
+// contract: a Follow-up on a branch whose integrated child's count read exits 128 is refused, never accepted as a branch with no integrated child
+test("a Follow-up on an integration branch whose child's count read exits 128 is refused, naming the read", async ($, on) => {
+  const world = createWorld(on, parentCheckout({ par: 'ma' }), { session: noFlow, closingPrs: { 1: [closingFrom('par')] },
+    failRun: argv => argv.slice(2).join(' ') === 'rev-list --count p1..a2' ? { exitCode: 128, stderr: 'fatal: lock held' } : undefined })
+  await world.ready
+  await seedChildren(world, [buildChildEntry('a', 2)])
+  const reply = (await runFlowCommand($, 'follow-up #1')).text ?? ''
+  expect(reply).not.toContain('Flow declared')
+  expect(reply).toContain('the commit count of p1..a2 is unreadable: fatal: lock held')
+  expect(world.sessions.get('sid')?.units).toEqual([])
+})
+
+// contract: a second Follow-up on a child's branch whose branch ref read exits 128 is refused naming that read, HEAD's, and the live unit stays as it was
+test("a second Follow-up on a child's branch whose tip read exits 128 is refused, keeping the live unit", async ($, on) => {
+  const fault = { isArmed: false }
+  const checkout = childCheckout()
+  const world = createWorld(on, checkout, { session: noFlow, closingPrs: { 362: [closingFrom('par')], 364: [] },
+    failRun: argv => fault.isArmed && argv.slice(2).join(' ') === 'for-each-ref --format=%(refname) %(objectname) %(symref) refs/heads/b' ? { exitCode: 128, stderr: 'fatal: lock held' } : undefined })
+  await world.ready
+  await seedChildren(world, exampleUnits())
+  expect((await runFlowCommand($, 'follow-up #364')).text).toContain('base from par (branch reflog)')
+  checkout.graph = withCommit(checkout.graph!, 'b2x', ['b1'], 'b')
+  const units = JSON.stringify(world.sessions.get('sid')?.units)
+  fault.isArmed = true
+  const reply = (await runFlowCommand($, 'follow-up #362')).text ?? ''
+  expect(reply).not.toContain('Flow declared')
+  expect(reply).toContain('Cannot read HEAD: fatal: lock held; check git for-each-ref --format=%(refname) %(objectname) %(symref) refs/heads/b')
+  expect(JSON.stringify(world.sessions.get('sid')?.units)).toBe(units)
+})
+
+// contract: a Follow-up whose branch holds another child unit whose own count read exits 128 is refused naming that read, never dropping the unit as concluded
+test("a Follow-up on a branch whose other child unit's count read exits 128 is refused naming that read", async ($, on) => {
+  const world = createWorld(on, childCheckout(), { session: noFlow, closingPrs: { 362: [closingFrom('par')], 364: [] },
+    failRun: argv => argv.slice(2).join(' ') === 'rev-list --count b1..b1' ? { exitCode: 128, stderr: 'fatal: lock held' } : undefined })
+  await world.ready
+  await seedChildren(world, [...exampleUnits(), buildChildEntry('b', 364, { base: 'b1' })])
+  const reply = (await runFlowCommand($, 'follow-up #362')).text ?? ''
+  expect(reply).not.toContain('Flow declared')
+  expect(reply).toContain('the commit count of b1..b1 is unreadable: fatal: lock held')
 })

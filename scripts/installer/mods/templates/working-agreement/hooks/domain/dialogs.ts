@@ -2,13 +2,24 @@
 export type DialogKey = 'Escape'
 
 /**
- * One dialog Claude Code can stop an unattended session on: its id, the name a report gives it, the screen rows that identify it under
- * the renderer spawn sets, and the key that clears it without a side effect, or null where every key has one.
+ * One dialog Claude Code can stop an unattended session on: its id, the name a report gives it, whether the screen's rows, their box
+ * borders stripped, show it under the renderer spawn sets, and the key that clears it without a side effect, or null where every key has one.
  */
-export interface DialogEntry { id: string; name: string; rows: readonly RegExp[]; key: DialogKey | null }
+export interface DialogEntry { id: string; name: string; isShown: (texts: readonly string[]) => boolean; key: DialogKey | null }
 
 /** What a unit's visible screen shows: a catalogued dialog, a selection dialog the catalogue does not know, or no dialog. */
 export type Identification = { kind: 'known'; entry: DialogEntry } | { kind: 'unknown'; excerpt: string } | { kind: 'none' }
+
+/** A selection dialog's highlighted option, as every Claude Code modal draws it. */
+const cursorRow = /^❯\s*\d+\.\s+\S/
+/** Box-drawing borders and padding around a row's text. */
+const borders = /^[\s│┃╭╮╰╯─━]+|[\s│┃╭╮╰╯─━]+$/g
+/** The most screen rows an unknown dialog's excerpt carries, enough for a dialog and short enough for a message. */
+const excerptRows = 40
+/** How many of the screen's bottom non-blank rows the permission prompt is drawn within. */
+const promptRows = 12
+/** How many rows a permission prompt's title wraps onto at most, on the narrowest pane spawn opens. */
+const titleRows = 2
 
 /**
  * The dialogs no setting prevents. A row pattern is matched against a whole screen row, its box border stripped, so a dialog's text quoted
@@ -17,23 +28,18 @@ export type Identification = { kind: 'known'; entry: DialogEntry } | { kind: 'un
  */
 export const dialogCatalogue: readonly DialogEntry[] = [
   // why: its Esc is the Stay choice, the only one that neither exits nor moves the session out of its pane.
-  { id: 'exit-background-work', name: 'the exit-with-background-work dialog', rows: [/^Background work is running$/, optionRow('Stay')], key: 'Escape' },
+  { id: 'exit-background-work', name: 'the exit-with-background-work dialog', isShown: showsRows([/^Background work is running$/, optionRow('Stay')]), key: 'Escape' },
   // why: its Esc exits Claude Code, and every option either exits or drops the settings the unit was started with.
-  { id: 'settings-error', name: 'the Settings Error dialog', rows: [/^Settings Error$/, optionRow('Exit and fix manually')], key: null },
+  { id: 'settings-error', name: 'the Settings Error dialog', isShown: showsRows([/^Settings Error$/, optionRow('Exit and fix manually')]), key: null },
   // why: its Esc is "Not now", which snoozes the offer for every session of the user for a week.
-  { id: 'auto-mode-setup', name: 'the auto-mode setup dialog', rows: [/^Teach auto mode about your environment\?$/], key: null },
+  { id: 'auto-mode-setup', name: 'the auto-mode setup dialog', isShown: showsRows([/^Teach auto mode about your environment\?$/]), key: null },
   // why: what its Esc does was not read from Claude Code, so the choice is the user's.
-  { id: 'usage-limit', name: 'the usage-limit dialog', rows: [optionRow('Stop and wait for limit to reset')], key: null },
+  { id: 'usage-limit', name: 'the usage-limit dialog', isShown: showsRows([optionRow('Stop and wait for limit to reset')]), key: null },
   // why: what its Esc does was not read from Claude Code, and its yes changes the user's default effort.
-  { id: 'effort-nudge', name: 'the default-effort dialog', rows: [/^Switch your default effort to .+\?$/], key: null },
+  { id: 'effort-nudge', name: 'the default-effort dialog', isShown: showsRows([/^Switch your default effort to .+\?$/]), key: null },
+  // why: the unit's own permission notice already told its coordinator, and only someone at the pane may answer what the agent asked to run.
+  { id: 'permission-prompt', name: 'the permission prompt', isShown: showsPermissionPrompt, key: null },
 ]
-
-/** A selection dialog's highlighted option, as every Claude Code modal draws it. */
-const cursorRow = /^❯\s*\d+\.\s+\S/
-/** Box-drawing borders and padding around a row's text. */
-const borders = /^[\s│┃╭╮╰╯─━]+|[\s│┃╭╮╰╯─━]+$/g
-/** The most screen rows an unknown dialog's excerpt carries, enough for a dialog and short enough for a message. */
-const excerptRows = 40
 
 /**
  * Builds the pattern of one option row, highlighted or not.
@@ -42,6 +48,34 @@ const excerptRows = 40
  */
 function optionRow(label: string): RegExp {
   return new RegExp(`^(?:❯\\s*)?\\d+\\.\\s+${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
+}
+
+/**
+ * Builds the test of a dialog identified by rows of its own: every pattern matches some row.
+ * @param rows - The row patterns.
+ * @returns The test.
+ */
+function showsRows(rows: readonly RegExp[]): (texts: readonly string[]) => boolean {
+  return texts => rows.every(pattern => texts.some(text => pattern.test(text)))
+}
+
+/**
+ * Tells whether the active dialog is Claude Code's permission prompt, read upward from the screen's bottom so a prompt quoted in the
+ * scrollback, or another dialog's own footer or cursor, never identifies it: the last row is its `Esc to cancel` footer; above it only
+ * option rows, scroll hints and blank rows lead to the first highlighted row, which is `❯ 1. Yes`; directly above that is its title, one
+ * row starting `Do you want to `, or that row wrapped onto the next ones down to one ending `?`; and all of it lies in the bottom rows.
+ * @param texts - The screen's rows, their borders stripped.
+ * @returns Whether it is shown.
+ */
+function showsPermissionPrompt(texts: readonly string[]): boolean {
+  const rows = texts.filter(text => text.trim()).slice(-promptRows).reverse()
+  if (!rows[0]?.startsWith('Esc to cancel')) return false
+  const cursor = rows.findIndex(text => text.startsWith('❯'))
+  const between = rows.slice(1, cursor)
+  if (cursor < 0 || !/^❯\s*1\.\s+Yes$/.test(rows[cursor] ?? '') || !between.every(text => /^\d+\.\s+\S|^[↑↓] \d+ more lines?$/.test(text))) return false
+  const title = rows.slice(cursor + 1, cursor + 1 + titleRows)
+  const first = title.findIndex(text => text.startsWith('Do you want to '))
+  return first === 0 ? true : first > 0 && !!title[0]?.endsWith('?')
 }
 
 /**
@@ -63,7 +97,7 @@ export function cutFlowPane(screen: string): string[] {
 }
 
 /**
- * Identifies the dialog a unit's visible screen shows: the first catalogue entry whose every row pattern matches some row, else an unknown
+ * Identifies the dialog a unit's visible screen shows: the first catalogue entry it shows, else an unknown
  * selection dialog when a row shows the highlighted numbered option every modal draws.
  * @param screen - The visible screen.
  * @returns The identification.
@@ -71,7 +105,7 @@ export function cutFlowPane(screen: string): string[] {
 export function identifyDialog(screen: string): Identification {
   const rows = cutFlowPane(screen)
   const texts = rows.map(row => row.replace(borders, ''))
-  const entry = dialogCatalogue.find(each => each.rows.every(pattern => texts.some(text => pattern.test(text))))
+  const entry = dialogCatalogue.find(each => each.isShown(texts))
   if (entry) return { kind: 'known', entry }
   if (!texts.some(text => cursorRow.test(text))) return { kind: 'none' }
   return { kind: 'unknown', excerpt: rows.filter(row => row.trim()).slice(-excerptRows).join('\n') }

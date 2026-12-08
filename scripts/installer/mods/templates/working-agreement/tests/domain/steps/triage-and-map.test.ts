@@ -1,5 +1,6 @@
 import { expect } from 'claude-code/testing'
 
+import { subIssuesOfOne } from '../../support/hierarchy'
 import { test } from '../../support/kit'
 import { noFlow } from '../../support/builders'
 import { declareFlow, readCurrentStep, readFlowStatus } from '../../support/helpers'
@@ -56,7 +57,7 @@ test('Map with open wayfinder sub-issues shows the step alone', async ($, on) =>
 })
 
 test('a sub-issue read failure leaves Map current with its error', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, { session: noFlow, issueLabels: { 1: ['wayfinder:map'] }, failing: 'gh api repos/' })
+  createWorld(on, { branch: 'feat' }, { session: noFlow, issueLabels: { 1: ['wayfinder:map'] }, failing: subIssuesOfOne })
   await declareFlow($, 'large-feature', [1])
   expect(await readFlowStatus($)).toContain('▸ Map · gh could not run:')
   expect(await readFlowStatus($)).toContain('wayfinder:map')
