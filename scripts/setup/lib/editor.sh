@@ -167,7 +167,7 @@ editor_select() {
 }
 
 # editor_run <id> <extra_args_field> <arg...>: runs the editor CLI of a live connection with the arguments
-# Returns: 3 when the id is unknown or no live editor is found, 4 when the CLI fails
+# Returns: 3 when the id is unknown or no live editor is found, 4 when the CLI exits non-zero
 # Notes: an empty id falls back to DEVCONTAINER_EDITOR, then to every known editor. extra_args_field
 #   names a manifest field whose value goes before the arguments (such as openUrlArgument), or is empty.
 editor_run() {
@@ -185,7 +185,7 @@ editor_run() {
 		mapfile -t extra < <(editor_field "$id" "$field")
 	fi
 	if ! env "$(editor_field "$id" socketVariable)=$sock" "$cli" "${extra[@]}" "$@"; then
-		log_error "The editor rejected the call: $cli $*"
+		log_error "The editor CLI exited non-zero (for an open, VS Code's CLI does that only when it cannot reach the editor's server): $cli $*"
 		return 4
 	fi
 }

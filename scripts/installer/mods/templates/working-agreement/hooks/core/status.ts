@@ -4,31 +4,27 @@ import { readJson } from '../lib/json'
 import { isRecord } from '../lib/guards'
 import { bestEffort } from './best-effort'
 import { readProcessState } from './process-state'
-import type { ErrorWindow } from './session-memory'
+import type { ErrorWindow } from './record-io'
 import { describeViolation } from '../domain/violations'
 import { describeReadFailure } from '../domain/read-direction'
 import type { EnginePort } from './engine-port'
 import { readGithubFailure, readGithubStatus } from './github-sync'
 import { describeProcessRows, reread } from './pane-view'
 import { locatePosition } from './position'
-import { readGit, readRepositoryRoot } from './repository'
+import { readGit, readRepositoryRoot } from './repository-pure'
 import { readSession } from './session-records'
 import { describeRepositoryRow, readCommonDir, unitLogPath } from './record-paths'
 import { readUnrecordedRunDisplay, sessionMemory } from './session-memory'
-import { describeLevel, readSpawnOrigin } from './unit-level'
-import { matchRead } from '../lib/read'
 import type { ReadFailure } from '../lib/read'
 import { composeApprovalCommand } from './verify'
-import { configPath, isVerifyApproved, readRepositoryConfig, readSliceConfig, selectVerify } from './verify-config'
+import { configPath, isVerifyApproved, readSliceConfig, selectVerify } from './verify-config'
+import { readRepositoryConfig } from './config-reader'
 import { readBranchProtection, readBranchRulesets } from '../lib/github'
 import { locateWorktreeRoot } from '../lib/git'
 import { describeBaseMismatch, readCandidates, selectBasePullRequest } from './unit-github'
 import { readDismissals } from './violation-store'
 import { fail } from '../lib/result'
 import { describeGuardChecks } from './check-retry'
-import { listOwedNotices } from './mail-retry'
-import { listStuckDones } from './owed-done'
-import { AddressReadError } from './mailbox'
 import { keyedLine, rowLine } from '../ui/status-text'
 import { handoffNotes } from '../ui/view-model'
 import type { KeyLabel } from '../ui/theme'
@@ -71,6 +67,15 @@ function issueState(info: IssueInfo | undefined): string {
 }
 
 /**
+ * Words the Guards row: the hooks modules ahead of the mod, whose verdict overrides its guards.
+ * @returns The row.
+ */
+function describeModuleOrder(): string {
+  const ahead = sessionMemory.modulesAhead
+  return keyedLine('Guards', ahead === null ? 'module order unknown after a plugin refresh' : ahead.length ? `overridden by ${ahead.join(', ')}, hooks modules ahead` : 'outermost hooks module')
+}
+
+/**
  * Names the branch the session unit's PR merges into.
  * @param port - The engine calls.
  * @param defaultBranch - The default branch, which applies without a single selected PR.
@@ -101,16 +106,13 @@ async function renderWithoutRecords(port: EnginePort, failure: ReadFailure): Pro
   await readProcessState(port)
   const errors = [formatErrorWindow('Records', 'record write', sessionMemory.recordError), formatErrorWindow('Log', 'log append', sessionMemory.logError),
     ...describeProcessRows().map(rowLine)].filter((value): value is string => value !== null)
-  const ahead = sessionMemory.modulesAhead
   return [[rowLine(toFlowRow({ kind: 'repository', value: describeRepositoryRow(failure) })), ...runs],
     violations.map(record => {
       const kind = record.kind === 'unchecked' ? 'unchecked' as const : 'violation' as const
       return `${keyedLine(rowKinds[kind].key, `${describeViolation(record)} · ${time(record.end)} · ${record.toolUseIds.join(', ')}${kind === 'unchecked' ? '' : ' · open'}`)}\n${' '.repeat(keyWidth)}${formatAction(rowKinds[kind].action)}`
     }),
     errors,
-    [keyedLine('Guards', ahead === null ? 'module order unknown after a plugin refresh · coordinator and delegation refused until the session restarts'
-      : ahead.length ? `overridden by ${ahead.join(', ')}, hooks modules ahead · coordinator and delegation refused` : 'outermost hooks module'),
-    keyedLine('Checks', describeGuardChecks())]].filter(group => group.length).map(group => group.join('\n')).join('\n\n')
+    [describeModuleOrder(), keyedLine('Checks', describeGuardChecks())]].filter(group => group.length).map(group => group.join('\n')).join('\n\n')
 }
 
 /**
@@ -160,10 +162,6 @@ export async function renderFlowStatus(port: EnginePort): Promise<string> {
     else if (root.value) rows.push(keyedLine('Worktree', root.value))
     if (candidate) rows.push(keyedLine('PR', candidate.url))
     if (position.verify.run) rows.push(keyedLine('Run', position.verify.run))
-    // read site: status.renderFlowStatus
-    const spawned = matchRead(await readSpawnOrigin(statusPort, session.issues), { found: start => `in ${start.mode} mode, ${describeLevel(start.level)}`,
-      absent: () => null, unreadable: failure => `unreadable (${failure.check})` })
-    if (spawned) rows.push(keyedLine('Spawned', spawned))
     rows.push(keyedLine('Log', await unitLogPath(statusPort, session.unit)))
     const checks = slice ? sessionMemory.checks.get(slice.end)?.result : undefined
     if (slice && checks?.isOk && checks.value.length) rows.push(keyedLine('CI', `${short(slice.end)} · ${checks.value.map(check => `${check.name}: ${check.state}`).join(' · ')}`))
@@ -207,20 +205,15 @@ export async function renderFlowStatus(port: EnginePort): Promise<string> {
   // why: the process state is read so a fault of its read reaches the rows below.
   await readProcessState(port)
   const paneRows = [...describeProcessRows(), ...handoffNotes(session)].map(rowLine).filter(line => !printed.has(line))
-  // why: an address read that failed raised the Mail fault shown below, so the owed dones are left out; any other failure stays one.
-  const stuck = await listStuckDones(port).catch((error: unknown) => { if (error instanceof AddressReadError) return []; throw error })
   const errors = [formatErrorWindow('herdr', 'report-metadata', sessionMemory.herdrError),
-    formatErrorWindow('herdr', 'worktree create', sessionMemory.worktreeError),
     formatErrorWindow('Records', 'record write', sessionMemory.recordError),
-    formatErrorWindow('Log', 'log append', sessionMemory.logError), ...stuck.map(line => keyedLine('Records', line)), ...(await listOwedNotices(port)).map(line => keyedLine('Inbox', line)), ...paneRows]
+    formatErrorWindow('Log', 'log append', sessionMemory.logError), ...paneRows]
     .filter((value): value is string => value !== null)
   if (errors.length) groups.push(errors)
   // why: A missing or unreadable manifest shows the version unknown, the safe direction for a display-only record; bestEffort logs a failure.
   const manifest = await bestEffort(port, 'manifest read', async () => readJson(port.files, `${await port.readPluginRoot()}/.claude-plugin/plugin.json`), undefined)
-  const ahead = sessionMemory.modulesAhead
   groups.push([keyedLine('Mod', isRecord(manifest) && typeof manifest.version === 'string' ? manifest.version : 'unknown'),
-    keyedLine('Guards', ahead === null ? 'module order unknown after a plugin refresh · coordinator and delegation refused until the session restarts'
-      : ahead.length ? `overridden by ${ahead.join(', ')}, hooks modules ahead · coordinator and delegation refused` : 'outermost hooks module'),
+    describeModuleOrder(),
     keyedLine('Checks', describeGuardChecks()), keyedLine('Retries', `${sessionMemory.githubRetries} GitHub call${sessionMemory.githubRetries === 1 ? '' : 's'} retried`)])
   return groups.map(group => group.join('\n')).join('\n\n')
 }

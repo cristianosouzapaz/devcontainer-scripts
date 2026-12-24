@@ -1,11 +1,14 @@
 import { expect } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
-import { readModulesAhead, refuseModulesAhead } from '../../hooks/domain/coordinator'
-import { buildWriteCall, coordinator, noFlow } from '../support/builders'
-import { readFlowStatus, runFlowCommand } from '../support/helpers'
+import { sessionMemory } from '../../hooks/core/session-memory'
+import { readModulesAhead } from '../../hooks/domain/modules-ahead'
+import { handleFlowCommand } from '../../hooks/handlers/flow-command'
+import { renewModuleState } from '../../hooks/lib/module-state'
+import { noFlow } from '../support/builders'
+import { readFlowStatus, readStatusRow } from '../support/helpers'
 import { test } from '../support/kit'
-import { createWorld, root } from '../support/world'
+import { createTestPort, createWorld, root } from '../support/world'
 import { rowKinds } from '../../hooks/domain/rows'
 
 
@@ -18,17 +21,12 @@ const outerGuard: Plugin = {
   },
 }
 
-test('an outer module\'s allow overrides the mod\'s deny, which is why the mod refuses to coordinate under one', { plugins: [outerGuard] }, async ($, on) => {
-  createWorld(on, { branch: 'feat' }, { session: coordinator })
-  on('tool.check', () => ({ decision: 'ask' }))
-  expect((await $.tool.check(buildWriteCall('src/a.ts') as never)).decision).toBe('allow')
-})
-
-test('/flow coordinate and /flow delegate refuse to start under a module ahead, and /flow status names it', { plugins: [outerGuard] }, async ($, on) => {
+// contract: with another plugin's hooks module ahead of the mod, /flow status names it as overriding the guards, and names no coordinator and no delegation
+test('/flow status names a module ahead of the mod as overriding its guards, and no coordinator or delegation', { plugins: [outerGuard] }, async ($, on) => {
   createWorld(on, { branch: 'feat' }, { session: noFlow })
-  expect((await runFlowCommand($, 'coordinate')).text).toContain('Refused: outer-guard is a hooks module ahead of the working-agreement mod')
-  expect((await runFlowCommand($, 'delegate #3')).text).toContain('Refused: outer-guard')
-  expect(await readFlowStatus($)).toContain('overridden by outer-guard, hooks modules ahead · coordinator and delegation refused')
+  const status = await readFlowStatus($)
+  expect(readStatusRow(status, 'Guards')).toBe('Guards      overridden by outer-guard, hooks modules ahead')
+  expect(status).not.toMatch(/coordinat|delegat/i)
 })
 
 test('a session under a module ahead opens the pane at start with a short Guards note', { plugins: [outerGuard] }, async ($, on) => {
@@ -38,17 +36,30 @@ test('a session under a module ahead opens the pane at start with a short Guards
   expect(world.opened.length).toBeGreaterThan(0)
 })
 
+// contract: with no hooks module ahead of the mod, /flow status calls it the outermost hooks module and the pane carries no Guards note
 test('/flow status shows the mod as the outermost module when none is ahead, and the pane carries no Guards note', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
   expect(world.views.at(-1)?.notes.some(note => note.key === 'Guards') ?? false).toBe(false)
   expect(await readFlowStatus($)).toContain('outermost hooks module')
-  expect((await runFlowCommand($, 'coordinate')).text).toContain('Coordinator')
 })
 
-test('a refresh that omits the mod leaves the module order unknown, and coordinating then asks for a restart', () => {
+// contract: /flow status says only that the module order is unknown once a plugin refresh left it so
+test('/flow status says the module order is unknown after a plugin refresh that omitted the mod', async (_$, on) => {
+  // why: the handler is called directly, since a command run through the engine reads the plugin's own copy of this memory.
+  renewModuleState()
+  const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
+  await world.ready
+  sessionMemory.modulesAhead = null
+  const { text } = await handleFlowCommand(createTestPort(world), { args: 'status', origin: { kind: 'composer' } } as never)
+  expect(readStatusRow(text, 'Guards')).toBe('Guards      module order unknown after a plugin refresh')
+})
+
+// contract: the modules ahead are those the engine nests outside the mod, kept through the mod's own reload, unknown after a refresh that omits the mod, and never the delegation layer
+test('a refresh that omits the mod leaves the module order unknown, and the delegation layer never counts as ahead', () => {
   expect(readModulesAhead(['outer', 'working-agreement', 'inner'], [])).toEqual(['outer'])
   expect(readModulesAhead(['working-agreement'], ['outer'])).toEqual(['outer'])
   expect(readModulesAhead(['other'], [])).toBeNull()
-  expect(refuseModulesAhead(null)).toContain('Restart the session')
+  expect(readModulesAhead(['working-agreement-delegation', 'outer', 'working-agreement'], [])).toEqual(['outer'])
+  expect(readModulesAhead(['working-agreement-delegation', 'working-agreement'], [])).toEqual([])
 })

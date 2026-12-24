@@ -9,8 +9,9 @@ import type { Result } from '../lib/result'
 import { judgeReachableFromParent, knownEnd, readChildEnd } from './child-end'
 import type { ChildEnd } from './child-end'
 import type { EnginePort } from './engine-port'
-import { isInsideHerdr, spawnGuide } from './herdr-worktrees'
+import { composeMergeCommand, describeUnlocated, quoteArgument } from './integration-pure'
 import { readBaseBranchUnits } from './branch-units'
+import { readLanding } from './decision-branch'
 import { examineCandidates, filterByComparison, isContaining, isDescending, readCandidates, readConclusion, readIssueState } from './unit-github'
 import { readUnitSlice } from './unit-slice'
 
@@ -19,9 +20,6 @@ import { readUnitSlice } from './unit-slice'
  * end, a merged one whose head contains it, or, with neither, the latest merged one cut after the child whose head lacks it.
  */
 interface ParentPullRequest { state: 'open' | 'delivered' | 'stranded'; pullRequest: number }
-
-/** One child of a hand-over: its branch, and the commit to merge when the caller bound one, which the merge's message then names by its branch. */
-export interface MergeEntry { branch: string; sha?: string }
 
 /** Holds a parent with no PR into the default branch that bears on the child. */
 interface NoParentPullRequest { state: 'none' }
@@ -95,24 +93,13 @@ export async function guideMerge(port: EnginePort, integration: ChildIntegration
  * records it as the start point; from the parent's worktree a relative path lands beside it, and no path is ever assumed.
  * @param port - The engine calls.
  * @param parent - The parent branch.
- * @returns Inside herdr, the spawn guidance, the child's issue blocked by the parent's; otherwise a `git -C` worktree add in the parent's worktree,
+ * @returns A `git -C` worktree add in the parent's worktree,
  * a branch cut when no worktree holds the parent, or no command when the worktree list cannot be read.
  */
 export async function composeCutCommand(port: EnginePort, parent: string): Promise<string> {
-  if (await isInsideHerdr(port)) return `${spawnGuide}, its branch cut from ${quoteArgument(parent)} when its issue is blocked by this unit's issue`
   const root = await locateWorktreeRoot(port.processes, parent)
   if (!root.isOk) return describeUnlocated(parent, root.error)
   return root.value ? `git -C ${quoteArgument(root.value)} worktree add -b <child-branch> <path> ${quoteArgument(parent)}` : `git branch <child-branch> ${quoteArgument(parent)}`
-}
-
-/**
- * Words the refusal to compose a command for a parent whose worktree cannot be located, since a fallback would assume it is checked out nowhere.
- * @param parent - The parent branch.
- * @param error - Why the worktree list cannot be read.
- * @returns The refusal.
- */
-function describeUnlocated(parent: string, error: string): string {
-  return `no command: the worktree list cannot be read (${error}), so whether a worktree holds ${quoteArgument(parent)} is unknown; check git worktree list --porcelain`
 }
 
 /**
@@ -132,6 +119,8 @@ export async function readBranchChildren(port: EnginePort, branch: string, git: 
   const branches = units.value.length ? await readLocalBranches(port.processes) : null
   for (const entry of units.value) {
     const slice = await readUnitSlice(port, entry.identity, entry, git)
+    // why: a landed decision branch holds its issue for nothing, so it is no child, also once deleted, judged at its observed end.
+    if (await isLandedChild(port, entry, slice, branches)) continue
     const judged = await judgeChild(port, entry.identity, entry, branch, git, slice, options.isLocal, options.isForced, branches)
     const child = await describeChild(port, entry, judged, options)
     if (!child.isOk) return child
@@ -139,6 +128,21 @@ export async function readBranchChildren(port: EnginePort, branch: string, git: 
     if (options.isUntilIntegrated && isIntegrationBranch(children)) break
   }
   return succeed(children)
+}
+
+/**
+ * Tells whether a child is a landed decision branch, judged at its tip or, once deleted, at its observed end; a read that fails leaves it a child.
+ * @param port - The engine calls.
+ * @param entry - The child's merged evidence.
+ * @param slice - The child's slice read.
+ * @param branches - The local branches.
+ * @returns Whether it is landed.
+ */
+async function isLandedChild(port: EnginePort, entry: UnitEntry, slice: SliceRead, branches: Set<string> | null): Promise<boolean> {
+  const end = await readChildEnd(port, entry.identity, entry, slice, branches)
+  const tip = end.isOk ? knownEnd(end.value) : undefined
+  const landing = tip ? await readLanding(port, entry.identity, tip) : null
+  return !!landing?.isOk && !!landing.value
 }
 
 /**
@@ -231,40 +235,4 @@ async function readParentDelivery(port: EnginePort, base: string | undefined, en
     if (found.value[0]) return succeed({ state, pullRequest: found.value[0].number })
   }
   return succeed({ state: 'none' })
-}
-
-/**
- * Writes the user's merge of the children into their parent, one merge per child in the order given, in the worktree that holds the parent; no path is ever assumed.
- * @param port - The engine calls.
- * @param parent - The parent branch.
- * @param children - The children, merged in this order: a bound commit is merged as itself, under the message its branch's merge would carry,
- * so the command merges that commit whatever the branch points to when the user runs it.
- * @returns `git -C` merges in the parent's worktree, one switch to the parent followed by the merges when no worktree holds it, or no
- * command when the worktree list cannot be read.
- */
-export async function composeMergeCommand(port: EnginePort, parent: string, children: MergeEntry[]): Promise<string> {
-  const located = await locateWorktreeRoot(port.processes, parent)
-  if (!located.isOk) return describeUnlocated(parent, located.error)
-  const root = located.value
-  const merges = children.map(({ branch, sha }) => `${root ? `git -C ${quoteArgument(root)}` : 'git'} merge --no-ff `
-    + (sha ? `-m ${quoteMessage(`Merge branch '${branch}' into ${parent}`)} ${quoteArgument(sha)}` : quoteArgument(branch)))
-  return [...root ? [] : [`git switch ${quoteArgument(parent)}`], ...merges].join(' && ')
-}
-
-/**
- * Quotes a merge message in double quotes, which keep its single-quoted branch name readable, unless it holds a character they would expand.
- * @param message - The message.
- * @returns The quoted message.
- */
-function quoteMessage(message: string): string {
-  return /["$`\\!]/.test(message) ? `'${message.replace(/'/g, `'\\''`)}'` : `"${message}"`
-}
-
-/**
- * Quotes a shell argument only when it holds a character the shell would interpret.
- * @param value - The argument.
- * @returns The argument, single-quoted when needed.
- */
-export function quoteArgument(value: string): string {
-  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
 }

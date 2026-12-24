@@ -1,6 +1,6 @@
 import type { EnginePort } from './engine-port'
 import { readVerifyConfig } from './verify-config'
-import type { ConfigResult } from './verify-config'
+import type { ConfigResult } from './config-reader'
 
 /** A content tree one call captured for a worktree. */
 export interface TreeSnapshot { root: string; tree: string }

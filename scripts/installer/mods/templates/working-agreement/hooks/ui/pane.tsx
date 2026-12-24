@@ -38,7 +38,13 @@ interface PaneLayout {
 export function renderFlowPane(elements: PaneElements, view: FlowView | null, run: RunView | null, layout: PaneLayout, actions: PaneActions): RenderElement {
   const { Box, Text, Button } = elements
   const fill = { width: layout.columns, minHeight: layout.rows, paddingX: panePadding.x, paddingTop: panePadding.top }
-  if (!view) return <Box {...fill}><Text color="inactive">No flow declared.</Text></Box>
+  if (!view) {
+    return <Box flexDirection="column" gap={sectionGap} {...fill}>
+      <Text color="inactive">No flow declared.</Text>
+      {drawFooter(elements, { footer: null, hasProgress: true, openRunLog: actions.openRunLog, openProgress: actions.openProgress, columns: layout.columns,
+        startHandoff: actions.startHandoff, startNewSession: actions.startNewSession })}
+    </Box>
+  }
   const labelRows = layoutLabelRows(view.labels, measureLabelWidth(layout.columns))
   const notes = [...view.notes, ...view.violations ?? []]
   const sections = [

@@ -3,7 +3,7 @@ import { expect } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { withDecodeCache, traceObservation } from '../../hooks/core/progress-cache'
 import { refreshProgress } from '../../hooks/core/progress-publish'
-import { createReadPort } from '../../hooks/core/read-port'
+import { createSharingPort } from '../../hooks/core/sharing-port'
 import { renewModuleState } from '../../hooks/lib/module-state'
 import type { Read } from '../../hooks/lib/read'
 import { layoutProgress } from '../../hooks/ui/progress-layout'
@@ -13,7 +13,7 @@ import { seedUnit } from '../support/parallel-worktrees'
 import { progressCases } from '../support/progress-fixtures'
 import type { ProgressCase } from '../support/progress-fixtures'
 import { buildCheckout, buildGithub, createProgressWorld, observeIn, projectModel } from '../support/progress-world'
-import { createTestPort, createWorld, markSpawned, records } from '../support/world'
+import { createTestPort, createWorld, declarationFile, records } from '../support/world'
 import type { Checkout, Options, World } from '../support/world'
 
 /** The boundary reads an observation made, by key, while the probe was on. */
@@ -239,7 +239,7 @@ test('an unchanged record is not decoded again, a changed one is', async (_$, on
   const decode = async (): Promise<Read<number>> => { decodes.count += 1; return { kind: 'found', value: 1 } }
   const read = async (): Promise<void> => {
     const trace = traceObservation(createTestPort(world), records)
-    await withDecodeCache(createReadPort(trace.port, false, { records }), trace).readDecoded?.(path, 'mirror', decode)
+    await withDecodeCache(createSharingPort(trace.port, records), trace).readDecoded?.(path, 'mirror', decode)
   }
   await read()
   await read()
@@ -268,10 +268,12 @@ test('any one change, or the backstop, runs the git phase', async (_$, on) => {
     tip: async example => { moveTip(example.checkout) },
     github: async example => { example.github.isChanged = true },
     record: async example => {
-      // why: the spawn record of an issue with no unit is read by its exact path, absent, so only its directory's listing can show it appear.
-      const path = `${records}/spawn/810.json`
-      if (!example.reads.includes(path)) throw new Error(`the observation never read ${path}`)
-      markSpawned(example.world, [810], 'unit-810')
+      // why: the declarations are found by listing their directory, so only that listing can show a new one appear.
+      const directory = `${records}/u`
+      if (!example.lists.includes(directory)) throw new Error(`the observation never listed ${directory}`)
+      const identity = { branch: 'feat/810-x', issues: [810] }
+      const path = await declarationFile(identity)
+      example.world.files.set(path, JSON.stringify({ v: 1, identity, flow: 'small-feature' }))
       example.world.modified.set(path, example.world.clock.now())
     },
     backstop: async example => { await example.world.clock.advance(backstopMs) },

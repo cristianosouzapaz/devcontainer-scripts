@@ -1,7 +1,7 @@
 import type { HandoffCarry, ProcessState } from '../../types'
 import { formatError } from '../lib/result'
 import { isNonEmptyString, isRecord, isStringArray } from '../lib/guards'
-import { describeProcessStateFailure, unknownProcessShape as unknownShape } from '../domain/liveness'
+import { describeProcessStateFailure, unknownProcessShape as unknownShape } from '../domain/process-faults'
 import type { EnginePort } from './engine-port'
 import { clearFault, raiseFault, readFault } from './fault-registry'
 
@@ -15,7 +15,7 @@ type FaultKind = 'read' | 'write'
 export interface Transaction<R> { state: ProcessState; result: R }
 
 /** The process state of a process whose host holds none. */
-const emptyProcessState: ProcessState = { shape: 'v2', generation: '', verifyAskedBlob: null, turnEndKeys: [], handoffCarry: null }
+const emptyProcessState: ProcessState = { shape: 'v2', generation: '', verifyAskedBlob: null, handoffCarry: null, inertSessions: [] }
 
 /**
  * Decodes what the host holds into this module's shape, keeping only the fields this version reads.
@@ -23,9 +23,11 @@ const emptyProcessState: ProcessState = { shape: 'v2', generation: '', verifyAsk
  * @returns The state, or null when it is not a process state this module knows.
  */
 function decodeProcessState(value: unknown): ProcessState | null {
-  if (!isRecord(value) || value.shape !== 'v2' || typeof value.generation !== 'string' || !isStringArray(value.turnEndKeys)
+  if (!isRecord(value) || value.shape !== 'v2' || typeof value.generation !== 'string'
     || !(value.verifyAskedBlob === null || typeof value.verifyAskedBlob === 'string')) return null
-  return { shape: 'v2', generation: value.generation, verifyAskedBlob: value.verifyAskedBlob, turnEndKeys: value.turnEndKeys, handoffCarry: decodeCarry(value.handoffCarry) }
+  // why: a value an older load wrote has no inert sessions; reading none at worst shows the inactive toast once more.
+  return { shape: 'v2', generation: value.generation, verifyAskedBlob: value.verifyAskedBlob, handoffCarry: decodeCarry(value.handoffCarry),
+    inertSessions: isStringArray(value.inertSessions) ? value.inertSessions : [] }
 }
 
 /**
@@ -35,8 +37,7 @@ function decodeProcessState(value: unknown): ProcessState | null {
  */
 function decodeCarry(value: unknown): HandoffCarry | null {
   if (!isRecord(value) || !isNonEmptyString(value.key) || !isNonEmptyString(value.document) || typeof value.isAutomatic !== 'boolean') return null
-  return { key: value.key, document: value.document, isAutomatic: value.isAutomatic, ...value.isSubmitted === true ? { isSubmitted: true } : {},
-    ...value.isEntered === true ? { isEntered: true } : {} }
+  return { key: value.key, document: value.document, isAutomatic: value.isAutomatic }
 }
 
 /**

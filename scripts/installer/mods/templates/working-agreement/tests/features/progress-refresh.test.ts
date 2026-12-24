@@ -1,19 +1,19 @@
 import { expect } from 'claude-code/testing'
 
 import type { ProgressSnapshot } from '../../types'
-import type { EnginePort } from '../../hooks/core/engine-port'
+import type { CorePort } from '../../hooks/core/core-port'
 import { openProgressView, refreshProgress, requestObservation } from '../../hooks/core/progress-publish'
 import { renewModuleState } from '../../hooks/lib/module-state'
 import { tickMs } from '../../hooks/core/timing'
 import { layoutProgress } from '../../hooks/ui/progress-layout'
 import { coordinator } from '../support/builders'
-import { inside } from '../support/helpers'
+import { inside, runFlowCommand, startSession } from '../support/helpers'
 import { createHerdr } from '../support/herdr'
 import { test } from '../support/kit'
 import { buildScaledCase, progressCases } from '../support/progress-fixtures'
 import type { ProgressCase } from '../support/progress-fixtures'
 import { buildCheckout, buildGithub, observeIn } from '../support/progress-world'
-import { createTestPort, createWorld, markSpawned, records, root } from '../support/world'
+import { createTestPort, createWorld, markSpawned, records } from '../support/world'
 import type { Options, World } from '../support/world'
 
 /** What a world's GitHub answers: how many roadmap reads, when each was answered, whether it is down, and how long a roadmap read takes. */
@@ -70,7 +70,7 @@ async function openRecorded(world: World): Promise<Frame> {
   const touched: string[] = []
   const frame: Frame = { slot: null, runs: [], records: [] }
   const note = (path: string): void => { if (path.startsWith(`${records}/`)) touched.push(path) }
-  const port: EnginePort = { ...base, processes: { ...base.processes, run: (argv, options) => { runs.push([...argv]); return base.processes.run(argv, options) } },
+  const port: CorePort = { ...base, processes: { ...base.processes, run: (argv, options) => { runs.push([...argv]); return base.processes.run(argv, options) } },
     files: { ...base.files, read: path => { note(path); return base.files.read(path) }, list: path => { note(path); return base.files.list(path) },
       exists: path => { note(path); return base.files.exists(path) }, stat: path => { note(path); return base.files.stat(path) } },
     writePaneView: async view => {
@@ -286,32 +286,40 @@ test('the view while updating shows the model, its age and the count', async (_$
   expect(header).toMatch(/^3 of 9 done · \d\d:\d\d · updating 0\/\?$/)
 })
 
-// group: Ticks
-// contract: each coordinator tick takes an observation into the pane's slot
-test('each tick refreshes the snapshot', async ($, on) => {
-  const { world } = await arrange(on)
-  const slots = captureSlots(on)
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  await world.clock.advance(tickMs)
-  await world.clock.settle()
-  const first = slots.at(-1)?.model?.observed_at
-  expect(first).toBeDefined()
-  await world.clock.advance(tickMs)
-  await world.clock.settle()
-  expect(slots.at(-1)?.model?.observed_at).toBeGreaterThan(first ?? Infinity)
-})
+for (const [name, options] of [['a coordinator', {}], ['a unit session', { session: { flow: 'fix', issues: [809] } }]] satisfies [string, Options][]) {
+  // group: Ticks
+  // contract: while a session's pane shows the Progress view, each core tick takes an observation into the pane's slot, whatever the session's role, and opening the view already took one
+  test(`each tick refreshes the view ${name} shows`, async ($, on) => {
+    const { world } = await arrange(on, options)
+    const slots = captureSlots(on)
+    await startSession($)
+    await runFlowCommand($, 'progress')
+    await world.clock.settle()
+    const opened = slots.at(-1)?.model?.observed_at
+    expect(opened).toBeDefined()
+    await world.clock.advance(tickMs)
+    await world.clock.settle()
+    const first = slots.at(-1)?.model?.observed_at
+    expect(first).toBeGreaterThan(opened ?? Infinity)
+    await world.clock.advance(tickMs)
+    await world.clock.settle()
+    expect(slots.at(-1)?.model?.observed_at).toBeGreaterThan(first ?? Infinity)
+  })
+}
 
-// contract: a unit session's ticks never compute the model
-test('a unit session ticks without observing', async ($, on) => {
-  const { world } = await arrange(on, { session: { flow: 'fix', issues: [809] } })
-  const slots = captureSlots(on)
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  await world.clock.advance(tickMs)
-  await world.clock.settle()
-  await world.clock.advance(tickMs)
-  await world.clock.settle()
-  expect(slots).toEqual([])
-})
+for (const [name, options] of [['a coordinator', {}], ['a unit session', { session: { flow: 'fix', issues: [809] } }]] satisfies [string, Options][]) {
+  // contract: a session whose pane does not show the Progress view never observes at its ticks, a coordinator included
+  test(`${name} that does not show the view ticks without observing`, async ($, on) => {
+    const { world } = await arrange(on, options)
+    const slots = captureSlots(on)
+    await startSession($)
+    await world.clock.advance(tickMs)
+    await world.clock.settle()
+    await world.clock.advance(tickMs)
+    await world.clock.settle()
+    expect(slots).toEqual([])
+  })
+}
 
 // group: Snapshot
 // contract: an older observation that finishes after a newer one never replaces the newer snapshot
@@ -320,7 +328,7 @@ test('a slow older read finishing after a newer one leaves the newer snapshot', 
   const base = createTestPort(world)
   const now = world.clock.now()
   const reads = { count: 0 }
-  const slow: EnginePort = { ...base, now: async () => reads.count++ === 0 ? now - 1000 : now,
+  const slow: CorePort = { ...base, now: async () => reads.count++ === 0 ? now - 1000 : now,
     processes: { ...base.processes, run: async (argv, options) => {
       await Array.from({ length: 50 }).reduce<Promise<void>>(async previous => { await previous }, Promise.resolve())
       return base.processes.run(argv, options)
@@ -363,14 +371,16 @@ test('before any observation the view says the first observation is in progress'
 })
 
 // group: Scale
-// contract: a coordinator tick over spawned units with neither a declared session nor a workspace lands a model, reading their titles in one batch, never once per node
+// contract: a tick of a coordinator that shows the view, over spawned units with neither a declared session nor a workspace lands a model, reading their titles in one batch, never once per node
 test('a tick over spawned units with slow title reads lands a model and the view draws it', async ($, on) => {
   const world = createWorld(on, buildCheckout(example), { session: coordinator, gh: buildGithub(example), herdrEnv: inside,
     herdrReply: createHerdr({ workspaces: [] }), ghDelayMs: args => args.some(arg => arg.includes('){title}')) ? 10000 : 0 })
   await world.ready
   markSpawned(world, [801, 802, 803, 807, 808, 809, 810, 811, 812])
   const slots = captureSlots(on)
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  await startSession($)
+  // why: only a session that shows the view observes at its ticks.
+  await runFlowCommand($, 'progress')
   await world.clock.advance(tickMs)
   await world.clock.advance(30000)
   await world.clock.settle()
@@ -380,8 +390,8 @@ test('a tick over spawned units with slow title reads lands a model and the view
   expect(layoutProgress(landed, 80).rows).toHaveLength(9)
 })
 
-// contract: one observation makes as many gh and herdr reads for a tree five times larger, so no node, unit or blocker reads GitHub or herdr on its own
-test('an observation reads gh and herdr as often for 45 nodes as for 9', async (_$, on) => {
+// contract: one observation makes as many gh reads for a tree five times larger, so no node, unit or blocker reads GitHub on its own, and asks no unit host
+test('an observation reads gh as often for 45 nodes as for 9, and never herdr', async (_$, on) => {
   const small = buildScaledCase(1)
   const large = buildScaledCase(5)
   const github = { answer: buildGithub(small), calls: 0 }
@@ -399,5 +409,5 @@ test('an observation reads gh and herdr as often for 45 nodes as for 9', async (
   const fortyFive = await count()
   expect([nine.rows, fortyFive.rows]).toEqual([9, 45])
   expect(fortyFive.gh).toBe(nine.gh)
-  expect(fortyFive.herdr).toBe(nine.herdr)
+  expect([nine.herdr, fortyFive.herdr]).toEqual([0, 0])
 })

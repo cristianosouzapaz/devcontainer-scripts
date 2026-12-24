@@ -182,12 +182,10 @@ test('status names an unreadable repository root in the rulesets and protection 
   expect(text).not.toContain('not in a repository')
 })
 
-// contract: preservation: outside a repository the Rulesets and Classic rows still say not in a repository
-test('status outside a repository says not in a repository in the rulesets and protection rows', async ($, on) => {
+// contract: in a flowless session outside a repository, which is inert, status shows only the inactive line naming the directory
+test('status outside a repository shows only the inactive line naming the directory', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { session: noFlow, isOutsideRepo: true })
-  const text = (await readFlowStatus($)) ?? ''
-  expect(text).toContain('Rulesets    not read: not in a repository')
-  expect(text).toContain('Classic     not read: not in a repository')
+  expect(await readFlowStatus($)).toBe(`working-agreement inactive: ${root} is not in a git repository`)
 })
 
 test('status and pane accept external origins while changing commands remain composer only', async ($, on) => {
@@ -244,7 +242,8 @@ test('status joins an in-flight reread without queuing another refresh', async (
   gate.open!()
   await active
   expect((await pending).text).toContain('Slice       c0..c1')
-  expect(world.herdrCalls).toHaveLength(1)
+  // why: the one report reads the agent's name first.
+  expect(world.herdrCalls.map(call => call.argv[1])).toEqual(['agent', 'pane'])
 })
 
 for (const [always, changed, selection] of [

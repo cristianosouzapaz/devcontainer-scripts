@@ -164,7 +164,7 @@
         "skill": "grill-with-docs",
         "global": true,
         "category": "Planning & Workflow",
-        "description": "Interview that builds your project's domain model while updating CONTEXT.md and ADRs.",
+        "description": "Interview that builds your project's domain model while updating GLOSSARY.md and ADRs.",
         "tags": [
             "planning",
             "docs"

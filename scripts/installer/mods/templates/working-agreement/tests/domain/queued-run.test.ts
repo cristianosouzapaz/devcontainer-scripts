@@ -127,3 +127,27 @@ test('a throw after the spawn propagates', async (_$, on) => {
   expect(error instanceof Error && error.message).toBe('cannot write log')
   expect(spawned(world)).toEqual(['./a'])
 })
+
+// contract: a run whose deadline already passed spawns nothing: its first command reads as a timeout that never started, and the run ends there
+test('a passed deadline spawns nothing', async (_$, on) => {
+  const { world, start } = arrange(on)
+  const end = await start({ deadline: -1 })
+  expect(end.kind === 'ran' && { start: end.start, commands: end.commands.map(({ argv, outcome, execution }) => ({ argv, kind: outcome.kind, start: execution.run.start })) }).toEqual({
+    start: 'none', commands: [{ argv: ['./a'], kind: 'timeout', start: 'unspawned' }],
+  })
+  expect(spawned(world)).toEqual([])
+})
+
+// contract: a fail-slow run whose red command ends past the deadline returns that red alone and never spawns the next command
+test('a fail-slow red past the deadline spawns no later command', async (_$, on) => {
+  const holder: { world?: World } = {}
+  // why: the log close, whose own call times out at 15 s, carries the clock 11 s, past the 10 s deadline.
+  const fixture = arrange(on, { spawnCode: 1, beforeRun: argv => isLogClose(argv) ? holder.world?.clock.advance(11000) : undefined })
+  holder.world = fixture.world
+  await fixture.world.ready
+  const end = await fixture.start({ isFailSlow: true, deadline: fixture.world.clock.now() + 10000 })
+  expect(end.kind === 'ran' && end.commands.map(({ argv, outcome }) => ({ argv, outcome }))).toEqual([
+    { argv: ['./a'], outcome: { kind: 'fail', code: 1, signal: null } },
+  ])
+  expect(spawned(fixture.world)).toEqual(['./a'])
+})

@@ -5,10 +5,12 @@ import { moduleState } from '../lib/module-state'
 import { executeProcess } from '../lib/process'
 import { formatErrorLine, settle } from '../lib/result'
 import type { EnginePort } from './engine-port'
+import { isCorePort } from './core-port'
 import { fingerprintRecords, keepOnly, traceObservation, withDecodeCache } from './progress-cache'
 import type { RecordsFingerprint } from './progress-cache'
 import { observeProgress } from './progress-observe'
-import { createReadPort, originalPort } from './read-port'
+import { originalPort } from './read-port'
+import { createSharingPort } from './sharing-port'
 import { atomicReplace } from './record-store'
 import { readCommonDir, recordsPath } from './record-paths'
 import { tickMs } from './timing'
@@ -54,13 +56,25 @@ export async function requestObservation(port: EnginePort): Promise<void> {
 }
 
 /**
+ * Asks for an observation while the session's pane shows the Progress view; a session that does not show it never observes.
+ * @param port - The engine calls of the core's tick.
+ * @returns Once the request is taken, never the observation.
+ */
+export async function refreshShownProgress(port: EnginePort): Promise<void> {
+  if (isCorePort(port) && await port.readPaneView() === 'progress') await requestObservation(port)
+}
+
+/**
  * Opens the Progress view at once: the model in the pane's slot, else the last complete model persisted for the repository, then asks
  * for a refresh in the background.
- * @param port - The engine calls.
+ * @param port - The engine calls, the core's own.
  * @returns Once the view is shown.
+ * @throws When the port does not carry the Flow pane's view.
  */
 export async function openProgressView(port: EnginePort): Promise<void> {
   const original = originalPort(port)
+  // why: /flow progress reaches here on the engine port the layer also builds, so the Flow pane's view is checked, never assumed.
+  if (!isCorePort(original)) throw new Error('openProgressView needs a CorePort, the core\'s engine port with the Flow pane view; it was given a port without one')
   const now = await original.now()
   if ((await original.readProgress())?.model) await original.updateProgress(current => current && { ...current, checkedAt: now })
   else await loadPersisted(original, now)
@@ -97,7 +111,7 @@ export async function refreshProgress(port: EnginePort): Promise<RefreshOutcome>
   }
   const records = recordsPath(common.value)
   const trace = traceObservation(original, records)
-  const view = withDecodeCache(createReadPort(trace.port, false, { records }), trace)
+  const view = withDecodeCache(createSharingPort(trace.port, records), trace)
   const written = { at: startedAt }
   const onProgress = async (done: number, total: number): Promise<void> => {
     const now = await original.now()

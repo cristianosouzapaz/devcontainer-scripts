@@ -5,25 +5,25 @@ import { withToolRun } from '../core/command-calls'
 import type { EnginePort } from '../core/engine-port'
 import { minuteMs } from '../core/timing'
 import { hasCodeChange } from '../domain/step-states'
+import { configNotApproved } from '../domain/messages'
 import { describeReadFailure } from '../domain/read-direction'
 import { readUnit } from '../core/branch-units'
 import { readSession } from '../core/session-records'
 import { readCommonDir } from '../core/record-paths'
 import { bestEffort } from '../core/best-effort'
-import { describeEscalationStop } from '../core/escalation'
-import { describeParentConflicts } from '../core/parent-merge'
 import { refreshView } from '../core/pane-view'
-import { readGit, readWorkingTree } from '../core/repository'
+import { readWorkingTree } from '../core/repository'
+import { readGit } from '../core/repository-pure'
 import { finishRunView, runStatus, updateRunCommand, withRunView } from '../core/run-view'
 import { describeTail } from '../core/run-command'
+import { describeSlotLoad, describeUnjudged } from '../core/verify-slots'
 import { readUnitSlice } from '../core/unit-slice'
 import { composeApprovalCommand, writeVerifyEvidence } from '../core/verify'
 import { updateProcessState } from '../core/process-state'
 import { sessionMemory } from '../core/session-memory'
 import { changedPaths, isVerifyApproved, readVerifyConfig, selectVerify } from '../core/verify-config'
-import { describeStoppedWait, readWatch, watchCancels } from '../core/cancel-gate'
 import { describeCiWait, waitCiIdle, withVerifyTurn } from '../core/verify-queue'
-import { describeRetainedHold } from '../core/host-lock'
+import { describeHoldNotes } from '../core/host-lock'
 import { refreshQueueView, runQueuedCommands } from '../core/queued-run'
 import type { CiWait, VerifyTurn } from '../core/verify-queue'
 import { locateWorktreeRoot } from '../lib/git'
@@ -59,15 +59,11 @@ export async function handleVerify(port: EnginePort, signal: AbortSignal, call: 
 async function verify(port: EnginePort, signal: AbortSignal, sid: string, facts: CallFacts): Promise<string> {
   const session = await readSession(port)
   if (!session.unit) return 'No unit declared in this chat.'
-  const escalation = await describeEscalationStop(port)
-  if (escalation?.kind === 'refused') return escalation.text
-  const reply = await verifyUnit(port, signal, sid, session.unit, facts)
-  // why: a fact the mod could not read goes before the reply, so it is never taken for the tail of a passing result.
-  return escalation ? [...escalation.leading, reply, ...escalation.trailing].join('\n') : reply
+  return verifyUnit(port, signal, sid, session.unit, facts)
 }
 
 /**
- * Runs Verify on the unit's slice once no escalation refuses it.
+ * Runs Verify on the declared unit's slice.
  * @param port - The engine calls.
  * @param signal - The dispatch's cancellation signal.
  * @param sid - The session owning the run.
@@ -88,8 +84,6 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
   if (!located.isOk) return `Verify refused: the worktree list could not be read (${located.error}), so whether the unit's branch is checked out is unknown; no record written.`
   const root = located.value
   if (!root) return "The unit's branch is checked out nowhere."
-  const conflicts = await describeParentConflicts(port)
-  if (conflicts) return conflicts
   if (!hasCodeChange(slice)) return 'Code is not done (empty change set or unavailable slice).'
   const tree = slice.tree
   const loaded = await readVerifyConfig(port, tree)
@@ -102,10 +96,8 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
     sessionMemory.verifyAskedBlob = blob
     await bestEffort(port, 'verify ask', () => updateProcessState(port, state => ({ ...state, verifyAskedBlob: blob })), null)
     await bestEffort(port, 'approval wait view refresh', () => refreshView(port, { isQuiet: true }), undefined)
-    // why: no session is woken by the approval itself, so a delegated unit waits on its coordinator, whose message after the approval wakes it.
-    return `Config not approved. Stop: the user approves it from their own terminal, never from a session: ${await composeApprovalCommand(port, loaded.blob)}. `
-      + 'In a delegated unit, send blocked to the coordinator naming that command, then end your turn: its message after the approval wakes this session to call the verify tool again. '
-      + 'Otherwise end your turn and ask the user to run it.'
+    return `${configNotApproved}. Stop: the user approves it from their own terminal, never from a session: ${await composeApprovalCommand(port, loaded.blob)}. `
+      + 'End your turn and ask the user to run it.'
   }
   const selection = await selectVerify(port, loaded.config, slice.baseTree, tree, 'unit')
   const worktree = await readWorkingTree(port, root)
@@ -122,16 +114,10 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
   // why: the wait for another session's Verify and for CI gets the same bound as the run, so a queued call never outlives two runs.
   const queueDeadline = await port.now() + loaded.config.timeoutMinutes * minuteMs
   const onMove = () => refreshQueueView(port)
-  // why: a cancel stops only the waits, through their own signal; a command that runs keeps the dispatch's and finishes.
-  const watch = watchCancels(port, signal)
   const held = async (turn: VerifyTurn): Promise<string> => {
     const labels = loaded.config.waitForCiLabels
     const ciStart = await port.now()
-    const ci: CiWait = labels.length ? await waitCiIdle(port, turn, labels, { deadline: queueDeadline, signal: watch.signal, onMove, onStep: watch.check }) : { kind: 'idle' }
-    // why: the commands start next, so the cancel state is read once more after any CI wait, however quiet it was.
-    await watch.check()
-    const ciStop = watch.stopped()
-    if (ciStop) return describeStoppedWait('CI', ciStop)
+    const ci: CiWait = labels.length ? await waitCiIdle(port, turn, labels, { deadline: queueDeadline, signal, onMove }) : { kind: 'idle' }
     if (signal.aborted) return cancelled
     if (turn.lost.aborted) return lockLostBefore
     if (ci.kind === 'cancelled') return cancelled
@@ -155,9 +141,14 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
       if (queued.kind === 'lock lost') return await stopOnLostLock()
       const summaries = queued.commands.map(({ argv, execution }) => `${JSON.stringify(argv)} (${execution.duration})`)
       const last = queued.commands.at(-1)
+      // why: an exit of 75 or the deadline may be the machine's load or a flaky test, not a verdict on the tree, so it is recorded as the run it was, never a pass, and never counts toward an escalation.
+      const unjudged = last ? describeUnjudged(last.outcome) : null
       const outcome: VerifyRecord['outcome'] = last?.outcome ?? { kind: 'pass' }
-      const failure = last && last.outcome.kind !== 'pass'
-        ? `Verify failed: ${JSON.stringify(last.argv)}, ${last.execution.status}, ${last.execution.duration}.\n${describeTail(last.execution.tail, log)}\nNot run: ${selection.commands.slice(queued.commands.length).map(argv => JSON.stringify(argv)).join(', ') || 'none'}`
+      const notRun = `Not run: ${selection.commands.slice(queued.commands.length).map(argv => JSON.stringify(argv)).join(', ') || 'none'}`
+      const failure = last && unjudged
+        ? `Verify not verified: ${JSON.stringify(last.argv)} ${last.execution.run.start === 'unspawned' ? 'not run: Verify deadline passed' : `${unjudged} (${last.execution.status}, ${last.execution.duration})`}, so nothing about the tree is judged.${last.execution.run.start === 'unspawned' || last.outcome.kind === 'timeout' ? ` ${describeSlotLoad()}` : ''}${last.execution.run.start === 'unspawned' ? '' : `\n${describeTail(last.execution.tail, log)}`}\n${notRun}`
+        : last && last.outcome.kind !== 'pass'
+        ? `Verify failed: ${JSON.stringify(last.argv)}, ${last.execution.status}, ${last.execution.duration}.\n${describeTail(last.execution.tail, log)}\n${notRun}`
         : null
       const stopUnrecorded = async (unrecorded: Exclude<RecordOutcome, { kind: 'written' | 'cancelled' }>): Promise<string> => {
         await finishRunView(port, sid, { status: 'ended', label: labelUnrecorded(unrecorded) }, signal)
@@ -185,10 +176,11 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
       if (turn.lost.aborted) return await stopOnLostLock()
       const record = { tree, base: slice.base, configBlob: loaded.blob, commands: selection.commands, outcome, runId, at: await port.now(), stage: 'unit' } satisfies VerifyRecord
       const recorded = await recordToolRun(port, identity, unit, signal,
-        { runId, change: own => ({ verifyRuns: [record], redVerifies: record.outcome.kind === 'pass' ? 0 : (own.redVerifies ?? 0) + 1 }) }, facts)
+        { runId, change: own => ({ verifyRuns: [record], redVerifies: record.outcome.kind === 'pass' ? 0 : unjudged ? own.redVerifies ?? 0 : (own.redVerifies ?? 0) + 1 }) }, facts)
       if (recorded.kind === 'cancelled') return cancelled
       if (recorded.kind !== 'written') return await stopUnrecorded(recorded)
-      const evidence = await writeVerifyEvidence(port, record, identity).then(() => null, (error: unknown) => formatErrorLine(error))
+      // why: shared evidence lets other units on this tree reuse the run, and a run that judged nothing must not stand for them.
+      const evidence = unjudged ? null : await writeVerifyEvidence(port, record, identity).then(() => null, (error: unknown) => formatErrorLine(error))
       await finishRunView(port, sid, { status: runStatus(outcome) }, signal)
       const answer = failure ?? `Verify passed on tree ${tree.slice(0, 12)}: ${summaries.join(', ') || 'no command run'}. Selection: ${selection.description}.`
       const notes = [
@@ -207,15 +199,13 @@ async function verifyUnit(port: EnginePort, signal: AbortSignal, sid: string, id
     sessionMemory.verifyCalls.set(sid, { id, identity, generation: unit.generation, tree, base: slice.base })
     facts.queued()
   }
-  const options = { call: 'verify' as const, deadline: queueDeadline, signal: watch.signal, onMove, onPoke: watch.check, onJoin, log, ...await readWatch(port) }
+  const options = { call: 'verify' as const, deadline: queueDeadline, signal, onMove, onJoin, log }
   const hold = await withVerifyTurn(port, common, sid, held, options).finally(() => {
     if (joined.id && sessionMemory.verifyCalls.get(sid)?.id === joined.id) sessionMemory.verifyCalls.delete(sid)
   })
-  const queueStop = watch.stopped()
   const reply = hold.kind === 'done' ? hold.value
-    : queueStop ? describeStoppedWait('the Verify queue', queueStop)
-      : hold.kind === 'failed' ? `Verify could not queue: ${hold.error}; no record written.`
-        : hold.kind === 'cancelled' ? cancelled
-          : `Verify queued, timed out after ${loaded.config.timeoutMinutes} min behind another session's Verify, run or merge gate; no record written.`
-  return hold.retained ? `${reply}\n${describeRetainedHold(hold.retained)}` : reply
+    : hold.kind === 'failed' ? `Verify could not queue: ${hold.error}; no record written.`
+      : hold.kind === 'cancelled' ? cancelled
+        : `Verify queued, timed out after ${loaded.config.timeoutMinutes} min behind another session's Verify, run or merge gate; no record written.`
+  return `${reply}${describeHoldNotes(hold)}`
 }

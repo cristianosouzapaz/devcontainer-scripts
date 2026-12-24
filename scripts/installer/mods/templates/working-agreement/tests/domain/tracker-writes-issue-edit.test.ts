@@ -1,10 +1,24 @@
 import { expect } from 'claude-code/testing'
 
 import { callModTool } from '../support/helpers'
-import { createIssueGithub, defaultIssueLabels, ticket } from '../support/issue-github'
+import { createIssueGithub, defaultIssueLabels, ticket, values } from '../support/issue-github'
 import { test } from '../support/kit'
 import { complete, createTrackerWorld, writes } from '../support/tracker-writes'
 import { createWorld } from '../support/world'
+import { issueToolSchemas } from '../../hooks/domain/issue-fields'
+
+// contract: issue_create and issue_edit carry no decision fields, since a delegated decision is posted with issue_comment before the write; an edit sending reason is refused as issue_close's field and writes nothing
+test('issue_create and issue_edit take no decision fields', async ($, on) => {
+  for (const tool of ['issue_create', 'issue_edit'] as const) {
+    expect(['alternatives', 'reason', 'cost'].filter(key => Object.hasOwn(issueToolSchemas[tool].properties, key))).toEqual([])
+  }
+  const github = createIssueGithub({ issues: { 7: { labels: complete } } })
+  createTrackerWorld(on, github)
+  const outcome = await callModTool($, 'issue_edit', { number: 7, title: 'fix(mod): x', reason: 'The ticket is complete.' })
+  expect(outcome.isError).toBe(true)
+  expect(outcome.text).toContain('reason is not a field of issue_edit.')
+  expect(writes(github)).toEqual([])
+})
 
 test('issue_edit removes a blocked-by dependency and names the removal on read-back', async ($, on) => {
   const github = createIssueGithub({ issues: { 7: { labels: complete, blockedBy: [3, 4] } } })
@@ -75,9 +89,9 @@ for (const [name, fields, fragment] of [
   ['a triage label in removeLabels', { removeLabels: ['ready-for-agent'] }, 'removeLabels cannot remove ready-for-agent: triage, type and priority'],
   ['a type label in removeLabels', { removeLabels: ['type::fix'] }, 'removeLabels cannot remove type::fix'],
   ['a priority label in removeLabels', { removeLabels: ['priority::high'] }, 'removeLabels cannot remove priority::high'],
-  ['the delegated-review label in removeLabels', { removeLabels: ['delegated-review'] }, 'only the mod removes it'],
   ['a wayfinder label in removeLabels', { removeLabels: ['wayfinder:map'] }, 'removeLabels cannot remove wayfinder:map: a decision issue\'s wayfinder label is the user\'s to change, on GitHub'],
 ] as const) {
+  // contract: an edit that both adds and removes the same thing, or removes a triage, type, priority or wayfinder label, is refused before any write, naming what clashes or who changes it
   test(`issue_edit refuses ${name} before writing`, async ($, on) => {
     const github = createIssueGithub({ issues: { 7: { labels: complete } } })
     createTrackerWorld(on, github)
@@ -140,7 +154,7 @@ test('an issue tool called with an inherited property name such as constructor d
 })
 
 for (const [tool, fields] of [
-  ['issue_create', { ...ticket, assignees: ['me'], labels: ['wayfinder:map'], milestone: '4.4.3', alternatives: 'a', reason: 'r', cost: 'low' }],
+  ['issue_create', { ...ticket, assignees: ['me'], labels: ['wayfinder:map'], milestone: '4.4.3' }],
   ['issue_edit', { number: 7, title: 'fix(mod): x', kind: 'bug', sections: { Observed: 'x', Expected: 'y', Evidence: 'z', Impact: 'w' }, type: 'fix', priority: 'high',
     triage: 'ready-for-agent', labels: ['wayfinder:map'], assignees: ['me'], milestone: '4.4.3', parent: 5, blockedBy: [3], removeBlockedBy: [4], removeAssignees: ['alice'] }],
   ['issue_close', { number: 7, reason: 'duplicate', duplicateOf: 3, comment: 'Same as #3.' }],
@@ -152,5 +166,43 @@ for (const [tool, fields] of [
     const outcome = await callModTool($, tool, { ...fields, someEngineKey: 'x' })
     expect(outcome.deny ?? outcome.text).not.toContain('is not a field of')
     expect(outcome.isError).toBe(false)
+  })
+}
+
+test('issue_edit adding a blocker that already blocks the issue names it as present, reads back and succeeds', async ($, on) => {
+  const github = createIssueGithub({ issues: { 7: { labels: complete, blockedBy: [972] } } })
+  createTrackerWorld(on, github)
+  const outcome = await callModTool($, 'issue_edit', { number: 7, blockedBy: [972, 978], kind: 'bug', sections: { Observed: 'x', Expected: 'y', Evidence: 'z', Impact: 'w' } })
+  expect(outcome.isError).toBe(false)
+  expect(github.issues.get(7)?.blockedBy).toEqual([972, 978])
+  expect(outcome.text).toContain('already blocked by #972')
+  expect(outcome.text).toContain('blocked by #978')
+  expect(outcome.text).toContain('body replaced')
+  expect(outcome.text).not.toContain('stopped')
+})
+
+test('issue_edit with a new blocker named twice adds it once and succeeds', async ($, on) => {
+  const github = createIssueGithub({ issues: { 7: { labels: complete } } })
+  createTrackerWorld(on, github)
+  const outcome = await callModTool($, 'issue_edit', { number: 7, blockedBy: [978, 978] })
+  expect(outcome.isError).toBe(false)
+  const edited = github.calls.find(args => args[1] === 'edit') ?? []
+  expect(values(edited, '--add-blocked-by')).toEqual(['978'])
+  expect(github.issues.get(7)?.blockedBy).toEqual([978])
+})
+
+for (const [name, fields, fragment] of [
+  ['removing a blocker that does not block the issue', { removeBlockedBy: [5] }, 'not blocked by #5'],
+  ['removing the parent of an issue with none', { removeParent: true }, 'no parent'],
+] as const) {
+  test(`issue_edit ${name} is a no-op it names, and succeeds`, async ($, on) => {
+    const github = createIssueGithub({ issues: { 7: { labels: complete } } })
+    createTrackerWorld(on, github)
+    const outcome = await callModTool($, 'issue_edit', { number: 7, ...fields })
+    expect(outcome.isError).toBe(false)
+    expect(outcome.text).toContain(fragment)
+    const edit = github.calls.find(args => args[1] === 'edit') ?? []
+    expect(edit).not.toContain('--remove-blocked-by')
+    expect(edit).not.toContain('--remove-parent')
   })
 }

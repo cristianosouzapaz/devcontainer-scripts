@@ -2,14 +2,15 @@ import type { FlowStep } from '../../types'
 import type { Identity, Session } from '../domain/records'
 import type { UnitSlice } from '../domain/step-states'
 import { removeFile } from '../lib/files'
-import { hasExitedZero, runProcess } from '../lib/process'
+import { appendText } from '../lib/process'
 import { createQueue } from '../lib/queue'
 import { formatError } from '../lib/result'
 import { bestEffort } from './best-effort'
 import type { EnginePort } from './engine-port'
 import { unitLogPath } from './record-paths'
 import { sameIdentity } from '../domain/records'
-import { holdError, sessionMemory } from './session-memory'
+import { sessionMemory } from './session-memory'
+import { holdError } from './record-io'
 import { moduleState } from '../lib/module-state'
 
 /** The step states this module last logged, for one chat's unit lifetime. */
@@ -47,7 +48,7 @@ export function logEvent(port: EnginePort, session: Session, event: string, deta
     const bounded = { at: await port.now(), session: session.sessionId, generation: readGeneration(session) }
     const line = `${JSON.stringify({ ...bounded, branch: unit.branch, issues: unit.issues, event, ...fields })}\n`
     // why: a line past the cap keeps only its bounded fields rather than risk a split write; the file still names the unit.
-    await append(port, await unitLogPath(port, unit), isWhole(line) ? line : `${JSON.stringify({ ...bounded, event, isTruncated: true })}\n`)
+    await appendText(port.processes, await unitLogPath(port, unit), isWhole(line) ? line : `${JSON.stringify({ ...bounded, event, isTruncated: true })}\n`)
   })
 }
 
@@ -89,7 +90,7 @@ export function carryLog(port: EnginePort, from: Identity, to: Identity): void {
     // why: the unit may have no log yet, so a missing one reads as empty.
     const text = await port.files.read(source).catch(() => '')
     const target = await unitLogPath(port, to)
-    for (const chunk of chunkLines(text)) await append(port, target, chunk)
+    for (const chunk of chunkLines(text)) await appendText(port.processes, target, chunk)
     await removeFile(port.processes, source)
   })
 }
@@ -139,21 +140,3 @@ function enqueue(port: EnginePort, work: () => Promise<void>): void {
   }, undefined))
 }
 
-/**
- * Appends text to a file through the process boundary, creating its directory on a first failure.
- * @param port - The engine calls.
- * @param path - The log file.
- * @param text - Whole lines.
- */
-async function append(port: EnginePort, path: string, text: string): Promise<void> {
-  const write = async () => hasExitedZero(await runProcess(port.processes, ['tee', '-a', '--', path], undefined, {
-    stdin: text,
-    // why: tee echoes its stdin and only its exit code is read, so a cut echo still proves the append.
-    isCutAccepted: true,
-  }))
-  if ((await write()).isOk) return
-  // why: the log bucket does not exist before a clone's first line.
-  await runProcess(port.processes, ['mkdir', '-p', '--', path.slice(0, path.lastIndexOf('/'))])
-  const retried = await write()
-  if (!retried.isOk) throw new Error(retried.error)
-}

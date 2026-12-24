@@ -1,6 +1,5 @@
 import { expect } from 'claude-code/testing'
 
-import { coordinator } from '../support/builders'
 import { callModTool } from '../support/helpers'
 import { createIssueGithub, defaultIssueLabels } from '../support/issue-github'
 import { test } from '../support/kit'
@@ -70,14 +69,6 @@ test('milestone close refuses a milestone with open issues and lists them', asyn
   expect(outcome.isError).toBe(true)
   expect(outcome.text).toContain('Milestone 4.4.3 still has open issues: #771, #772')
   expect(github.milestones[0]?.state).toBe('open')
-})
-
-test('the coordinator cannot call milestone', async ($, on) => {
-  const github = createIssueGithub()
-  createWorld(on, { branch: 'feat' }, { gh: github.gh, session: coordinator })
-  const outcome = await callModTool($, 'milestone', { action: 'create', title: '4.4.4' })
-  expect(outcome.deny).toContain('coordinator')
-  expect(github.milestones).toEqual([])
 })
 
 for (const [name, fields, fragment] of [

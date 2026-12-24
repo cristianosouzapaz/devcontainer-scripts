@@ -103,8 +103,7 @@ main() {
 	printf '%s  %s\n' "${digest#sha256:}" "$WORK_DIR/herdr" | sha256sum --check --status \
 		|| log_fatal "The downloaded $asset does not match its sha256 digest"
 	mkdir -p -- "$(dirname -- "$target")"
-	atomic_write "$target" cat "$WORK_DIR/herdr" || log_fatal "Could not install herdr at $target"
-	chmod 0755 "$target"
+	atomic_write -m 755 "$target" cat "$WORK_DIR/herdr" || log_fatal "Could not install herdr at $target"
 	log_success "Installed herdr at $target"
 }
 

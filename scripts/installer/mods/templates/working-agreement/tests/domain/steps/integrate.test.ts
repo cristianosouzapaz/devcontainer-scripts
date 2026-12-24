@@ -7,8 +7,8 @@ import { readSession } from '../../../hooks/core/session-records'
 import { composeInstruction } from '../../../hooks/domain/instruction'
 import { buildParentGraph, buildParentPullRequest, buildPullRequest } from '../../support/builders'
 import { readFlowStatus, readPromptContext, runFlowCommand } from '../../support/helpers'
-import { parChild, readObservedEndFile, seedGeneration, seedObservedEnd, seedUnit, withCommit, withoutBranch } from '../../support/parallel-worktrees'
-import { createTestPort, createWorld, markSpawned, seedDelegation } from '../../support/world'
+import { parChild, readObservedEndFile, seedGeneration, seedObservedEnd, withCommit, withoutBranch } from '../../support/parallel-worktrees'
+import { createTestPort, createWorld } from '../../support/world'
 import type { Checkout, Options, World } from '../../support/world'
 
 
@@ -54,17 +54,6 @@ test('a child after Commit has Integrate current in place of PR, with the merge 
   expect(status).not.toMatch(/ PR\b/)
   const context = await readPromptContext($)
   expect(context).toContain('current step: Integrate. Next action: the user\'s step: stop and ask them to run git -C /par merge --no-ff a to merge this unit into par (never merge yourself).')
-})
-
-test('a delegated child at Integrate is told the coordinator integrates it with merge_child, never handed a merge command', async ($, on) => {
-  const world = createWorld(on, childCheckout(), { ...parChild(), parents: { 1: 2 } })
-  seedDelegation(world, 'coord', [1], { spawned: [1] })
-  // why: a spawned child's merge target is judged against the hierarchy, so par is the unit branch of issue 1's parent.
-  await seedUnit(world, 'parent', { branch: 'par', issues: [2] })
-  markSpawned(world, [2], 'parent')
-  const context = await readPromptContext($)
-  expect(context).toContain('current step: Integrate. Next action: the coordinator\'s step: reply done to its assignment; the coordinator integrates this unit into par with merge_child')
-  expect(context).not.toContain('git -C /par')
 })
 
 test('a parent checked out in no worktree gets a merge naming both branches, never a path', async ($, on) => {
@@ -387,7 +376,7 @@ test('branch names that hold shell characters are quoted in the merge command', 
   const graph = buildParentGraph()
   const { a, par, ...refs } = graph.refs
   const checkout: Checkout = { branch: 'a;x', graph: { ...graph, refs: { ...refs, 'a;x': 'a2', 'p$(x)': 'p1' }, created: { 'a;x': 'p$(x)' } }, worktrees: { '/repo': { branch: 'a;x' } } }
-  createWorld(on, checkout, { ...parChild(), unit: { ...parChild().unit, baseBranch: 'p$(x)' }, holders: { 60: 'p$(x)' } })
+  createWorld(on, checkout, { ...parChild(), unit: { ...parChild().unit, baseBranch: 'p$(x)' }, declaredHolders: { 60: 'p$(x)' } })
   expect(await readPromptContext($)).toContain("run git switch 'p$(x)' && git merge --no-ff 'a;x' to merge this unit")
   checkout.worktrees = { '/repo': { branch: 'a;x' }, '/par': { branch: 'p$(x)' } }
   expect(await readPromptContext($)).toContain("run git -C /par merge --no-ff 'a;x' to merge this unit")

@@ -1,34 +1,31 @@
 import type { Args, EventResult, Frozen } from 'claude-code'
 
-import { denyUnapprovedCommit } from '../core/approval-gate'
 import { bestEffort, logFailure } from '../core/best-effort'
-import { denyCancelledCall } from '../core/cancel-gate'
 import { judgeToolCall } from '../core/call-judgement'
-import { denyClosedListArgv, denyClosedListCommand, runsGitCommit } from '../core/command-judge'
+import { judgePonytail } from '../core/ponytail-gate'
+import { denyClosedListArgv, denyClosedListCommand, judgeEarlyBash } from '../core/command-judge'
 import { markBashRan } from '../core/default-branch-watch'
-import { denyDelegatedCommand } from '../core/delegated-commits'
 import type { EnginePort } from '../core/engine-port'
 import { createFeaturePort } from '../core/feature-port'
 import { logEvent } from '../core/flow-log'
 import { isJudgedTool } from '../core/judged-tools'
-import { isRegisteredNudge } from '../core/nudge'
 import { refreshView, reread, rereadAtCallStart } from '../core/pane-view'
-import { noteWorked } from '../core/turn-evidence'
 import { readSession, updateSession } from '../core/session-records'
+import { judgeInert } from '../core/record-paths'
+import { answerBoundary } from '../core/boundary'
+import { readLiveCopy } from '../core/live-copy'
 import { sessionMemory, withRecordLock } from '../core/session-memory'
-import { isInsideHerdr, spawnGuide } from '../core/herdr-worktrees'
 import { forgetCandidates } from '../core/unit-github'
 import { flowDefinitions } from '../domain/flow-definitions'
-import { isUserStepSkill } from '../domain/step-guards'
+import { describeDeclareFirst, isUserStepSkill, judgeSkillCall } from '../domain/step-guards'
+import { isDecisionProse } from '../domain/decision-prose'
 import { judgeUserStepSkill } from '../core/user-step-guard'
-import { judgeMailboxWrite, judgeRecordsBash } from '../domain/bash-guards-records'
-import { judgeApprovalBash, judgeHeredocBash, judgeReservedFlowBash } from '../domain/bash-guards-flow'
-import { judgeIssueBash } from '../domain/bash-guards-github'
-import { markForAgent, modToolPrefix } from '../domain/messages'
+import { judgeMailboxWrite } from '../domain/bash-guards-records'
+import { describeNotLive, markForAgent, modToolPrefix } from '../domain/messages'
+import { noteToolCall } from '../core/turn-state'
 import { recordHandoffDocument } from '../features/handoff'
 import { toStringOrEmpty } from '../lib/json'
 import { fail, formatError } from '../lib/result'
-import { denyCoordinatorCall } from './coordinator'
 
 /** The chain beneath the guard, which runs the tool: the hook's `next`, or a guard retry's stand-in for it. */
 type ToolChain = (event: Frozen<Args<'tool.call'>>) => Promise<EventResult<'tool.call'>>
@@ -36,7 +33,7 @@ type ToolChain = (event: Frozen<Args<'tool.call'>>) => Promise<EventResult<'tool
 // why: `gh` counts only as a command word, at the start or after a separator, a subshell or a substitution, so a word merely ending in gh does not match.
 const ghCommand = /(^|[\s;&|(`])gh\s/
 
-const agentWorktreeNote = 'a subagent with isolation: worktree does not see the unit\'s uncommitted changes (inside herdr, or with worktree.baseRef: "head", it sees only the committed HEAD); bring its changes back as an uncommitted patch (git -C <wt> diff --binary | git apply), never as a commit; with agent teams on, pass isolation on the Agent call itself, even for a subagent with a name.'
+const agentWorktreeNote = 'a subagent with isolation: worktree does not see the unit\'s uncommitted changes (a kit worktree, or one with worktree.baseRef: "head", holds only the committed HEAD); bring its changes back as an uncommitted patch (git -C <wt> diff --binary | git apply), never as a commit; with agent teams on, pass isolation on the Agent call itself, even for a subagent with a name.'
 
 /**
  * Checks a tool call, runs it, and records what it did for the unit.
@@ -47,18 +44,26 @@ const agentWorktreeNote = 'a subagent with isolation: worktree does not see the 
  * @returns The tool's result, or a deny.
  */
 export async function handleToolCall(port: EnginePort, event: Frozen<Args<'tool.call'>>, next: ToolChain): Promise<EventResult<'tool.call'>> {
-  // why: the mod's own nudge rides the sender's SendMessage tool path; it is no work of the turn, so it passes untouched and records nothing.
-  if (isNudgeCall(event.tool, callArgsOf(event).message)) return next(event)
+  // why: noted before any read, so a call that later passes on doubt still makes its turn's Stop hold a stale Verify.
+  noteToolCall(event)
+  // why: this guard nests outside every mod tool's own hook, so the boundary answers in front of them here, before any gate reads a session.
+  const inactive = event.tool.startsWith(modToolPrefix) ? await answerBoundary(port, event.tool.slice(modToolPrefix.length)) : undefined
+  if (inactive) return { result: markForAgent(inactive), isError: true }
   // why: marked before any I/O, so a Bash call that later passes on doubt still makes its turn's default-branch change count.
   if (event.tool === 'Bash') markBashRan()
-  // why: a model that works after an empty doorbell makes it a work turn, which its Stop holds like any other.
-  if (!event.agentId) noteWorked()
   try {
     return await handleGatedCall(port, event, next)
   } finally {
     rereadAfterCall(port, event)
   }
 }
+
+/**
+ * Tells whether a hook of the core answers a call beneath its guard, as it does every tool of its own.
+ * @param event - The call.
+ * @returns Whether one does.
+ */
+export const isAnsweredByCore = (event: Frozen<Args<'tool.call'>>): boolean => event.tool.startsWith(modToolPrefix)
 
 /**
  * Tells whether a call may have changed the unit's issues: a Bash command that runs `gh`, or another server's MCP tool.
@@ -83,14 +88,6 @@ function rereadAfterCall(port: EnginePort, event: Frozen<Args<'tool.call'>>): vo
 }
 
 /**
- * Tells whether a tool call is a nudge this load is sending now.
- * @param tool - The called tool.
- * @param message - Its message argument.
- * @returns Whether it is a SendMessage carrying a registered nudge text.
- */
-const isNudgeCall = (tool: string, message: unknown): boolean => tool === 'SendMessage' && isRegisteredNudge(message)
-
-/**
  * Enforces flow prerequisites before dispatch and records successful handoff writes.
  * @param port - The engine calls.
  * @param event - The tool call being gated.
@@ -98,12 +95,6 @@ const isNudgeCall = (tool: string, message: unknown): boolean => tool === 'SendM
  * @returns The refusal or dispatched tool result.
  */
 async function handleGatedCall(port: EnginePort, event: Frozen<Args<'tool.call'>>, next: ToolChain): Promise<EventResult<'tool.call'>> {
-  // why: the mod's own tools answer without next, so no permission check reaches them, and the coordinator guard must run first.
-  const coordinatorDeny = await denyCoordinatorCall(port, event)
-  if (coordinatorDeny) return { deny: coordinatorDeny }
-  // why: a cancel gates every tool but send, the mod's own included, until the unit replies or the user lifts it.
-  const cancelDeny = await denyCancelledCall(port, event.tool, event.agentId)
-  if (cancelDeny) return { deny: cancelDeny }
   // why: the run tool runs its argv as the user's shell would, so the closed list judges it as it judges Bash.
   const callArgs: Readonly<Record<string, unknown>> = event
   const runArgv = event.tool === `${modToolPrefix}run` && Array.isArray(callArgs.argv) ? callArgs.argv.map(String) : undefined
@@ -113,42 +104,30 @@ async function handleGatedCall(port: EnginePort, event: Frozen<Args<'tool.call'>
   const args: Record<string, unknown> = { ...event }
   if (event.tool === 'Skill') {
     const name = toStringOrEmpty(args.skill).split(':').pop() ?? ''
-    const steps = Object.values(flowDefinitions.flows).flatMap(flow => flow.steps.map(step => step.skill))
-    if (!event.agentId && steps.includes(name) && !(await readSession(port)).flow) {
-      return { deny: markForAgent(`${name} is a flow step and no flow is declared — classify the work per AGENTS.md (read the issue if there is one), call declare_flow, then run ${name} again.`) }
+    const steps = Object.values(flowDefinitions.flows).flatMap(flow => flow.steps.filter(step => !step.isFreeWithoutFlow).map(step => step.skill))
+    // why: outside every repository the user may run any skill with no ceremony, so an inert session's flow step needs no flow.
+    if (steps.includes(name) && !(await readSession(port)).flow && (await judgeInert(port)).kind !== 'inert') {
+      // why: a user step's skill is the user's to type even with no flow.
+      if (isUserStepSkill(name)) return { deny: markForAgent(judgeSkillCall(name, event.agentId, [], []) ?? '') }
+      if (!event.agentId) return { deny: markForAgent(describeDeclareFirst(name)) }
     }
     // why: a user step's skill is the user's to start; a failed check throws to the guard's doubt, which refuses it.
     const refusal = isUserStepSkill(name) ? await judgeUserStepSkill(port, name, event.agentId) : undefined
     return refusal ? { deny: markForAgent(refusal) } : next(event)
   }
-  // why: the Verify config approval and the user's /flow steps are the user's, from their own terminal, in every session: no agent command names the script or types a step.
-  const approvalDeny = event.tool === 'Bash'
-    ? judgeApprovalBash(toStringOrEmpty(args.command)) ?? judgeReservedFlowBash(toStringOrEmpty(args.command), (await port.readHerdrEnv()).socketPath)
-    : undefined
-  if (approvalDeny) return { deny: approvalDeny }
-  // why: a heredoc that ends early runs the rest of its body as shell, in any session.
-  const heredocDeny = event.tool === 'Bash' ? judgeHeredocBash(toStringOrEmpty(args.command)) : undefined
-  if (heredocDeny) return { deny: heredocDeny }
-  // why: every GitHub issue write goes through the issue tools, which check its fields; a raw one is refused before it runs.
-  const issueDeny = event.tool === 'Bash' ? judgeIssueBash(toStringOrEmpty(args.command)) : undefined
-  if (issueDeny) return { deny: issueDeny }
-  // why: the records, the mailbox among them, are written only through the mod's own code; this guard is a best effort.
-  const mailDeny = event.tool === 'Bash' ? judgeRecordsBash(toStringOrEmpty(args.command))
-    : isJudgedTool(event.tool) ? judgeMailboxWrite(toStringOrEmpty(args.file_path ?? args.notebook_path)) : undefined
-  if (mailDeny) return { deny: mailDeny }
-  const delegatedDeny = event.tool === 'Bash' ? await denyDelegatedCommand(port, toStringOrEmpty(args.command)) : undefined
-  if (delegatedDeny) return { deny: delegatedDeny }
-  const unapprovedDeny = event.tool === 'Bash' && await runsGitCommit(port, toStringOrEmpty(args.command)) ? await denyUnapprovedCommit(port) : undefined
-  if (unapprovedDeny) return { deny: unapprovedDeny }
+  const mailboxDeny = isJudgedTool(event.tool) ? judgeMailboxWrite(toStringOrEmpty(args.file_path ?? args.notebook_path)) : undefined
+  const earlyDeny = event.tool === 'Bash' ? await judgeEarlyBash(port, toStringOrEmpty(args.command)) : mailboxDeny === undefined ? undefined : { deny: mailboxDeny, isWriteGuard: true }
+  if (earlyDeny) return { deny: earlyDeny.isWriteGuard ? await guardCopy(port, earlyDeny.deny) : earlyDeny.deny }
   // why: commits, pushes and ref rewrites are the user's in every session, so the closed list is judged before the call, not detected after it.
   const closedListDeny = event.tool === 'Bash' ? await denyClosedListCommand(port, toStringOrEmpty(args.command)) : undefined
-  if (closedListDeny) return { deny: closedListDeny }
-  const herdrDeny = await denyOutsideHerdr(port, event.tool)
-  if (herdrDeny) return { deny: herdrDeny }
+  if (closedListDeny) return { deny: await guardCopy(port, closedListDeny) }
   // why: a Bash command may change the tree, so the view is recomputed before it runs, from the tree as it stands, unless a read is in flight.
   if (event.tool === 'Bash') await bestEffort(port, 'call start reread', () => rereadAtCallStart(port), undefined)
   if (!isJudgedTool(event.tool)) return event.tool === 'Agent' ? appendAgentWorktreeNote(args, await next(event)) : next(event)
-  const verdict = await judgeToolCall(port, args)
+  const placed = await judgeToolCall(port, args)
+  // why: the branch rule judges first, so a default-branch write gets its refusal; the ponytail rule then gates a repository write in a declared flow, except decision prose, judged by its resolved target.
+  const isGated = placed.decision === 'allow' && placed.isRepositoryWrite && !isDecisionProse(placed.path ?? '')
+  const verdict = isGated && (await readSession(port)).flow ? await judgePonytail(port, event) : placed
   if (verdict.decision === 'deny') {
     // why: the deny never waits for the lock: a hook past its budget fails, and its .catch denies without the verdict's reason.
     void bestEffort(port, 'blocked edit record', () => withRecordLock(async () => {
@@ -165,11 +144,16 @@ async function handleGatedCall(port: EnginePort, event: Frozen<Args<'tool.call'>
 }
 
 /**
- * Reads a tool call's arguments, which the engine spreads onto the call.
- * @param event - The tool call.
- * @returns Its fields.
+ * Words a write guard's deny on a copy that is not live as that copy's refusal, which names the marker's state; the guards run in every
+ * session, an inert one included, so the marker is read here and not at the boundary an inert session skips.
+ * @param port - The engine calls.
+ * @param deny - The guard's deny.
+ * @returns The not-live refusal, or the guard's own deny on a live copy.
  */
-const callArgsOf = (event: Frozen<Args<'tool.call'>>): Readonly<Record<string, unknown>> => event
+async function guardCopy(port: EnginePort, deny: string): Promise<string> {
+  const live = await readLiveCopy(port)
+  return live.kind === 'live' ? deny : markForAgent(describeNotLive(live.state, 'this command, which a write guard judges,'))
+}
 
 /**
  * Runs a file write with the view already showing its tree as changed, then lets the real tree decide again, so a failed or no-op write goes back.
@@ -187,17 +171,6 @@ async function runWrite(port: EnginePort, write: () => Promise<EventResult<'tool
     // why: deferred so the next call starts without waiting on this read.
     port.defer(() => { void bestEffort(port, 'call end reread', () => reread(port, false), undefined) })
   }
-}
-
-/**
- * Refuses, inside herdr, the chat moving into a worktree herdr would not own.
- * @param port - The engine calls.
- * @param tool - The called tool.
- * @returns The deny reason, or undefined when the call may run.
- */
-async function denyOutsideHerdr(port: EnginePort, tool: string): Promise<string | undefined> {
-  if (tool !== 'EnterWorktree' || !await isInsideHerdr(port)) return undefined
-  return markForAgent(`EnterWorktree is refused inside herdr: a parallel unit never runs in this chat — ${spawnGuide}.`)
 }
 
 /**

@@ -19,6 +19,8 @@ export interface Step {
   observe?: StepEvidence
   requires?: PullRequestRequirement
   isInWorktree?: boolean
+  /** Whether its skill also runs with no flow declared, as the external skill describes it. */
+  isFreeWithoutFlow?: boolean
 }
 
 /** Names how a flow relates to an issue: it needs one, creates one, has none, or takes the followed-up one. */
@@ -51,7 +53,7 @@ export const flowDefinitions: AgreementDefinitions = {
     'small-feature': {
       label: 'Small feature', issue: 'produced', declaredBy: 'agent',
       steps: [
-        { id: 'grill', label: 'Grill', skill: 'grilling' },
+        { id: 'grill', label: 'Grill', skill: 'grilling', isFreeWithoutFlow: true },
         { id: 'spec', label: 'Spec', skill: 'to-spec', isHuman: true },
         { id: 'tickets', label: 'Tickets', skill: 'to-tickets', isHuman: true, isOptional: true },
         { id: 'code', label: 'Code', isUnlocking: true },

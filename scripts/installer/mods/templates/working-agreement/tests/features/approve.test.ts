@@ -1,9 +1,8 @@
 import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
-import { mailNudge, mailBox, unitAt } from '../support/mail'
-import { approvalCommand, diagnosed, diagnoseRuns, diagnosisComment, trivialFlow, verifyFile, verifyId } from '../support/builders'
-import { enterOwnPrompt, readCurrentStep, readFlowStatus, runFlowCommand, startSession } from '../support/helpers'
-import { createWorld, markSpawned, records, seedDelegation } from '../support/world'
+import { diagnosed, diagnoseRuns, diagnosisComment } from '../support/builders'
+import { readCurrentStep, readFlowStatus, runFlowCommand, startSession } from '../support/helpers'
+import { createWorld } from '../support/world'
 import type { Options } from '../support/world'
 
 const url = diagnosisComment.url
@@ -121,7 +120,7 @@ test('a repeated approval of the approved comment changes no record', async ($, 
   expect(sessions.get('sid')?.units[0]?.approvedRed).toEqual(pinned)
 })
 
-// group: A repeated approval starts no turn and records no delegated step
+// group: A repeated approval starts no turn and records no step
 // contract: a repeat of the approved comment while the session is idle submits no start prompt
 test('a repeated approval while idle submits no prompt', async ($, on) => {
   const world = createWorld(on, { branch: 'fix' }, { ...options(), unit: diagnosed })
@@ -131,41 +130,37 @@ test('a repeated approval while idle submits no prompt', async ($, on) => {
   expect(world.prompts.filter(text => text.includes('approved'))).toEqual([])
 })
 
-// contract: (pin, not a red: its change only starts the session, so the mod's tools are registered as at any real start) a repeat while the session is busy leaves the start the first approval kept, which the turn's end submits once, never the repeat's
-// contract: an approval while busy fills the box with its start once; a repeat of it fills nothing and leaves that start in the box, and the mod submits no prompt
-test('a repeated approval while busy fills the box with one start and submits no prompt', async ($, on) => {
+// contract: an approval typed mid-turn is refused and leaves the box empty; once the turn ends it fills the box with its start once, a repeat of it fills nothing and leaves that start in the box, and the mod submits no prompt
+test('a repeated approval after a refused mid-turn one fills the box with one start and submits no prompt', async ($, on) => {
   const world = createWorld(on, { branch: 'fix' }, options())
   await startSession($)
   await $.turn.start({ text: 'work', turnId: 't' })
+  expect((await runFlowCommand($, `approve ${url}`)).text).toContain('Run it again once the turn ends.')
+  expect(world.box.text).toBe('')
+  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 't' })
+  await world.clock.settle()
   expect((await runFlowCommand($, `approve ${url}`)).text).toContain('Diagnosis approved')
   await world.clock.settle()
   expect((await runFlowCommand($, `approve ${url}`)).text).toContain(`Already approved: ${url}`)
-  await world.clock.settle()
-  expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block ?? '').not.toContain('Diagnosis approved')
-  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 't' })
   await world.clock.settle()
   expect({ fills: world.fills.length, box: world.box.text, prompts: world.prompts }).toEqual({ fills: 1, box: expect.stringContaining(`Diagnosis approved: ${url}`), prompts: [] })
 })
 
-// contract: a repeat in a delegated unit whose first approval was the user's records no delegated step, and the pane credits none to delegation
-test('a repeated approval in a delegated unit records no delegated step', async ($, on) => {
+// contract: a repeat of the approved comment took no step, so it records none in the unit's steps
+test('a repeated approval records no step', async ($, on) => {
   const world = createWorld(on, { branch: 'fix' }, { ...options(), unit: diagnosed })
-  seedDelegation(world, 'coord', [1])
   expect((await runFlowCommand($, `approve ${url}`)).text).toContain(`Already approved: ${url}`)
-  expect(world.sessions.get('sid')?.units[0]?.delegated ?? []).toEqual([])
-  expect(await readFlowStatus($)).not.toContain('took /flow approve')
+  expect(world.sessions.get('sid')?.units[0]?.steps ?? []).toEqual([])
 })
 
-// contract: a fresh approval fills the box with its start and, in a delegated unit, records /flow approve as delegated
-test('a fresh approval in a delegated unit fills the box with its start and records /flow approve', async ($, on) => {
+// contract: a fresh approval fills the box with its start and records /flow approve in the unit's steps
+test('a fresh approval fills the box with its start and records /flow approve', async ($, on) => {
   const world = createWorld(on, { branch: 'fix' }, options())
-  seedDelegation(world, 'coord', [1])
   await startSession($)
   expect((await runFlowCommand($, `approve ${url}`)).text).toContain('Diagnosis approved')
   await world.clock.settle()
   expect(world.box.text).toStartWith(`Diagnosis approved: ${url}`)
-  expect(world.sessions.get('sid')?.units[0]?.delegated).toEqual(['/flow approve'])
-  expect(await readFlowStatus($)).toContain('took /flow approve')
+  expect(world.sessions.get('sid')?.units[0]?.steps).toEqual(['/flow approve'])
 })
 
 test('a refreshed cache without the approved comment reopens Diagnose as a cache miss, and a newer comment preserves the named approval', async ($, on) => {
@@ -179,36 +174,6 @@ test('a refreshed cache without the approved comment reopens Diagnose as a cache
   setup.comments = { 1: [] }
   await clock.advance(61000)
   expect(await readFlowStatus($)).toContain('▸ Diagnose · approval not in cached comments')
-})
-
-/**
- * Puts an answer from the user's mailbox in this unit's mailbox, as the user's inbox would send it.
- * @param files - The world's files.
- * @param body - The answer's text.
- */
-function deliverUserAnswer(files: Map<string, string>, body: string): void {
-  const envelope = { v: 2, id: 'q-1-re-user', kind: 'answer', from: 'user', to: unitAt(1), issue: 1, in_reply_to: 'q-1', seq: 1,
-    created_at: new Date(5).toISOString(), expects: '', attempt: 1, body, refs: [], author: 'agent', options: [] }
-  files.set(`${mailBox(1)}/new/q-1-re-user.1.json`, JSON.stringify(envelope))
-}
-
-// contract: a mailbox answer that names the diagnosis approval is delivered as information and leaves Diagnose waiting for the user's typed /flow approve
-test('a mailbox answer from the user never approves a diagnosis', async ($, on) => {
-  const world = createWorld(on, { branch: 'fix' }, options())
-  markSpawned(world, [1])
-  deliverUserAnswer(world.files, `/flow approve ${url}`)
-  expect(await enterOwnPrompt($, mailNudge)).toContain(`from user (seq 1`)
-  expect(world.sessions.get('sid')?.units[0]?.approval).toBeUndefined()
-  expect(await readCurrentStep($)).toBe('Diagnose')
-})
-
-// contract: a mailbox answer that names the Verify config approval is delivered as information and approves no config
-test('a mailbox answer from the user never approves a Verify config', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat', isDirty: true, changed: ['src/a.ts'], tree: 'tree' }, { session: trivialFlow(), verifyFile })
-  markSpawned(world, [1])
-  deliverUserAnswer(world.files, `/flow approve verify ${verifyId()} and ${approvalCommand()}`)
-  expect(await enterOwnPrompt($, mailNudge)).toContain(`from user`)
-  expect([...world.files.keys()].some(path => path.startsWith(`${records}/ok/`))).toBe(false)
 })
 
 // contract: a User answer comment on the issue, even one naming the diagnosis approval, approves nothing: approval stays the user's typed /flow approve

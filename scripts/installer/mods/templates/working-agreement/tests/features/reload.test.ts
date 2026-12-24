@@ -2,10 +2,11 @@ import { expect } from 'claude-code/testing'
 import type { Next } from 'claude-code'
 import type { ProcessState } from '../../types'
 
+import { inertSessionLimit, reportBoundaryFlip } from '../../hooks/core/boundary'
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { createFeaturePort } from '../../hooks/core/feature-port'
 import { readFault } from '../../hooks/core/fault-registry'
-import { updateProcessState } from '../../hooks/core/process-state'
+import { readProcessOrigin, updateProcessState } from '../../hooks/core/process-state'
 import { reread } from '../../hooks/core/pane-view'
 import { temporaryPath } from '../../hooks/core/record-store'
 import { mirrorSession, readSession, updateSession } from '../../hooks/core/session-records'
@@ -16,25 +17,17 @@ import { withVerifyTurn } from '../../hooks/core/verify-queue'
 import { createEmptySession } from '../../hooks/domain/records'
 import { startHandoff } from '../../hooks/features/handoff'
 import { handleFlowCommand } from '../../hooks/handlers/flow-command'
-import { handleMailPromptSubmit } from '../../hooks/handlers/mail'
 import { handleTurnComplete, handleTurnStart } from '../../hooks/handlers/turn'
-import { handleStop } from '../../hooks/handlers/worktree'
 import { coordinator, diagnoseRuns, diagnosisComment } from '../support/builders'
-import { inside } from '../support/helpers'
+import { inside, unitSession } from '../support/helpers'
 import { test } from '../support/kit'
-import { mailNudge, unitSession, mailBox, unitAt } from '../support/mail'
-import { childCheckout, parChild } from '../support/parallel-worktrees'
+import { listNotLive, placeMarker } from '../support/live-copy'
 import { createModuleHarness, newProcess, nextTurnId, reloadModule } from '../support/reload'
 import type { ModuleHarness } from '../support/reload'
-import { common, coordinatorHost, createGate, createTestPort, createWorld, markSpawned, records, scopeFile } from '../support/world'
+import { common, createGate, createTestPort, createWorld, markSpawned, records } from '../support/world'
 import type { World } from '../support/world'
-
 /** One minute, in milliseconds. */
 const minuteMs = 60000
-/** The words a unit's stop names when its turn sent its coordinator nothing. */
-const noMessage = 'with no message to its coordinator'
-/** Why a stop after a reload cannot tell whether its turn sent a message. */
-const unvouched = 'the mod reloaded since this turn\'s start could be observed and cannot tell whether this turn sent a message'
 /** The start of the reason a handoff fails when the process that ran it ended. */
 const processFailure = 'a handoff was running and has no continuation in this process (the session\'s previous process ended)'
 
@@ -52,18 +45,6 @@ function arrangeUnit(on: Parameters<typeof createWorld>[0]): World {
 }
 
 /**
- * Builds unit `a` of issue 1, at Integrate, delegated by a running coordinator `coord`.
- * @param on - The test's hook registration.
- * @returns The world.
- */
-function arrangeDelegatedChild(on: Parameters<typeof createWorld>[0]): World {
-  const world = createWorld(on, childCheckout(), { ...parChild(), herdrEnv: inside })
-  world.files.set(scopeFile('coord'), JSON.stringify({ v: 1, sessionId: 'coord', issues: [1], coversCreated: false, host: coordinatorHost }))
-  markSpawned(world, [1])
-  return world
-}
-
-/**
  * Builds a Fix world whose diagnosis waits for its approval, so an approval keeps a start while a turn runs.
  * @param on - The test's hook registration.
  * @returns The world.
@@ -73,16 +54,6 @@ function arrangeApproval(on: Parameters<typeof createWorld>[0]): World {
     session: { flow: 'fix', info: { 1: { title: 'bug', labels: ['ready-for-agent'] } } },
     unit: { runs: [diagnoseRuns[0]!] }, comments: { 1: [diagnosisComment] }, issueLabels: { 1: ['ready-for-agent'] },
   })
-}
-
-/**
- * Leaves a message from the coordinator unread in the unit's mailbox.
- * @param world - The world.
- * @param ageMs - How long ago it was sent.
- */
-function seedUnreadMail(world: World, ageMs: number): void {
-  world.files.set(`${mailBox(12)}/new/m1.1.json`, JSON.stringify({ v: 2, id: 'm1', kind: 'assign', from: 'coordinator-sid', to: unitAt(12), issue: 12, in_reply_to: '', seq: 1,
-    created_at: new Date(world.clock.now() - ageMs).toISOString(), expects: '', attempt: 1, body: 'work on it', refs: [], author: 'agent', options: [] }))
 }
 
 /**
@@ -123,8 +94,7 @@ const startTurn = (harness: ModuleHarness, turnId = nextTurnId(harness)): Promis
  * @returns Once the turn's end settled.
  */
 async function completeTurn(harness: ModuleHarness, turnId = harness.turns.last, isAborted = false): Promise<void> {
-  await handleTurnComplete(harness.port, { reason: isAborted ? 'aborted' : 'answer', answer: '', durationMs: 0, isAborted, turnId } as never,
-    (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
+  await handleTurnComplete(harness.port, { reason: isAborted ? 'aborted' : 'answer', answer: '', durationMs: 0, isAborted, turnId } as never, (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
   await harness.world.clock.settle()
 }
 
@@ -150,16 +120,6 @@ async function allocateTimes(harness: ModuleHarness, isOld: boolean, times: numb
   if (times <= 0) return
   await allocate(harness, isOld)
   await allocateTimes(harness, isOld, times - 1)
-}
-
-/**
- * Raises the main agent's stop and reads its block.
- * @param harness - The direct-dispatch harness.
- * @returns The block's text, empty when the stop goes through.
- */
-async function stop(harness: ModuleHarness): Promise<string> {
-  const result = await handleStop(harness.port, { stop_hook_active: false, background_tasks: [] } as never, (async () => ({})) as unknown as Next<'classic.Stop'>)
-  return (result as { block?: string }).block ?? ''
 }
 
 // group: Module state a reload starts over
@@ -201,7 +161,6 @@ test('a process state of an unknown shape is left as it is', async (_$, on) => {
   const foreign = { shape: 'v9', running: 't1' }
   world.processState.value = foreign
   await reloadModule(harness)
-  seedUnreadMail(world, 6 * minuteMs)
   await harness.tick()
   await completeTurn(harness)
   expect(world.processState.value).toEqual(foreign)
@@ -217,29 +176,10 @@ test('a process state the mod cannot use is shown on the pane until a read succe
   await reread(harness.port, true)
   const row = world.views.at(-1)?.notes.find(note => note.key === 'Process')
   expect(row?.value).toContain('a value of a shape this module does not know')
-  expect(row?.value).toContain('the Verify config ask and the turn-end asks it keeps are unknown')
+  expect(row?.value).toContain('the Verify config ask it keeps is unknown')
   world.processState.value = undefined
   await reread(harness.port, true)
   expect((world.views.at(-1)?.notes ?? []).some(note => note.key === 'Process')).toBe(false)
-})
-
-// contract: A10 after a reload mid-turn: the new load did not see the turn start, so the turn end asks once more, saying it cannot tell whether the turn sent a message, then not again; a turn it saw start in the same state is not asked again
-test('a turn end asked before a reload is asked once more, saying the mod cannot tell, and a later turn of that state is not', async (_$, on) => {
-  const world = arrangeDelegatedChild(on)
-  world.files.set(`${mailBox(1)}/cur/a1.1.json`, JSON.stringify({ v: 2, id: 'a1', kind: 'assign', from: 'coordinator-coord', to: unitAt(1), issue: 1, in_reply_to: '', seq: 1,
-    created_at: '2026-11-03T00:00:00.000Z', expects: '', attempt: 1, body: 'do it', refs: [], author: 'agent', options: [] }))
-  const harness = createModuleHarness(world)
-  await newProcess(harness)
-  await startTurn(harness)
-  expect(await stop(harness)).toContain(noMessage)
-  expect(await stop(harness)).not.toContain(noMessage)
-  await reloadModule(harness)
-  const again = await stop(harness)
-  expect(again).toContain(unvouched)
-  expect(await stop(harness)).not.toContain('turn ends at')
-  await completeTurn(harness)
-  await startTurn(harness)
-  expect(await stop(harness)).not.toContain(noMessage)
 })
 
 // group: The fix-first review of the upgrade and the races
@@ -319,10 +259,9 @@ test('a process state missing a field is read as unknown and left as it is', asy
   const harness = createModuleHarness(world)
   await newProcess(harness)
   await startTurn(harness)
-  const partial = { shape: 'v2', generation: 'g1', verifyAskedBlob: null }
+  const partial = { shape: 'v2', generation: 'g1' }
   world.processState.value = partial
   await reloadModule(harness)
-  seedUnreadMail(world, 6 * minuteMs)
   await harness.tick()
   await startTurn(harness, 't2')
   expect({ state: world.processState.value }).toEqual({ state: partial })
@@ -518,18 +457,27 @@ test('/flow status prints a process fault once, with its action', async (_$, on)
  * @param harness - The direct-dispatch harness.
  * @returns What the command answers.
  */
-const runStatus = (harness: ModuleHarness): Promise<string> => handleFlowCommand(harness.port, { args: 'status', origin: { kind: 'user' } } as never)
+const runStatus = (harness: ModuleHarness): Promise<string> => handleFlowCommand(harness.port, { args: 'status', origin: { kind: 'user' } } as never).then(answer => String(answer.text))
 
-// contract: after a reload while idle the load cannot rule out a running turn, so the first wake, though it took only an inform, is asked exactly once, with the wording that the mod cannot tell whether the turn sent a message
-test('a reload while idle, then an inform wake, gives exactly one ask saying the mod cannot tell', async (_$, on) => {
-  const world = arrangeDelegatedChild(on)
+// group: The process state of an inactive start
+// contract: a start on a copy that is not live seeds the process state, so a reload later in that process is taken for a reload, never for a new process
+test('a start on a not-live copy seeds the process state, so a later reload is no new process', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feat' })
+  placeMarker(world, listNotLive().find(each => each.names === 'fenced')?.content ?? null)
   const harness = createModuleHarness(world)
   await newProcess(harness)
-  await reloadModule(harness)
-  world.files.set(`${mailBox(1)}/new/n1.1.json`, JSON.stringify({ v: 2, id: 'n1', kind: 'inform', from: 'coordinator-coord', to: unitAt(1), issue: 1, in_reply_to: '', seq: 1,
-    created_at: '2026-11-03T00:00:00.000Z', expects: '', attempt: 1, body: 'FYI: the parent moved.', refs: [], author: 'agent', options: [] }))
-  await handleMailPromptSubmit(harness.port, { prompt: mailNudge, permission_mode: 'default' } as never,
-    (async () => ({})) as unknown as Next<'classic.UserPromptSubmit'>)
-  const asks = [await stop(harness), await stop(harness)].filter(block => block.includes('turn ends at'))
-  expect({ count: asks.length, isWorded: asks[0]?.includes(unvouched) ?? false }).toEqual({ count: 1, isWorded: true })
+  expect(await readProcessOrigin(harness.port)).toBe('reload')
+})
+
+// contract: the process state keeps the inert reports of the latest sessions only, so a process that starts many inert sessions never grows it without bound, and the latest session's report stands
+test('the inert sessions the process state keeps are capped, keeping the latest', async (_$, on) => {
+  const world = createWorld(on, { branch: 'main' }, { isOutsideRepo: true, isStateAbsent: true, walkStop: 'root', cwd: '/workspace/brainstorm' })
+  const harness = createModuleHarness(world)
+  const ids = Array.from({ length: inertSessionLimit + 5 }, (_, index) => `s${index}`)
+  // why: the host holds the process state per chat, so the earlier sessions' reports are seeded in the latest chat's own state.
+  world.chat.id = ids.at(-1)!
+  world.processState.value = { shape: 'v2', generation: 'g', verifyAskedBlob: null, handoffCarry: null, inertSessions: ids.slice(0, -1) } satisfies ProcessState
+  await reportBoundaryFlip(harness.port)
+  const held = (world.processState.value as ProcessState).inertSessions
+  expect({ count: held.length, latest: held.at(-1) }).toEqual({ count: inertSessionLimit, latest: ids.at(-1) })
 })

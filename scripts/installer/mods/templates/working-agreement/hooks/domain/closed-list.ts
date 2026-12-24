@@ -366,7 +366,7 @@ function setsConfigEnvironment(entry: SimpleCommand): boolean {
 }
 
 /**
- * Tells whether a Bash line names git, gh or herdr where the doubt rule reads it: as the program of a command the walker reaches, inner
+ * Tells whether a Bash line names git, gh or the terminal multiplexer where the doubt rule reads it: as the program of a command the walker reaches, inner
  * commands and shell-fed scripts included, or in what the walker cannot read; a heredoc body and an interpreter's code are data.
  * @param command - The raw Bash command.
  * @returns Whether the line is dangerous on doubt.
@@ -410,6 +410,6 @@ export function judgeClosedList(command: string, facts: ClosedListFacts): Closed
   if (judged === undefined) return {}
   if (typeof judged !== 'string') return { unresolved: judged }
   return { deny: markForAgent(`This command is refused before it runs (it runs ${judged}): commits, pushes, merges, history and ref rewrites, `
-    + 'commands that destroy uncommitted work, GitHub writes and PR merges are the user\'s, in every session. Prepare the command for the user to run; '
-    + 'a delegated unit commits through the commit tool. If the line only reads, split it so each git or gh command is a plain command with literal words.') }
+    + 'commands that destroy uncommitted work, GitHub writes and PR merges are the user\'s, in every session. Prepare the command for the user to run. '
+    + 'If the line only reads, split it so each git or gh command is a plain command with literal words.') }
 }

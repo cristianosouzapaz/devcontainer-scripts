@@ -48,11 +48,14 @@ test('a retired field names the config file and the remedy', async ($, on) => {
   expect(result.result).toContain('regenerate the config, or move per-change checks into rules')
 })
 
+// contract: a Verify on a config the user has not approved starts by saying so and ends by sending the agent to the user, and /flow approve verify, with or without an id, only shows the config and the terminal command that approves it: Verify passes once that command ran
 test('/flow approve verify, with or without an id, only shows every argv and glob and the terminal command that approves the config', async ($, on) => {
   const file = JSON.stringify(config)
   const world = createWorld(on, { ...changed }, { verifyFile: file })
   const refused = await $.tool.call({ tool: 'mcp__working-agreement__verify' })
   expect(refused.result).toContain('the user approves it from their own terminal, never from a session: bash ')
+  // why: a hook around Verify adds its own words after an answer that starts so.
+  expect(refused.result).toMatch(/^Config not approved\. [\s\S]*End your turn and ask the user to run it\.$/)
   for (const args of ['approve verify', `approve verify ${verifyId(file)}`, 'approve verify deadbee']) {
     const preview = (await runFlowCommand($, args)).text
     expect(preview).toContain('src/**')

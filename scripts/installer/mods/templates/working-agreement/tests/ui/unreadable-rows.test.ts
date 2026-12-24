@@ -1,9 +1,10 @@
 import { expect } from 'claude-code/testing'
 
-import { buildChanged, coordinator, diagnoseRuns, diagnosisComment, noFlow, pushedCloseOut, verifyFile } from '../support/builders'
-import { endTurn, inside, mountPane, readFlowStatus, readPromptContext, readStatusRow, runFlowCommand, startSession, textOf } from '../support/helpers'
+import { buildChanged, noFlow, pushedCloseOut, verifyFile } from '../support/builders'
+import { endTurn, inside, mountPane, readFlowStatus, readPromptContext, readStatusRow, startSession, textOf } from '../support/helpers'
+import { nameAgent } from '../support/herdr'
 import { test } from '../support/kit'
-import { buildScope, coordinatorHost, createGate, createTestPort, createWorld, markSpawned, records, root, scopeFile, seedDelegation } from '../support/world'
+import { createGate, createTestPort, createWorld, records, root, seedDelegation } from '../support/world'
 import type { Options, World } from '../support/world'
 import { tickMs } from '../../hooks/core/timing'
 import { renewModuleState } from '../../hooks/lib/module-state'
@@ -22,8 +23,6 @@ const spawnRecord = `${records}/spawn/1.json`
 const unreadableSpawn = { failRead: (path: string): boolean => path === spawnRecord }
 const smallFeatureOn1: Options = { session: { flow: 'small-feature', issues: [1], info: { 1: { title: 'a', labels: [] } } } }
 const dubious = { failRun: (argv: string[]) => argv.includes('--show-toplevel') ? { exitCode: 128, stderr: 'fatal: detected dubious ownership in repository at \'/repo\'' } : undefined }
-const awaitingApproval: Options = { herdrEnv: inside, session: { flow: 'fix', info: { 1: { title: 'bug', labels: ['ready-for-agent'] } } },
-  unit: { runs: [diagnoseRuns[0]!] }, comments: { 1: [diagnosisComment] }, issueLabels: { 1: ['ready-for-agent'] } }
 /** git's own words when HEAD is corrupt, which it shares with a directory no repository owns. */
 const notARepository = 'fatal: not a git repository (or any of the parent directories): .git'
 
@@ -94,37 +93,15 @@ test('a newer failed refresh keeps its stale mark when an older good refresh pai
   expect(readViewRow(world, 'Flow')).toContain('the pane state is unreadable: session store unavailable')
 })
 
-// contract: an unreadable delegation lookup shows Delegation · unreadable with the failed read and its check, even when the unit took no delegated step
-test('an unreadable delegation lookup with no delegated step shows Delegation · unreadable', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { ...smallFeatureOn1, ...unreadableSpawn })
-  world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-  markSpawned(world, [1])
-  expect(readStatusRow(await readFlowStatus($), 'Delegation')).toMatch(/^Delegation {2}unreadable · .+ is unreadable: .+; check \S/)
-})
-
-// contract: an own scope that is no valid scope shows Delegating · unreadable on the pane and in /flow status, which still prints the rest of the status
-test('an invalid own scope shows Delegating · unreadable on the pane and in /flow status, which still prints the rest', async ($, on) => {
-  const world = createWorld(on, { branch: 'main' }, { session: coordinator })
-  world.files.set(scopeFile('sid'), JSON.stringify({ v: 2 }))
-  await startSession($)
-  await tick(world)
-  expect(world.views.at(-1)?.meta.filter(row => row.key === 'Delegating').map(row => row.value)).toEqual([
-    expect.stringMatching(new RegExp(`^unreadable · the delegation scope ${scopeFile('sid')} is unreadable: .+; check `)),
-  ])
-  const status = (await runFlowCommand($, 'status')).text ?? ''
-  expect(status).toMatch(new RegExp(`Delegating {2}unreadable · the delegation scope ${scopeFile('sid')} is unreadable: `))
-  expect(status).toContain('Coordinator')
-  expect(status.split('\n').length).toBeGreaterThan(3)
-})
-
-// contract: an unreadable delegation lookup is never taken for not delegated: the sidebar says delegation unreadable and no prompt suggestion is made
-test('an unreadable delegation lookup labels the sidebar delegation unreadable and suggests no command', async ($, on) => {
-  const world = createWorld(on, { branch: 'fix' }, { ...awaitingApproval, ...unreadableSpawn })
+// contract: with the unit's spawn record unreadable, its sidebar report names the issue alone and holds no word of a delegation
+test('an unreadable spawn record leaves the sidebar naming the issue alone, with no delegation word', async ($, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { ...smallFeatureOn1, ...unreadableSpawn, herdrEnv: inside, herdrReply: nameAgent() })
   seedDelegation(world, 'coord', [1])
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  await startSession($)
   await endTurn($)
-  expect(world.runs.filter(run => run.includes('flow_unit=')).at(-1)).toContain(' · delegation unreadable --token')
-  expect(world.suggestions).toEqual([])
+  const report = world.herdrCalls.at(-1)?.argv
+  expect(report).toContain('flow_unit=#1')
+  expect(report?.join(' ')).not.toMatch(/delegat/i)
 })
 
 // contract: an unreadable delegation lookup wakes no unit after a terminal approval of its Verify config
@@ -190,37 +167,6 @@ test('outside a repository the PR step shows no GitHub fact', async (_$, on) => 
   expect(await readPrState(world, { ...createEmptySession('sid'), flow: 'close-out', issues: [1, 2] })).toEqual({ fact: undefined, detail: undefined, factCode: undefined })
 })
 
-// contract: a coordinator whose liveness cannot be read after the lookup found its scope leaves the delegation unreadable, never not delegated
-test('a coordinator liveness unread after the lookup labels the sidebar delegation unreadable and suggests no command', async ($, on) => {
-  const stat = `/proc/${coordinatorHost.pid}/stat`
-  const probe = { armed: false, reads: 0 }
-  const world = createWorld(on, { branch: 'fix' }, { ...awaitingApproval, failRead: path => path === stat && probe.armed && ++probe.reads > 1 })
-  seedDelegation(world, 'coord', [1])
-  await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  await endTurn($)
-  probe.armed = true
-  await refreshView(createTestPort(world))
-  expect(probe.reads).toBeGreaterThan(1)
-  expect(world.runs.filter(run => run.includes('flow_unit=')).at(-1)).toContain(' · delegation unreadable --token')
-  expect(world.suggestions).toEqual([])
-})
-
-// contract: an unreadable own scope notifies the coordinator once per distinct failure, never once per tick, while its Delegating row shows it
-test('an unreadable own scope notifies once per distinct failure, never once per tick', async ($, on) => {
-  const world = createWorld(on, { branch: 'main' }, { session: coordinator })
-  world.files.set(scopeFile('sid'), '{')
-  await startSession($)
-  const told = (): string[] => world.notifications.filter(text => text.startsWith('this coordinator cannot read its scope'))
-  await tick(world)
-  await tick(world)
-  expect(told()).toHaveLength(1)
-  world.files.set(scopeFile('sid'), JSON.stringify({ v: 2 }))
-  await tick(world)
-  await tick(world)
-  expect(told()).toHaveLength(2)
-  expect(world.views.at(-1)?.meta.filter(row => row.key === 'Delegating')).toHaveLength(1)
-})
-
 // contract: a git state read that fails gives the current Code step git state unreadable with guidance naming the failed read's check, never a re-declare hint or GitHub unreachable
 test('a dubious-ownership git failure shows git state unreadable and its guidance on the current Code step', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: { flow: 'trivial' }, ...dubious })
@@ -253,22 +199,6 @@ test('a first refresh that fails publishes a Flow unreadable row', async (_$, on
   const port = createTestPort(world)
   await refreshView({ ...port, readSessionState: async () => { throw new Error('session store unavailable') } })
   expect(readViewRow(world, 'Flow')).toMatch(/^unreadable · the pane state is unreadable: session store unavailable; /)
-})
-
-// contract: an own scope that reads again lets the same failure notify once more when it returns
-test('an own scope unreadable, readable, then unreadable with the same failure notifies twice', async ($, on) => {
-  const world = createWorld(on, { branch: 'main' }, { session: coordinator })
-  world.files.set(scopeFile('sid'), '{')
-  await startSession($)
-  const told = (): string[] => world.notifications.filter(text => text.startsWith('this coordinator cannot read its scope'))
-  await tick(world)
-  expect(told()).toHaveLength(1)
-  world.files.set(scopeFile('sid'), buildScope('sid', [1]))
-  await tick(world)
-  world.files.set(scopeFile('sid'), '{')
-  await tick(world)
-  expect(told()).toHaveLength(2)
-  expect(new Set(told()).size).toBe(1)
 })
 
 /**
@@ -336,11 +266,11 @@ test('an existing flow with an unreadable common directory keeps its violation a
   const view = world.views.at(-1)
   expect(readViewRow(world, 'Repository')).toBe(`unreadable: ${notARepository}`)
   expect(view?.violations?.map(row => row.factId)).toEqual(['v'])
-  expect(readViewRow(world, 'Inbox')).toBeUndefined()
+  expect(view?.steps).toEqual([])
   const status = (await readFlowStatus($)) ?? ''
   expect(readStatusRow(status, 'Violation')).toContain(' · open')
   expect(status).not.toContain('No flow declared')
-  expect(readStatusRow(status, 'Inbox')).toBe('')
+  expect(readStatusRow(status, 'Slice')).toBe('')
 })
 
 // contract: preservation: outside a repository neither the pane nor /flow status shows a Repository row

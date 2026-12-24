@@ -1,22 +1,27 @@
-import { runGit } from '../lib/git'
-import { branchFirstInstruction } from '../domain/requirements'
+import { readBaseBranch, runGit } from '../lib/git'
 import { describeReadFailure } from '../domain/read-direction'
 import { deny } from '../domain/verdicts'
 import type { Verdict } from '../domain/verdicts'
 import { toStringOrEmpty } from '../lib/json'
 import { normalizePath, toRepoRelative } from '../lib/paths'
+import type { ProcessPort } from '../lib/process'
 import type { EnginePort } from './engine-port'
+import { describeLanded, readLanding } from './decision-branch'
+import { describeLandingAdvice } from './landing-advice'
 import { createReadPort } from './read-port'
+import { readDeclarations } from './record-declarations'
 import { readCommonDir, recordsPath } from './record-paths'
-import { readGit } from './repository'
+import { readGit } from './repository-pure'
+import { configPath } from './verify-config'
 
 interface PlacedPath { path: string; directory: string }
 
 /**
- * Refuses file-tool writes on the session repository's default branch or to its records.
+ * Refuses file-tool writes on the session repository's default branch, on a landed decision branch, or to its records, and on the default
+ * branch of another repository's checkout that carries the working agreement.
  * @param engine - The engine calls.
  * @param args - The tool's input.
- * @returns The path's verdict, independent of flows and overrides.
+ * @returns The path's verdict, independent of flows and overrides; an allow marks a write into the session's repository.
  */
 export async function judgeToolCall(engine: EnginePort, args: Record<string, unknown>): Promise<Verdict> {
   const port = createReadPort(engine)
@@ -41,21 +46,67 @@ export async function judgeToolCall(engine: EnginePort, args: Record<string, unk
   if (run.exitCode !== 0) return { decision: 'allow' }
   const [otherCommon, root] = run.stdout.trim().split('\n')
   if (!otherCommon || !root) throw new Error('cannot locate the file checkout')
-  if ((await placePath(port, otherCommon)).path !== sessionCommon) return { decision: 'allow' }
+  if ((await placePath(port, otherCommon)).path !== sessionCommon) return judgeOtherRepository(port, root, placed.path)
   const ignored = await runGit(port.processes, ['-C', root, 'check-ignore', '--', placed.path])
   if (ignored.exitCode === 0) return { decision: 'allow' }
   if (ignored.exitCode !== 1) throw new Error('cannot check ignored paths')
+  const write = { decision: 'allow' as const, isRepositoryWrite: true as const, path: toRepoRelative(placed.path, root) ?? placed.path }
   const head = await runGit(port.processes, ['-C', root, 'symbolic-ref', '-q', 'HEAD'])
-  if (head.exitCode === 1) return { decision: 'allow' }
+  if (head.exitCode === 1) return write
   if (head.exitCode !== 0) throw new Error('cannot read the checkout branch')
   const read = await readGit(port)
   // read site: call-judgement.judgeToolCall
   if (read.kind === 'unreadable') throw new Error(`cannot read the default branch: ${describeReadFailure(read.failure)}`)
   if (read.kind === 'absent') throw new Error('cannot read the default branch')
   const git = read.value
-  return head.stdout.trim() === `refs/heads/${git.base}`
-    ? deny(`writing on the default branch (${git.base})`, `${branchFirstInstruction}, then retry`)
-    : { decision: 'allow' }
+  const branch = head.stdout.trim().replace(/^refs\/heads\//, '')
+  if (branch === git.base) return deny(`writing on the default branch (${git.base})`, await describeLandingAdvice(engine, root, git.base))
+  const landed = await findLanded(engine, root, branch)
+  return landed ? deny(`writing on a landed decision branch (${branch})`, `${landed}; ${await describeLandingAdvice(engine, root, git.base)}`) : write
+}
+
+/**
+ * Refuses a write into another repository's checkout that carries the working agreement and has that repository's default branch checked out.
+ * @param port - The engine calls.
+ * @param root - The checkout's top level.
+ * @param path - The resolved target path.
+ * @returns The verdict; an allow never marks a write into the session's repository, so the session's own gates stay off it.
+ * @throws When a read fails, so the write is refused rather than judged on a guess.
+ */
+async function judgeOtherRepository(port: EnginePort, root: string, path: string): Promise<Verdict> {
+  if (!await port.files.exists(`${root}/${configPath}`)) return { decision: 'allow' }
+  const ignored = await runGit(port.processes, ['-C', root, 'check-ignore', '--', path])
+  if (ignored.exitCode === 0) return { decision: 'allow' }
+  if (ignored.exitCode !== 1) throw new Error(`cannot check ignored paths in ${root}`)
+  const head = await runGit(port.processes, ['-C', root, 'symbolic-ref', '-q', 'HEAD'])
+  if (head.exitCode === 1) return { decision: 'allow' }
+  if (head.exitCode !== 0) throw new Error(`cannot read the branch of ${root}`)
+  const processes: ProcessPort = { ...port.processes, run: (argv, options) => port.processes.run(argv[0] === 'git' ? ['git', '-C', root, ...argv.slice(1)] : argv, options) }
+  const base = await readBaseBranch(processes)
+  if (base.kind === 'unreadable') throw new Error(`cannot read the default branch of ${root}: ${describeReadFailure(base.failure)}`)
+  const branch = head.stdout.trim().replace(/^refs\/heads\//, '')
+  return branch === base.value ? deny(`writing on the default branch (${base.value}) of ${root}`, `cut a branch there first: git -C ${root} switch -c <name>`) : { decision: 'allow' }
+}
+
+/**
+ * Finds whether a checkout's branch is a landed decision branch of a unit declared on it, so a successor that never declares is stopped too.
+ * @param engine - The engine calls.
+ * @param root - The checkout's top level.
+ * @param branch - Its branch.
+ * @returns The landed wording, or null when no unit declared on the branch has landed.
+ * @throws When a declaration or a git read fails, so the write is refused rather than judged on a guess.
+ */
+async function findLanded(engine: EnginePort, root: string, branch: string): Promise<string | null> {
+  const declared = (await readDeclarations(engine, { branch })).filter(record => record.identity.branch === branch)
+  if (!declared.length) return null
+  const tip = await runGit(engine.processes, ['-C', root, 'rev-parse', 'HEAD'])
+  if (tip.exitCode !== 0) throw new Error('cannot read the checkout tip')
+  for (const { identity } of declared) {
+    const landing = await readLanding(engine, identity, tip.stdout.trim())
+    if (!landing.isOk) throw new Error(landing.error)
+    if (landing.value) return describeLanded(identity.issues, landing.value)
+  }
+  return null
 }
 
 // why: paths are resolved before folding '..' because a symlink can change which parent that component names.

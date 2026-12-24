@@ -23,7 +23,7 @@ export const keyWidth = 12
 /** Every fixed label a keyed row can carry, on the pane, in the run log and in `/flow status`; each is shorter than `keyWidth`. */
 export const keyLabels = [
   'Approve', 'Blocked', 'Branch', 'CI', 'Changed', 'Checkout', 'Checks', 'Classic', 'Commits', 'Config', 'Cwd', 'Decision', 'Delegating', 'Delegation',
-  'File', 'Flow', 'GitHub', 'Guards', 'Handoff', 'Hint', 'Host', 'Inbox', 'Issue', 'Issues', 'Labels', 'Level', 'Log', 'Mail', 'Merge', 'Milestone', 'Mod', 'Model', 'Notice', 'PR', 'Process',
+  'File', 'Flow', 'GitHub', 'Guards', 'Handoff', 'Hint', 'Host', 'Issue', 'Issues', 'Labels', 'Level', 'Log', 'Mail', 'Merge', 'Milestone', 'Mod', 'Model', 'Notice', 'PR', 'Process',
   'Progress', 'Queue', 'Records', 'Repository', 'Retired', 'Retries', 'Rulesets', 'Run', 'Selection', 'Signing', 'Slice', 'Spawned', 'Start', 'Step', 'Tools', 'Tree', 'Triage', 'Unchecked', 'Verify', 'Violation',
   'Wake', 'Width', 'Worktree', 'herdr',
 ] as const

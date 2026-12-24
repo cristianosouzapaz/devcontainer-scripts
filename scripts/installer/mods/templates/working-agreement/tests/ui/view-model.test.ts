@@ -166,19 +166,17 @@ test('a child before its merge shows Integrate current with its fact and the mer
   expect(view.footer).toBeNull()
 })
 
-for (const [label, delegated, expected] of [
-  ['a delegated child', { kind: 'yes' }, { kind: 'merge-coordinator', key: 'Merge', value: 'merge by the coordinator', severity: 'info' }],
-  ['a child that is not delegated', { kind: 'no' }, { kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' }],
-  ['a child whose delegation is unreadable', { kind: 'unreadable', failure: { what: 'the spawn/ records', error: 'EACCES', check: '/flow status' } },
-    { kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' }],
+for (const [label, merger, expected] of [
+  ['a child someone else merges', 'the coordinator', { kind: 'merge-other', key: 'Merge', value: 'merge by the coordinator', severity: 'info' }],
+  ['a child the user merges', null, { kind: 'merge-waiting', key: 'Merge', value: 'git -C /par merge --no-ff a', severity: 'warn' }],
 ] as const) {
-  // contract: a delegated unit's Merge row names the coordinator's merge with no command and no action; any other, an unreadable delegation included, offers the command
+  // contract: the Merge row of a unit whose merge someone else makes names them with no command and no action; any other offers the command
   test(`${label} waiting on its merge shows the ${expected.kind} Merge row`, () => {
-    const notes = buildView(session(), childAt(false), null, false, delegated).notes
+    const notes = buildView(session(), childAt(false), null, false, merger).notes
     expect(notes.filter(note => note.key === 'Merge')).toEqual([expected])
     const status = notes.map(rowLine).join('\n')
     expect(status).not.toContain('copy the merge command')
-    if (delegated.kind === 'yes') expect(status).not.toContain('git -C /par merge')
+    if (merger !== null) expect(status).not.toContain('git -C /par merge')
   })
 }
 

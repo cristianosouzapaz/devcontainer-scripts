@@ -1,10 +1,9 @@
 import type { HookStream, Next, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
 
 import type { EnginePort } from '../../hooks/core/engine-port'
-import { handleSessionStart } from '../../hooks/handlers/session'
-import { renewModuleState, replaceModuleState } from '../../hooks/lib/module-state'
 import type { ModuleSnapshot } from '../../hooks/lib/module-state'
-import { buildStat, createTestPort, root } from './world'
+import { underTest } from './under-test'
+import { buildStat, root } from './world'
 import type { World } from './world'
 import { checkOwnPrompt } from './prompt-invariant'
 
@@ -24,8 +23,10 @@ import { checkOwnPrompt } from './prompt-invariant'
  */
 export interface ModuleHarness {
   port: EnginePort
-  /** Runs the tick the latest session start registered, then lets the work it deferred settle. */
+  /** Runs the ticks the latest session start registered, then lets the work they deferred settle. */
   tick: () => Promise<void>
+  /** The ticks the latest session start registered, as the engine keeps every timer a load starts; a start clears the ones before it. */
+  ticks: (() => Promise<void>)[]
   /** Runs work as the module the latest reload replaced, with that module's own state, as the engine runs a hook the old module still hears. */
   asOldModule: <T>(work: () => Promise<T>) => Promise<T>
   /** The module state of the module the latest reload replaced. */
@@ -50,14 +51,13 @@ const firstPid = 300
  * @returns The harness.
  */
 export function createModuleHarness(world: World, overrides: Partial<EnginePort> = {}): ModuleHarness {
-  const held: { tick: () => Promise<void> } = { tick: async () => {} }
   const spawns = new Set<() => void>()
-  const direct = createTestPort(world)
+  const direct = underTest.load.createPort(world)
   const port: EnginePort = {
     ...direct,
     processes: { ...direct.processes, spawn: request => killable(direct.processes.spawn(request), spawns) },
-    // why: a reload cancels the old module's timers, so each session start's tick replaces the one before.
-    repeat: (_delayMs, work) => { held.tick = work },
+    // why: a load keeps every timer it starts; a reload cancels them, so each start clears the list first.
+    repeat: (_delayMs, work) => { harness.ticks.push(work) },
     submitPrompt: async text => {
       checkOwnPrompt(text)
       world.prompts.push(text)
@@ -66,15 +66,18 @@ export function createModuleHarness(world: World, overrides: Partial<EnginePort>
     ...overrides,
   }
   const harness: ModuleHarness = {
-    port, world, pid: firstPid, oldState: [], turns: { count: 0, last: 't1' }, spawns,
-    tick: async () => { await held.tick(); await world.clock.settle() },
+    port, world, pid: firstPid, oldState: [], turns: { count: 0, last: 't1' }, spawns, ticks: [],
+    tick: async () => {
+      for (const work of [...harness.ticks]) await work()
+      await world.clock.settle()
+    },
     asOldModule: async work => {
       if (!harness.oldState.length) throw new Error('no module was replaced: reload it first')
-      const current = replaceModuleState(harness.oldState)
+      const current = underTest.load.replace(harness.oldState)
       try {
         return await work()
       } finally {
-        harness.oldState = replaceModuleState(current)
+        harness.oldState = underTest.load.replace(current)
       }
     },
   }
@@ -100,13 +103,13 @@ export function nextTurnId(harness: ModuleHarness): string {
  * @returns Once the new module's start settled.
  */
 export async function reloadModule(harness: ModuleHarness): Promise<void> {
-  harness.oldState = renewModuleState()
-  await handleSessionStart(harness.port, { cwd: root, surface: null, isInteractive: false }, answerStart as unknown as Next<'session.start'>)
+  harness.oldState = underTest.load.renew()
+  await startModule(harness)
 }
 
 /**
- * Unloads the mod and loads it again, as a change to a plugin file does: every process the old module spawned ends by SIGTERM, then the
- * module reloads as reloadModule does. The old module's continuations still resume, on the new module's memory, as reloadModule says.
+ * Unloads the plugin and loads it again, as a change to a plugin file does: every process the old module spawned ends by SIGTERM, then
+ * the module reloads as reloadModule does. The old module's continuations still resume, on the new module's memory, as reloadModule says.
  * @param harness - The direct-dispatch harness.
  * @returns Once the new module's start settled.
  */
@@ -145,9 +148,20 @@ function killable(stream: HookStream<ProcessSpawnChunk, ProcessSpawnResult>, spa
 export async function newProcess(harness: ModuleHarness): Promise<void> {
   harness.pid += 1
   seedOwnStat(harness)
-  harness.world.processState.value = undefined
-  harness.oldState = renewModuleState()
-  await handleSessionStart(harness.port, { cwd: root, surface: null, isInteractive: false }, answerStart as unknown as Next<'session.start'>)
+  harness.world.processState.clear()
+  harness.world.delegationState.clear()
+  harness.oldState = underTest.load.renew()
+  await startModule(harness)
+}
+
+/**
+ * Starts the loaded module as its register does, its start registering its tick.
+ * @param harness - The direct-dispatch harness.
+ * @returns Once the start settled.
+ */
+async function startModule(harness: ModuleHarness): Promise<void> {
+  harness.ticks = []
+  await underTest.load.start(harness.port, { cwd: root, surface: null, isInteractive: true }, answerStart as unknown as Next<'session.start'>)
 }
 
 /**
@@ -164,6 +178,6 @@ function seedOwnStat(harness: ModuleHarness): void {
  * @param event - The start.
  * @returns The start's cwd.
  */
-async function answerStart(event: { cwd: string }): Promise<{ cwd: string }> {
+export async function answerStart(event: { cwd: string }): Promise<{ cwd: string }> {
   return { cwd: event.cwd }
 }

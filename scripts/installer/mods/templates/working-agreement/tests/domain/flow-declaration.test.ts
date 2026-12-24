@@ -1,15 +1,17 @@
 import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
-import { buildParentGraph, buildPullRequest, diagnosisComment, modToolNames, noFlow } from '../support/builders'
+import { buildParentGraph, buildPullRequest, diagnosisComment, coreToolNames, noFlow } from '../support/builders'
 import { declareFlow, readCurrentStep, readFlowStatus, readPromptContext, runFlowCommand, startSkill } from '../support/helpers'
 import { createWorld, root } from '../support/world'
 import type { Checkout, Options } from '../support/world'
 
-test('run, verify, declare_flow, the suggestion tools, the issue tools and the unit tools register in front of ToolSearch', async ($, on) => {
+// contract: the core registers exactly run, verify, declare_flow, the four issue tools and milestone at the session start, each in front of ToolSearch, never deferred behind it
+test('run, verify, declare_flow, the issue tools and milestone register in front of ToolSearch', async ($, on) => {
   const { registeredTools } = createWorld(on, { branch: 'feat' }, { session: noFlow })
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
-  expect(registeredTools).toEqual(modToolNames.map(name => ({ name, isDeferred: false })))
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name)
+  expect([...registeredTools].sort(byName)).toEqual(coreToolNames.map(name => ({ name, isDeferred: false })).sort(byName))
 })
 
 test('the agent cannot declare a flow that only the user declares', async ($, on) => {
@@ -27,12 +29,14 @@ test('every named issue must exist and be open', async ($, on) => {
   expect((await declareFlow($, 'fix', [3])).deny).toBeUndefined()
 })
 
-test('a flow-step skill is denied until a flow is declared', async ($, on) => {
+// why: grilling runs with no flow, while a delivery step's skill still waits for a declaration.
+test('a delivery step\'s skill is denied until a flow is declared, while grilling runs with none', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { session: noFlow })
-  const grilling = { tool: 'Skill' as const, skill: 'grilling' }
-  expect((await $.tool.call(grilling)).deny).toContain('no flow is declared')
-  await declareFlow($, 'small-feature')
-  expect((await $.tool.call(grilling)).deny).toBeUndefined()
+  expect((await $.tool.call({ tool: 'Skill', skill: 'grilling' })).deny).toBeUndefined()
+  const diagnosing = { tool: 'Skill' as const, skill: 'diagnosing-bugs' }
+  expect((await $.tool.call(diagnosing)).deny).toContain('no flow is declared')
+  await declareFlow($, 'fix', [3])
+  expect((await $.tool.call(diagnosing)).deny).toBeUndefined()
 })
 
 test('a subagent cannot declare a flow', async ($, on) => {

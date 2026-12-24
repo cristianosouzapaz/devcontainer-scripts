@@ -34,7 +34,8 @@ for (const [step, checkout, options] of waiting) {
     const world = createWorld(on, { ...checkout }, { ...options, herdrEnv: inside })
     expect(await readFlowStatus($)).toContain(`● ${step}`)
     await endTurn($)
-    expect(world.runs.at(-1)).toContain(`--token flow_step=● ${step} --token`)
+    // why: the layer's turn-end reads run after the core's pane reread, so the label is the last report, not the last spawn.
+    expect(world.runs.filter(run => run.includes('flow_step=')).at(-1)).toContain(`--token flow_step=● ${step} --token`)
     const pane = await mountPane($)
     expect(textOf(await pane.drawn())).toContain(`● ${step}`)
     await pane.unmount()
@@ -74,7 +75,8 @@ test('an integrated child awaiting its parent reads ✓ Integrate on the pane, i
     { ...parChild(), herdrEnv: inside })
   expect(await readFlowStatus($)).toContain("✓ Integrate · awaiting par's PR")
   await endTurn($)
-  expect(world.runs.at(-1)).toContain('--token flow_step=✓ Integrate --token')
+  // why: the layer's turn-end reads run after the core's pane reread, so the label is the last report, not the last spawn.
+  expect(world.runs.filter(run => run.includes('flow_step=')).at(-1)).toContain('--token flow_step=✓ Integrate --token')
   const pane = await mountPane($)
   expect(textOf(await pane.drawn())).toContain('✓ Integrate')
   await pane.unmount()

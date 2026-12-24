@@ -3,13 +3,14 @@ import type { Engine } from 'claude-code/testing'
 
 import { createFeaturePort } from '../../hooks/core/feature-port'
 import type { HandoffPort } from '../../hooks/features/handoff'
-import { armHandoffTurn, judgeAutoHandoff, noteHandoffPrompt, noteHandoffStop, startHandoff } from '../../hooks/features/handoff'
-import { mailBox, readBox } from './mail'
+import { armHandoffTurn, judgeAutoHandoff, noteHandoffPrompt, startHandoff } from '../../hooks/features/handoff'
 import { createModuleHarness, newProcess } from './reload'
 import type { ModuleHarness } from './reload'
-import { readFlowStatus } from './helpers'
+import { readFlowStatus, startSession } from './helpers'
 import type { World } from './world'
-import { arrangeUnit, enterPrompt, handoffRuns, quiet, turn } from './auto-handoff'
+import { arrangeUnit, enterPrompt, handoffRuns, turn } from './auto-handoff'
+import { callNoun } from './noun-caller'
+import { underTest } from './under-test'
 import { handoffTurnText } from './world'
 
 /** The tail of a wording that holds every later automatic handoff. */
@@ -36,13 +37,6 @@ export const transient = (kind: string): string => `the /handoff turn ended on a
 export const onRetry = (kind: string): string => `the /handoff turn ended on an API error on its retry (${kind}); ${held}`
 
 /**
- * Reads the coordinator mail about the unit's handoff failures, in the order it arrived.
- * @param world - The world.
- * @returns The bodies.
- */
-export const failureNotices = (world: World): string[] => readBox(world, mailBox('coordinator-coord'), 'new').map(mail => mail.body).filter(body => body.includes('handoff fail'))
-
-/**
  * Reads the failed handoff the chat shows.
  * @param world - The world.
  * @returns Its reason, or undefined when the chat shows none.
@@ -60,7 +54,18 @@ export const readFailure = (world: World): string | undefined => {
 export const readHandoffRow = async ($: Engine): Promise<string | undefined> => ((await readFlowStatus($)) ?? '').split('\n').find(line => line.startsWith('Handoff'))
 
 /**
- * Runs a delegated long unit to its first automatic handoff, queued after an earlier prompt with id Q.
+ * Asks the core's noun for an automatic handoff at a turn's end, as the delegation layer asks once its own gates passed. The test loads
+ * `nounCaller`.
+ * @param $ - The engine.
+ * @param turnId - The turn that ended.
+ * @param reason - How it ended.
+ * @returns The noun's answer.
+ */
+export const askAutomatic = ($: Engine, turnId: string, reason = 'answer'): Promise<unknown> => callNoun($, 'step', { form: 'automatic', turnId, reason })
+
+/**
+ * Runs a long unit to its first automatic handoff, asked for through the noun and queued after an earlier prompt with id Q. The test
+ * loads `nounCaller`.
  * @param $ - The engine.
  * @param on - The test's hook registration.
  * @param changes - World options added to the unit's.
@@ -68,39 +73,32 @@ export const readHandoffRow = async ($: Engine): Promise<string | undefined> => 
  */
 export async function queueHandoff($: Engine, on: Parameters<typeof arrangeUnit>[0], changes: Parameters<typeof arrangeUnit>[2] = {}): Promise<World> {
   const { world } = arrangeUnit(on, ['next', 'third'], changes)
+  // why: the tick, which retries what a turn end could not do, is armed at the session's start.
+  await startSession($)
   await enterPrompt($, 'work', 'Q')
   await turn($, world, 'w')
+  expect(await askAutomatic($, 'w')).toEqual({ kind: 'started' })
+  await world.clock.settle()
   expect(handoffRuns(world)).toBe(1)
   return world
 }
 
 /**
- * Expects a quiet answer turn to start no handoff, after a failure notice worded as held.
- * @param $ - The engine.
- * @param world - The world.
- */
-export async function expectHeld($: Engine, world: World): Promise<void> {
-  expect(readFailure(world)).toBeDefined()
-  expect(failureNotices(world).at(-1)).toContain(held)
-  const runs = handoffRuns(world)
-  await turn($, world, 'later')
-  expect(handoffRuns(world)).toBe(runs)
-}
-
-/**
- * Starts a delegated long unit's automatic handoff in a direct-dispatch module, after an earlier prompt Q, and enters its `/handoff`
+ * Starts a long unit's handoff in a direct-dispatch module, after an earlier prompt Q, and enters its `/handoff`
  * prompt P, so a reload can replace the module's memory while the records stay.
  * @param on - The test's hook registration.
  * @param isRetry - Whether the handoff retries a failed one.
+ * @param isAutomatic - Whether the mod starts it by itself, as opposed to a typed /flow handoff.
  * @returns The harness and its feature port.
  */
-export async function startDirect(on: Parameters<typeof arrangeUnit>[0], isRetry = false): Promise<{ harness: ModuleHarness; port: HandoffPort }> {
+export async function startDirect(on: Parameters<typeof arrangeUnit>[0], isRetry = false, isAutomatic = true): Promise<{ harness: ModuleHarness; port: HandoffPort }> {
   const { world } = arrangeUnit(on)
+  underTest.coverUnit(world)
   const harness = createModuleHarness(world)
   await newProcess(harness)
   const port = createFeaturePort(harness.port)
   await noteHandoffPrompt(port, 'work', 'Q')
-  await startHandoff(port, true, isRetry)
+  await startHandoff(port, isAutomatic, isRetry)
   await world.clock.settle()
   await noteHandoffPrompt(port, '/handoff args', 'P')
   armHandoffTurn('h', handoffTurnText(world))
@@ -115,7 +113,19 @@ export async function startDirect(on: Parameters<typeof arrangeUnit>[0], isRetry
 export async function judgeQuietAnswer(port: HandoffPort): Promise<string> {
   // why: the direct-dispatch port reads no context size, so the session is marked long as a turn end in the engine marks it.
   await port.withLock(() => port.updateSession(session => ({ ...session, isLong: true })))
-  noteHandoffStop('later', quiet.tasks, quiet.crons)
   const outcome = await judgeAutoHandoff(port, 'later', 'answer')
   return outcome.kind === 'held' ? `held: ${outcome.gate}` : outcome.kind
+}
+
+/**
+ * Expects a failed handoff to hold: asked for at a later quiet answer turn's end, the noun starts none. The test loads `nounCaller`.
+ * @param $ - The engine.
+ * @param world - The world.
+ */
+export async function expectHeld($: Engine, world: World): Promise<void> {
+  expect(readFailure(world)).toBeDefined()
+  const runs = handoffRuns(world)
+  await turn($, world, 'later')
+  expect(await askAutomatic($, 'later')).toMatchObject({ kind: 'held', gate: 'handoff recorded' })
+  expect(handoffRuns(world)).toBe(runs)
 }

@@ -3,8 +3,9 @@ import type { Engine } from 'claude-code/testing'
 
 import { noFlow } from './builders'
 import { declareFlow } from './helpers'
-import { buildScope, createWorld, markSpawned, records, scopeFile } from './world'
-import type { Graph, Options } from './world'
+import { underTest } from './under-test'
+import { records, root } from './world'
+import type { createWorld, Graph, Options } from './world'
 
 /** The phrase every records-guard refusal carries. */
 export const recordsDeny = 'are written only by the mod'
@@ -160,15 +161,14 @@ export function expectUnanalysed(deny: string, construct: string): void {
 }
 
 /**
- * Arranges a unit session on `feat` for issue 3 with the Fix flow declared, delegated by the coordinator `coord` unless told otherwise.
+ * Arranges a unit session on `feat` for issue 3 with the Fix flow declared;
+ * a `verifyFile` is the working tree's Verify config.
  * @param $ - The engine.
  * @param on - The hook registrar.
  * @param options - Further world options.
- * @param isDelegated - Whether a scope delegates issue 3.
  */
-export async function arrangeUnit($: Engine, on: Parameters<typeof createWorld>[0], options: Options = {}, isDelegated = true): Promise<void> {
-  const world = createWorld(on, { branch: 'feat', graph: graph() }, { session: noFlow, ...options })
-  markSpawned(world, [3])
-  if (isDelegated) world.files.set(scopeFile('coord'), buildScope('coord', [3]))
+export async function arrangeUnit($: Engine, on: Parameters<typeof createWorld>[0], options: Options = {}): Promise<void> {
+  const world = underTest.createWorld(on, { branch: 'feat', graph: graph() }, { session: noFlow, ...options })
+  if (options.verifyFile !== undefined) world.files.set(`${root}/.claude/working-agreement.json`, options.verifyFile)
   await declareFlow($, 'fix', [3])
 }

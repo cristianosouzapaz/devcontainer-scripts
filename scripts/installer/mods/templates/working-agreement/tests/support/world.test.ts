@@ -1,10 +1,12 @@
 import { expect } from 'claude-code/testing'
 import type { Engine, Plugin } from 'claude-code/testing'
 
+import { updateProcessState } from '../../hooks/core/process-state'
 import { enterQueuedHandoff } from './auto-handoff'
 import { test } from './kit'
-import { diagnoseRuns, diagnosisComment, noFlow } from './builders'
-import { declareFlow, endTurn, runFlowCommand, startSkill } from './helpers'
+import { noFlow } from './builders'
+import { become, declareFlow, endTurn, startSkill } from './helpers'
+import { createModuleHarness, newProcess, reloadModule } from './reload'
 import { configBlob, createWorld, dispatchCommand, root } from './world'
 import type { Options } from './world'
 
@@ -17,8 +19,6 @@ const reader: Plugin = { name: 'reader', register: on => {
     return { text: `${first} ${second}` }
   })
 } }
-
-const newer = { url: 'https://github.com/o/r/issues/1#issuecomment-2', createdAt: new Date(5).toISOString() }
 
 // why: only a plugin's own `$.prompt.fill` resolves the draft after the write, so a probe plugin makes the write the test asks for.
 const filler: Plugin = { name: 'filler', register: on => {
@@ -134,18 +134,11 @@ test('a model turn holds the session busy from its start to its completion', asy
   expect({ during, after: world.busy.isTurn }).toEqual({ during: true, after: false })
 })
 
-// contract: a suggestion proposed during a /flow command run is refused, and the same suggestion proposed once the session is idle is shown
-test('a suggestion is refused during a /flow command run and shown after it', async ($, on) => {
-  const world = createWorld(on, { branch: 'fix' }, {
-    session: { flow: 'fix', info: { 1: { title: 'bug', labels: ['ready-for-agent'] } } }, draft: 'typed',
-    unit: { runs: [diagnoseRuns[0]!] }, comments: { 1: [newer, diagnosisComment] }, issueLabels: { 1: ['ready-for-agent'] },
-  })
-  await endTurn($)
-  world.box.text = ''
-  await runFlowCommand($, '')
-  const during = { attempted: world.suggestions.length, shown: world.shownSuggestions.length }
-  await endTurn($)
-  expect({ during, after: world.shownSuggestions }).toEqual({ during: { attempted: 2, shown: 0 }, after: [`/flow approve ${newer.url}`] })
+// contract: a suggestion proposed during a command dispatch is refused, and the same suggestion proposed once the session is idle is shown
+test('a suggestion is refused during a command dispatch and shown after it', async ($, on) => {
+  const world = createWorld(on, { branch: 'fix' }, { session: noFlow })
+  const suggest = async (): Promise<boolean> => (await $.prompt.suggest({ text: 'go', origin: { kind: 'plugin', name: 'other' } })).isShown
+  expect({ during: await dispatchCommand(suggest), after: await suggest(), shown: world.shownSuggestions }).toEqual({ during: false, after: true, shown: ['go'] })
 })
 
 // contract: the engine shows no suggestion while the prompt box holds text
@@ -172,4 +165,16 @@ test('a plugin\'s /handoff queued behind a turn enters after that turn ends, in 
   await enterQueuedHandoff($, args, 'h')
   expect({ whileTurn, entered: seen().slice(after) })
     .toEqual({ whileTurn: [], entered: ['prompt.submit handoff', 'UserPromptSubmit /handoff', 'skill.prompt handoff', 'turn.start envelope'] })
+})
+
+// contract: the direct port holds the process state per session as the engine does (probe of 2026-12-10, engine 2.1.341): a value the mod wrote reads undefined in the chat a /clear moves to, and is kept across a reload within one chat
+test('the process state is kept across a reload and starts empty in the chat a /clear moves to', async (_$, on) => {
+  const world = createWorld(on, { branch: 'fix' }, { session: noFlow })
+  const harness = createModuleHarness(world)
+  await newProcess(harness)
+  await updateProcessState(harness.port, state => ({ ...state, inertSessions: ['kept'] }))
+  await reloadModule(harness)
+  const afterReload = (await harness.port.readProcessState() as { inertSessions?: string[] } | undefined)?.inertSessions
+  become(world, 'next')
+  expect({ afterReload, cleared: await harness.port.readProcessState() }).toEqual({ afterReload: ['kept'], cleared: undefined })
 })

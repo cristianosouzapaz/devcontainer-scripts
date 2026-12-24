@@ -9,8 +9,6 @@ import { readUnit } from '../core/branch-units'
 import { readSession } from '../core/session-records'
 import { readCommonDir } from '../core/record-paths'
 import { readWorkingTree, readWorkingTreeKey } from '../core/repository'
-import { describeUnreadableDelegation, judgeDelegatedUnit } from '../core/delegated-commits'
-import { freshParents } from '../core/delegation-coverage'
 import { finishRunView, runStatus, withRunView } from '../core/run-view'
 import { locateWorktreeRoot } from '../lib/git'
 import { describeMirrorFailure, describeUnrecorded, labelUnrecorded, prepareRunLog, recordToolRun } from '../core/tool-run'
@@ -18,9 +16,9 @@ import { withToolRun } from '../core/command-calls'
 import { describeTail, readFailingLines } from '../core/run-command'
 import { masksExitStatus, wrapperRefusal } from '../domain/run-argv'
 import { describeReadFailure } from '../domain/read-direction'
-import { describeStoppedWait, readWatch, watchCancels } from '../core/cancel-gate'
 import { withVerifyTurn } from '../core/verify-queue'
-import { describeRetainedHold } from '../core/host-lock'
+import { describeSlotLoad, describeUnjudged } from '../core/verify-slots'
+import { describeHoldNotes } from '../core/host-lock'
 import { changedPaths, defaultVerifyTimeoutMinutes } from '../core/verify-config'
 import { createCallReads } from '../core/call-reads'
 import type { CallReads } from '../core/call-reads'
@@ -40,7 +38,7 @@ const lockLostUnknown = 'Verify lock lost: the host process holding it ended bef
 const lockLostBefore = 'Verify lock lost before the command ran: the host process holding it ended; nothing ran and no record was written.'
 
 /**
- * Runs a Diagnose argv, or a delegated unit's test argv in any flow, recording Diagnose evidence only for completed runs on unchanged worktree content.
+ * Runs an argv queued in any declared flow, recording Diagnose evidence only for completed runs on unchanged worktree content.
  * @param port - The engine calls.
  * @param input - The untrusted tool arguments.
  * @param signal - The dispatch's cancellation signal.
@@ -75,12 +73,8 @@ function isRunInput(input: unknown): input is RunInput {
 async function run(port: EnginePort, argv: string[], signal: AbortSignal, sid: string, facts: CallFacts): Promise<string> {
   const session = await readSession(port)
   if (!session.unit) return 'No unit declared in this chat.'
-  const flow = findFlow(session.flow)
-  // why: a delegated unit's only queued targeted test run is this one, whatever its flow; outside Diagnose it is no evidence.
-  const isEvidence = hasDiagnoseStep(flow)
-  const delegated = isEvidence ? null : await judgeDelegatedUnit(port, freshParents(true))
-  if (delegated?.kind === 'unreadable') return `Run refused: ${describeUnreadableDelegation(delegated.failure, 'nothing was run or recorded', 'run')}`
-  if (delegated && delegated.kind !== 'yes') return 'The declared flow has no Diagnose step; run is unavailable.'
+  // why: outside Diagnose a run is still queued, so every unit has one targeted test run, but it is no evidence.
+  const isEvidence = hasDiagnoseStep(findFlow(session.flow))
   const identity = session.unit
   const inherited = await readUnit(port, identity)
   const located = await locateWorktreeRoot(port.processes, identity.branch)
@@ -105,16 +99,12 @@ async function run(port: EnginePort, argv: string[], signal: AbortSignal, sid: s
   // why: a Diagnose run waits in the Verify queue, so no two heavy runs share the machine and a red never reflects a neighbour's load.
   const onMove = () => refreshQueueView(port, reads.before())
   const onEnd = () => refreshQueueView(port, reads.after())
-  // why: a cancel stops only the wait, through its own signal; the command, once it runs, keeps the dispatch's and finishes.
-  const watch = watchCancels(port, signal)
-  const options = { call: 'run' as const, deadline: await port.now() + minutes * minuteMs, signal: watch.signal, onMove, onEnd, onPoke: watch.check, onJoin: facts.queued, log, ...await readWatch(port) }
+  const options = { call: 'run' as const, deadline: await port.now() + minutes * minuteMs, signal, onMove, onEnd, onJoin: facts.queued, log }
   const held = await withVerifyTurn(port, common, sid, turn => execute(port, { argv, isEvidence, sid, identity, inherited, root, tree, log, runId, minutes, turn, facts, reads }, signal), options)
-  const stopped = watch.stopped()
   const reply = held.kind === 'done' ? held.value
-    : stopped ? describeStoppedWait('the Verify queue', stopped)
-      : held.kind === 'failed' ? `Run could not queue: ${held.error}; no record written.`
-        : held.kind === 'cancelled' ? cancelled : `Run queued, timed out after ${minutes} min behind another session's Verify, run or merge gate; no record written.`
-  return held.retained ? `${reply}\n${describeRetainedHold(held.retained)}` : reply
+    : held.kind === 'failed' ? `Run could not queue: ${held.error}; no record written.`
+      : held.kind === 'cancelled' ? cancelled : `Run queued, timed out after ${minutes} min behind another session's Verify, run or merge gate; no record written.`
+  return `${reply}${describeHoldNotes(held)}`
 }
 
 /**
@@ -154,9 +144,15 @@ async function execute(port: EnginePort, job: RunJob, signal: AbortSignal): Prom
       return `The command changes the tree; no record written. Changed paths: ${changed.map(path => JSON.stringify(path)).join(', ') || 'none listed'}. Log: ${log}`
     }
     const record: RunRecord = { argv, tree, outcome, runId, at: await port.now() }
-    const failing = await readFailingLines(port, log)
+    const failing = outcome.kind === 'pass' ? [] : await readFailingLines(port, log)
     const failures = failing.length ? `failing test lines (first ${failing.length}):\n${failing.join('\n')}\noutput tail:\n` : ''
     const summary = `Run ${record.outcome.kind}: ${status}.\n${failures}${describeTail(tail, log)}`
+    // why: an exit of 75 or the deadline may be the machine's load or a flaky test, not a verdict on the tree, so it is neither red nor green evidence.
+    const unjudged = describeUnjudged(outcome)
+    if (unjudged) {
+      await finishRunView(port, sid, { status: 'ended', label: 'not verified' }, signal)
+      return `${summary}\nnot verified: the command ${unjudged}, so no red or green evidence was recorded.${outcome.kind === 'timeout' ? ` ${describeSlotLoad()}` : ''}`
+    }
     if (!isEvidence) {
       // why: the kind stays Run, so the log never calls evidence that was not recorded red or green.
       await finishRunView(port, sid, { status: runStatus(record.outcome) }, signal)

@@ -1,6 +1,4 @@
-import type { Judgement } from '../lib/read'
 import { flowDefinitions, findFlow } from './flow-definitions'
-import { describeReadFailure } from './read-direction'
 import type { Session, Unit } from './records'
 import { isIssueStepDone } from './step-states'
 import type { IssueStepId, StepState } from './step-states'
@@ -21,9 +19,6 @@ export interface NeededStep { label: string; skill: string }
 const userSteps = Object.values(flowDefinitions.flows).flatMap(flow => flow.steps).filter(step => step.isHuman && step.skill)
 /** The skills of the user's flow steps. */
 export const userStepSkills = [...new Set(userSteps.map(step => step.skill ?? ''))]
-// why: under delegation the coordinator may have a unit run only these user-step skills; the others stay the user's.
-/** The user-step skills a delegated unit runs itself, when its coordinator asks. */
-export const delegableSkills = ['to-spec', 'to-tickets']
 const readyLabels = ['ready-for-agent', 'ready-for-human']
 
 /**
@@ -34,12 +29,20 @@ const readyLabels = ['ready-for-agent', 'ready-for-human']
 export const isUserStepSkill = (skill: string): boolean => userStepSkills.includes(skill.split(':').pop() ?? '')
 
 /**
+ * Words the refusal of a flow step's skill called before any flow is declared, which tells the agent to declare first.
+ * @param skill - The skill, without its plugin prefix.
+ * @returns The refusal.
+ */
+export const describeDeclareFirst = (skill: string): string =>
+  `${skill} is a flow step and no flow is declared — classify the work per AGENTS.md (read the issue if there is one), call declare_flow, then run ${skill} again.`
+
+/**
  * Finds the earlier required step that holds back a user step's skill: the first step before it that is neither done nor skipped.
  * @param states - The unit's step states.
  * @param skill - The user step's skill.
  * @returns That step's state, or undefined when the flow has no such step or none holds it back.
  */
-export function findOpenStep(states: StepState[], skill: string): StepState | undefined {
+function findOpenStep(states: StepState[], skill: string): StepState | undefined {
   const index = states.findIndex(state => state.step.skill === skill)
   return index < 0 ? undefined : states.slice(0, index).find(state => !state.step.isOptional && state.state !== 'done' && state.state !== 'skipped')
 }
@@ -116,34 +119,26 @@ export function findNeededStep(session: Pick<Session, 'flow' | 'issues' | 'info'
 }
 
 /**
- * Words a write a step guard refuses, by who may start the step's skill: the user, the coordinator, or nobody known while the delegation
- * is unreadable.
+ * Words a write a step guard refuses: the user starts the step's skill.
  * @param needed - The step and its skill.
- * @param delegated - Whether a live coordinator delegates the unit, or the read that left it unknown.
  * @returns The refusal.
  */
-export function describeNeededStep(needed: NeededStep, delegated: Judgement): string {
-  const lead = `${needed.label} is not done and its skill ${needed.skill} has not run in this unit, so this write is refused`
-  if (delegated.kind === 'unreadable') return `${lead}; whether this unit is delegated could not be read: ${describeReadFailure(delegated.failure)}`
-  return delegated.kind === 'yes' ? `${lead}: ask your coordinator for /${needed.skill}, then write it inside that skill`
-    : `${lead}: stop and tell the user, who types /${needed.skill}; write it inside that skill`
+export function describeNeededStep(needed: NeededStep): string {
+  return `${needed.label} is not done and its skill ${needed.skill} has not run in this unit, so this write is refused: stop and tell the user, who types /${needed.skill}; write it inside that skill`
 }
 
 /**
- * Judges a Skill call for a user step's skill in a session whose flow runs that step: a subagent never runs one; a unit not delegated
- * leaves it to the user; a delegated unit runs to-spec and to-tickets in order and leaves triage and wayfinder to its coordinator; a
- * delegation that cannot be read refuses it.
+ * Judges a Skill call for a user step's skill in a session whose flow runs that step: a subagent never runs one; the main session runs
+ * one its unit's declaration authorises, in order, and leaves any other to the user.
  * @param skill - The skill.
  * @param agentId - The subagent that calls it, if any.
- * @param delegated - Whether a live coordinator delegates the unit, or the read that left it unknown.
+ * @param authorized - The user-step skills the unit's declaration authorises.
  * @param states - The unit's step states.
  * @returns The refusal, or undefined when the call may run.
  */
-export function judgeSkillCall(skill: string, agentId: string | undefined, delegated: Judgement, states: StepState[]): string | undefined {
+export function judgeSkillCall(skill: string, agentId: string | undefined, authorized: readonly string[], states: StepState[]): string | undefined {
   if (agentId) return `${skill} is a flow step, which runs in the main session, never in a subagent: return to the main session and leave it to the flow.`
-  if (delegated.kind === 'unreadable') return `${skill} is the user's step, and whether this unit is delegated could not be read (${describeReadFailure(delegated.failure)}), so it is refused: retry; if it keeps failing, stop and tell the user.`
-  if (delegated.kind === 'no') return `${skill} is the user's step: stop and ask the user to type /${skill}.`
-  if (!delegableSkills.includes(skill)) return `${skill} is the user's step even under delegation: ask your coordinator, who leaves it to the user.`
+  if (!authorized.includes(skill)) return `${skill} is the user's step: stop and ask the user to type /${skill}.`
   const order = judgeStepOrder(states, skill)
-  return order ? `${order}; ask your coordinator if this unit lacks it.` : undefined
+  return order ? `${order}.` : undefined
 }

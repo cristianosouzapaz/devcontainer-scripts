@@ -6,6 +6,7 @@
   "herdrIntegration": true,
   "loginHint": "pi",
   "credential": { "env": "PI_CODING_AGENT_DIR", "dir": ".pi/agent", "file": "auth.json" },
+  "sessionStores": ["sessions"],
   "skills": { "mode": "none" },
   "rules": { "mode": "none" },
   "instructions": { "path": ".pi/agent/AGENTS.md", "mode": "copy" },

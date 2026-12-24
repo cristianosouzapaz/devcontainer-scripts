@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+
+# devkit-switch transfer helper: runs in the runner image (GNU tar, findutils, coreutils) with the
+# project volume mounted at /workspace, read-only on the source. The controller
+# (DevkitSwitch.psm1) is its only caller and relays send's stdout into receive's stdin.
+#
+#   send       writes a GNU tar of /workspace to stdout
+#   receive    extracts a GNU tar from stdin into /workspace
+#   manifest   prints "<sha256> <entries>" of the manifest: one entry per regular file, directory
+#              and symlink, with its type, mode, numeric owner, size (not a directory's), path and
+#              symlink target, then each file's sha256; sorted with LC_ALL=C
+#
+# The live-copy marker and its lock (.devkit/live.json*, .devkit/marker.lock) are never sent nor
+# listed: each side keeps its own. Sockets are neither sent nor listed; FIFOs and devices are
+# sent but not listed.
+# _DEVKIT_TRANSFER_ROOT is a test seam, not a setting.
+
+export LC_ALL=C
+
+ROOT="${_DEVKIT_TRANSFER_ROOT:-/workspace}"
+
+# entries <find action...>: runs find over the volume with the marker files pruned
+entries() {
+	find . \( -path ./.devkit/marker.lock -o -path './.devkit/live.json*' \) -prune -o "$@"
+}
+
+cd "$ROOT"
+case "${1:-}" in
+send)
+	# why: GNU tar skips sockets with a warning and exit 0; FIFOs and devices travel, outside the manifest
+	tar --numeric-owner --exclude=./.devkit/marker.lock --exclude='./.devkit/live.json*' -cf - .
+	;;
+receive)
+	tar --numeric-owner -xpf -
+	;;
+manifest)
+	digest=$({
+		# why: a directory's size depends on its filesystem's history, so it is left out
+		entries \( -type d -printf '%y %m %U:%G - %p\0' \) -o \( \( -type f -o -type l \) -printf '%y %m %U:%G %s %p -> %l\0' \) | sort -z
+		entries -type f -print0 | sort -z | xargs -0 -r sha256sum
+	} | sha256sum | cut -d' ' -f1)
+	printf '%s %s\n' "$digest" "$(entries \( -type f -o -type d -o -type l \) -printf x | wc -c)"
+	;;
+*)
+	echo "transfer-helper: unknown operation ${1:-}" >&2
+	exit 2
+	;;
+esac

@@ -14,7 +14,7 @@ type IsRow<T> = T extends Row ? true : false
 /** The shapes the Row type must accept, then those it must reject, each judged at compile time. */
 type RowShapes = [
   IsRow<{ kind: 'handoff'; value: string }>, IsRow<{ kind: 'blocked'; value: string }>, IsRow<{ kind: 'violation'; value: string; review: string }>,
-  IsRow<{ kind: 'handoff'; value: string; action: string }>, IsRow<{ kind: 'inbox-waiting'; value: string; action: string }>, IsRow<{ kind: 'blocked'; value: string; action: string }>,
+  IsRow<{ kind: 'handoff'; value: string; action: string }>, IsRow<{ kind: 'approve-waiting'; value: string; action: string }>, IsRow<{ kind: 'blocked'; value: string; action: string }>,
   IsRow<{ kind: 'config'; value: string; review: string }>,
 ]
 
@@ -48,14 +48,14 @@ test('the test-world invariant catches a row missing from the catalog, and a sev
   const view: FlowView = { flow: 'Fix', progress: '', issues: [], pending: null, meta: [], labels: [], steps: [], footer: null, notes: [
     { kind: 'made-up', key: 'Process', value: 'x', severity: 'info' }, { kind: 'blocked', key: 'Blocked', value: '1 edit', severity: 'error' }, toFlowRow({ kind: 'queue', value: 'waiting' }),
     { kind: 'handoff', key: 'Handoff', value: 'no room', severity: 'error' }, { kind: 'queue', key: 'Queue', value: 'waiting', severity: 'info', action: 'wait' },
-    { kind: 'inbox-waiting', key: 'Inbox', value: '1 question', severity: 'warn', action: 'answer it' }, toFlowRow({ kind: 'inbox-waiting', value: '1 question' })] }
+    { kind: 'approve-waiting', key: 'Approve', value: 'config', severity: 'warn', action: 'approve it' }, toFlowRow({ kind: 'approve-waiting', value: 'config' })] }
   checkRows(view)
   const seen = [...rowFaults]
   rowFaults.length = 0
   expect(seen).toEqual([
     'Process row of kind made-up, which the catalog does not hold', 'Blocked row of kind blocked with severity error, not the catalog\'s info',
     'Handoff row of kind handoff with action none, not the catalog\'s start the handoff again: /flow handoff', 'Queue row of kind queue with action wait, not the catalog\'s none',
-    'Inbox row of kind inbox-waiting with action answer it, not the catalog\'s /flow inbox',
+    'Approve row of kind approve-waiting with action approve it, not the catalog\'s run the approval command from your own terminal',
   ])
 })
 

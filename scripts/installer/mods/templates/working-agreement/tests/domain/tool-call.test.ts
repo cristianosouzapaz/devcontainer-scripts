@@ -1,8 +1,8 @@
 import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
-import { buildWriteCall } from '../support/builders'
-import { endTurn, readPaneCurrentStep } from '../support/helpers'
+import { buildWriteCall, noFlow } from '../support/builders'
+import { callModel, endTurn, readPaneCurrentStep } from '../support/helpers'
 import { createTestPort, createWorld, root } from '../support/world'
 import type { Options } from '../support/world'
 import { judgeToolCall } from '../../hooks/core/call-judgement'
@@ -18,12 +18,15 @@ const failCommonDir: NonNullable<Options['failRun']> = argv => argv.filter(arg =
 for (const tool of ['Write', 'Edit'] as const) {
   test(`${tool} catches the pane up with its worktree edit once the call ends, before the turn ends`, async ($, on) => {
     const checkout = { branch: 'feature', isDirty: false }
-    const { views, clock } = createWorld(on, checkout, { afterTool: () => { checkout.isDirty = true } })
+    const world = createWorld(on, checkout, { afterTool: () => { checkout.isDirty = true } })
+    const { views, clock } = world
+    // why: a typed /ponytail starts the skill without a tool call, so afterTool sees only the write.
+    await $.command.run({ command: 'ponytail', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
     await endTurn($)
     expect(views.at(-1)?.steps.find(step => step.label === 'Code')?.state).toBe('current')
     const input = tool === 'Write' ? buildWriteCall('src/a.ts')
       : { tool: 'Edit' as const, file_path: '/repo/src/a.ts', old_string: 'before', new_string: 'after' }
-    expect((await $.tool.call(input)).deny).toBeUndefined()
+    expect((await callModel($, world, [input]))[0]?.deny).toBeUndefined()
     await clock.settle()
     expect(views.at(-1)?.steps.find(step => step.label === 'Code')?.state).toBe('done')
     expect(readPaneCurrentStep(views)).toBe('Verify')
@@ -44,10 +47,10 @@ for (const [name, input, output, appears] of [
   })
 }
 
+// contract: a Write whose judgement fails because git cannot run is denied by the doubt rule, naming the read and the error that failed it
 test('a tool call whose check fails is denied with the error that failed it', async ($, on) => {
   createWorld(on, { branch: 'feature' }, { failing: 'git rev-parse --path-format=absolute --git-common-dir' })
   const deny = (await $.tool.call(buildWriteCall('src/a.ts'))).deny ?? ''
-  // why: the declared unit's cancel gate reads the common directory first, so it denies with that read's error before the doubt rule runs.
   expect(deny).toContain('the git common directory is unreadable')
   expect(deny).toContain('process.spawn')
 })
@@ -62,13 +65,13 @@ test('a Write on the default branch is denied, naming the common-directory read,
 // contract: the file-write guard rejects into the doubt rule, never allows, when the git common directory is unreadable
 test('the file-write guard rejects a Write on the default branch into the doubt rule when the git common directory is unreadable', async (_$, on) => {
   const world = createWorld(on, { branch: 'main' }, { failRun: failCommonDir })
-  // why: every other tool.call guard reads the common directory too and refuses first, so the guard is judged on its own.
+  // why: through the engine the doubt rule answers for the guard, so the guard is judged on its own.
   await expect(judgeToolCall(createTestPort(world), { file_path: `${root}/src/a.ts` })).rejects
     .toThrow('cannot judge the file write: the git common directory is unreadable: fatal: not a git repository (or any of the parent directories): .git')
 })
 
-// contract: preservation: outside a repository the file-write guard allows the write
+// contract: preservation: in an inert session, outside every repository with no unit, the file-write guard allows the write
 test('a Write outside a repository is allowed', async ($, on) => {
-  createWorld(on, { branch: 'main' }, { isOutsideRepo: true })
+  createWorld(on, { branch: 'main' }, { session: noFlow, isOutsideRepo: true, isStateAbsent: true })
   expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
 })

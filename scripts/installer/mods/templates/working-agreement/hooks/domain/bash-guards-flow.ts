@@ -1,4 +1,4 @@
-import { humanOnlyFlowCommands } from './coordinator'
+import { coreFlowSubcommands } from './flow-subcommands'
 import { markForAgent } from './messages'
 import { commandName, interpreter } from './shell-parse'
 import type { SimpleCommand } from './shell-parse'
@@ -19,9 +19,7 @@ export const approvalScript = 'approve-verify.sh'
 const approvalBashDeny =markForAgent(`The Verify config approval is the user's alone: ${approvalScript} runs only from the user's own terminal, ` +
   'never from an agent session, and no agent command may name it. Stop and tell the user the command the pane and the refusal name.')
 
-const reservedFlow = new RegExp(`/flow\\s+(${humanOnlyFlowCommands.join('|')})\\b`, 'g')
-// why: A live probe plays the user's setup in its own throwaway herdr session; only these two subcommands set one up.
-const probeSetupCommands = new Set(['coordinate', 'delegate'])
+const typedFlow = /\/flow\s+([\w-]+)/g
 
 // why: The exemption holds only for one whole command that names its probe target outside the typed text: no chaining, no substitution, one literal quoted prompt, so neither the target nor a second command can hide in it.
 const probePrompt = /^\s*(?:HERDR_SOCKET_PATH=(\S+)\s+)?herdr\s+(?:--session(?:=|\s+)(\S+)\s+)?agent\s+prompt\s+[\w:.-]+\s+("[^"`$\\]*"|'[^']*')\s*$/
@@ -91,9 +89,9 @@ function findProbeTarget(command: string, callerSocket: string | undefined): str
 }
 
 /**
- * Refuses an agent command that types one of the user's `/flow` subcommands into a pane or an agent's prompt through herdr: a coordinator
- * takes a user's step for a unit only through its checked tools, and never lifts its own cancel. One agent prompt that sets up another
- * explicit probe session, with coordinate or delegate only, is exempt.
+ * Refuses an agent command that types, into a pane or an agent's prompt through herdr, one of the core's `/flow` subcommands only the user
+ * runs, or a subcommand the core does not know. One agent prompt into another explicit probe session, typing only subcommands the core
+ * does not know, is exempt: a live probe plays the user's setup in its own throwaway session.
  * @param command - The raw Bash command.
  * @param callerSocket - The caller's own HERDR_SOCKET_PATH, which no exemption reaches.
  * @returns The deny reason, or undefined when the command types no reserved subcommand or only sets up another probe session.
@@ -104,17 +102,15 @@ export function judgeReservedFlowBash(command: string, callerSocket?: string): s
   findInLine(command, entry => {
     if (!isHerdrTyping(entry)) return undefined
     const typed = entry.args.map(word => word.text).join(' ')
-    names.push(...[...typed.matchAll(reservedFlow)].map(match => match[1]!))
+    names.push(...[...typed.matchAll(typedFlow)].map(match => match[1]!).filter(name => !coreFlowSubcommands.reads.includes(name)))
     // why: an ANSI-C word may spell anything in escapes, and an expansion right after `/flow` may spell its step, as `"/flow $(echo approve)"` does.
     expansion.isFound ||= entry.args.some(word => word.expansion?.startsWith('$\'') === true) || /\/flow\s+["']?[$`]/.test(typed)
     return undefined
   })
-  const step = names.find(name => !probeSetupCommands.has(name))
+  const step = names.find(name => coreFlowSubcommands.humanOnly.includes(name))
   if (!expansion.isFound && (names.length === 0 || (step === undefined && findProbeTarget(command, callerSocket) !== undefined))) return undefined
   const name = step ?? names[0] ?? 'with a subcommand the guard cannot expand'
-  return markForAgent(`/flow ${name} is the user's alone, typed in their own prompt: no agent types it into a pane through herdr. `
-    + (name === 'lift' ? 'The unit replies to its cancel with send instead.'
-      : 'A coordinator takes a delegated approve, skip or follow-up only with approve_unit, skip_unit or follow_up_unit, which record its delegated decision themselves; anything else is the user\'s.'))
+  return markForAgent(`/flow ${name} is the user's alone, typed in their own prompt: no agent types it into a pane through herdr.`)
 }
 
 /**

@@ -70,21 +70,19 @@ function Add-MountsToConfig {
     .SYNOPSIS
         Injects the required bind mounts into devcontainer.json.
     .DESCRIPTION
-        Adds the secrets bind mount. The secrets source is
-        supplied by the caller via SecretsPath, defaulting to the Windows home location;
-        pass a daemon-side POSIX path here (verbatim, unvalidated) when the Docker daemon
-        runs on a remote host. Dockerfile/image configurations also mount the shared
-        persistent-data volume; Compose owns that mount in docker-compose.yml.
+        Adds the secrets bind mount. Its source is the ${localEnv:DEVKIT_SECRETS_PATH}
+        placeholder, never a path: the secrets path is a machine binding, kept per Docker
+        context in the machine config (Set-MachineConfig) and passed to the runner by the
+        host commands, so one definition serves every machine. Dockerfile/image
+        configurations also mount the shared persistent-data volume; Compose owns that
+        mount in docker-compose.yml.
     .PARAMETER FilePath
         Absolute path to the devcontainer.json file to update.
-    .PARAMETER SecretsPath
-        Host- or daemon-side path to the secrets .env file, used verbatim as the mount's
-        source. Defaults to the Windows home location.
     #>
-    param([string]$FilePath, [bool]$UseCompose = $false, [string]$SecretsPath = '${localEnv:USERPROFILE}\.config\.env')
+    param([string]$FilePath, [bool]$UseCompose = $false)
 
     $mounts = [System.Collections.ArrayList]@()
-    [void]$mounts.Add("source=$SecretsPath,target=/root/.config/devcontainer/.env,type=bind,consistency=cached,readonly")
+    [void]$mounts.Add('source=${localEnv:DEVKIT_SECRETS_PATH},target=/root/.config/devcontainer/.env,type=bind,consistency=cached,readonly')
     if (-not $UseCompose) {
         [void]$mounts.Add('source=devcontainer-shared-data,target=/var/lib/devcontainer,type=volume')
     }
@@ -98,10 +96,11 @@ function Add-ExtraFolderMountsToConfig {
         Appends bind mount entries for extra workspace folders to devcontainer.json.
     .DESCRIPTION
         Reads the existing mounts array (already populated by Add-MountsToConfig),
-        appends one bind mount per extra folder using
-        Get-ExtraFolderDevcontainerSource, and writes the result back. No-ops when
-        ExtraFolders is empty, leaving devcontainer.json unchanged.
-        Mount format: source=<host-path>,target=/workspace/<name>,type=bind,consistency=cached
+        appends one bind mount per extra folder, and writes the result back. No-ops
+        when ExtraFolders is empty, leaving devcontainer.json unchanged. The source
+        names no machine path: it is ${localEnv:DEVKIT_EXTRA_<NAME>}, set by the host
+        commands from the machine config (Set-MachineConfig).
+        Mount format: source=${localEnv:DEVKIT_EXTRA_<NAME>},target=/workspace/<name>,type=bind,consistency=cached
     .PARAMETER FilePath
         Absolute path to the devcontainer.json file to update.
     .PARAMETER ExtraFolders
@@ -118,7 +117,7 @@ function Add-ExtraFolderMountsToConfig {
     }
 
     foreach ($folder in $ExtraFolders) {
-        $source = Get-ExtraFolderDevcontainerSource -Folder $folder
+        $source = '${localEnv:' + (Get-ExtraFolderEnvName -Name $folder.Name) + '}'
         [void]$mounts.Add("source=$source,target=/workspace/$($folder.Name),type=bind,consistency=cached")
     }
 
@@ -235,9 +234,6 @@ function Copy-ConfigurationFiles {
         Array of extra workspace folder objects (as returned by Get-ExtraFolderList).
         Optional - when empty, devcontainer.json and docker-compose.yml are generated
         exactly as they are without extra folders.
-    .PARAMETER SecretsPath
-        Host- or daemon-side path to the secrets .env file, forwarded to
-        Add-MountsToConfig. Defaults to the Windows home location.
     .PARAMETER GitUser
         Git user name written to remoteEnv.GIT_USER.
     .PARAMETER GitEmail
@@ -253,7 +249,6 @@ function Copy-ConfigurationFiles {
         [string[]]$CodingAgents = @(),
         [string[]]$RepoList = @(),
         [array]$ExtraFolders = @(),
-        [string]$SecretsPath = '${localEnv:USERPROFILE}\.config\.env',
         [string]$GitUser = '',
         [string]$GitEmail = ''
     )
@@ -293,7 +288,7 @@ function Copy-ConfigurationFiles {
         Write-LogEntry $configLabel -Status Success
         Replace-ProjectNamePlaceholder -FilePath $destConfig -ProjectName $ProjectName
         Add-FeaturesToConfig           -FilePath $destConfig -SelectedEntries $SelectedEntries
-        Add-MountsToConfig             -FilePath $destConfig -UseCompose $UseCompose -SecretsPath $SecretsPath
+        Add-MountsToConfig             -FilePath $destConfig -UseCompose $UseCompose
         Set-EntryEnvInConfig           -FilePath $destConfig -Entries $Entries -SelectedEntries $SelectedEntries
         Set-CodingAgentsInConfig       -FilePath $destConfig -CodingAgents $CodingAgents
         Set-RepoSourcesInConfig        -FilePath $destConfig -RepoList $RepoList
@@ -418,14 +413,11 @@ function Set-WorkspaceMountInConfig {
     if (-not $UseCompose) { $allKeys += 'workspaceMount' }
     $allKeys = $allKeys | Sort-Object
 
+    # why: assigned directly, never through a switch's output, which unrolls a one-element array
     $sorted = [ordered]@{}
-    foreach ($k in $allKeys) {
-        $sorted[$k] = switch ($k) {
-            'workspaceFolder' { '/workspace' }
-            'workspaceMount'  { "source=$ProjectName-data,target=/workspace,type=volume" }
-            default           { $config.$k }
-        }
-    }
+    foreach ($k in $allKeys) { $sorted[$k] = $config.$k }
+    $sorted['workspaceFolder'] = '/workspace'
+    if (-not $UseCompose) { $sorted['workspaceMount'] = "source=$ProjectName-data,target=/workspace,type=volume" }
     Write-JsonFile -FilePath $FilePath -Config $sorted
 
     if ($UseCompose) {
@@ -433,4 +425,93 @@ function Set-WorkspaceMountInConfig {
     } else {
         Write-LogEntry "workspaceMount updated to $ProjectName-data" -Status Success
     }
+}
+
+function Set-MachineConfig {
+    <#
+    .SYNOPSIS
+        Records the secrets path and the extra folders' host paths for a Docker
+        context in this PC's machine config, %LOCALAPPDATA%\devkit\machines.json.
+    .DESCRIPTION
+        The machine config holds the per-machine values the generated definition no
+        longer embeds, keyed by Docker context name: secretsPath (the .env bind-mount
+        source on that daemon), identityFile (the SSH key ssh-entry names) and
+        extraFolders (per project, each extra folder's name to its host path, so two
+        projects' folders of the same name never share a path). The host commands
+        read it. Only this context's secretsPath and this project's given folders are
+        replaced; every other context, project, folder and field is kept. A blank
+        context means the active one.
+    .PARAMETER DockerContext
+        The Docker context name, or blank for the active context.
+    .PARAMETER SecretsPath
+        The secrets file mount source on that context's daemon.
+    .PARAMETER ProjectName
+        The project the extra folders belong to.
+    .PARAMETER ExtraFolders
+        Array of extra folder objects (as returned by Get-ExtraFolderList).
+    #>
+    param([string]$DockerContext, [string]$SecretsPath, [string]$ProjectName, [array]$ExtraFolders = @())
+
+    if ([string]::IsNullOrWhiteSpace($DockerContext)) {
+        $DockerContext = 'default'
+        if (Get-Command docker -ErrorAction Ignore) {
+            $active = (& docker context show 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $active) { $DockerContext = "$active".Trim() }
+        }
+    }
+
+    $path = Join-Path -Path (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'devkit') -ChildPath 'machines.json'
+    $machines = [ordered]@{}
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        foreach ($p in (Read-JsonFile -FilePath $path).PSObject.Properties) { $machines[$p.Name] = $p.Value }
+    }
+    $entry = [ordered]@{}
+    if ($machines.Contains($DockerContext)) {
+        foreach ($p in $machines[$DockerContext].PSObject.Properties) { $entry[$p.Name] = $p.Value }
+    }
+    $entry['secretsPath'] = $SecretsPath
+    if ($ExtraFolders.Count -gt 0) {
+        $byProject = [ordered]@{}
+        if ($entry.Contains('extraFolders')) {
+            foreach ($p in $entry['extraFolders'].PSObject.Properties) { $byProject[$p.Name] = $p.Value }
+        }
+        $folders = [ordered]@{}
+        if ($byProject.Contains($ProjectName)) {
+            foreach ($p in $byProject[$ProjectName].PSObject.Properties) { $folders[$p.Name] = $p.Value }
+        }
+        foreach ($folder in $ExtraFolders) { $folders[$folder.Name] = Get-ExtraFolderMachinePath -Folder $folder }
+        $byProject[$ProjectName] = [pscustomobject]$folders
+        $entry['extraFolders'] = [pscustomobject]$byProject
+    }
+    $machines[$DockerContext] = [pscustomobject]$entry
+
+    New-Item -ItemType Directory -Force -Path (Split-Path -Path $path) | Out-Null
+    Write-JsonFile -FilePath $path -Config ([pscustomobject]$machines)
+    Write-LogEntry "Machine config: $DockerContext secrets path recorded" -Status Success
+}
+
+function Set-ProjectFolder {
+    <#
+    .SYNOPSIS
+        Records where a project's definition lives on this PC, in
+        %LOCALAPPDATA%\devkit\projects.json, so the host commands find it by name.
+    .DESCRIPTION
+        Only this project's entry is replaced; every other one is kept.
+    .PARAMETER ProjectName
+        The project name, the key.
+    .PARAMETER Destination
+        Absolute path to the project folder (the parent of .devcontainer).
+    #>
+    param([string]$ProjectName, [string]$Destination)
+
+    $path = Join-Path -Path (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'devkit') -ChildPath 'projects.json'
+    $projects = [ordered]@{}
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        foreach ($p in (Read-JsonFile -FilePath $path).PSObject.Properties) { $projects[$p.Name] = $p.Value }
+    }
+    $projects[$ProjectName] = $Destination
+
+    New-Item -ItemType Directory -Force -Path (Split-Path -Path $path) | Out-Null
+    Write-JsonFile -FilePath $path -Config ([pscustomobject]$projects)
+    Write-LogEntry "Project folder recorded for $ProjectName" -Status Success
 }

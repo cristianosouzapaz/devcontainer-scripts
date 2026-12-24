@@ -1,0 +1,46 @@
+{
+  "name": "working-agreement-delegation",
+  "version": "3.0.0",
+  "description": "Delegates issues to unit sessions and coordinates them, on top of the working-agreement mod",
+  "author": {
+    "name": "cristianosouzapaz"
+  },
+  "dependencies": ["working-agreement"],
+  "experimental": {
+    "monitors": [
+      {
+        "name": "coordinator-mail",
+        "command": "perl \"${CLAUDE_PLUGIN_ROOT}\"/scripts/coordinator-monitor.pl",
+        "description": "working-agreement mail wake",
+        "when": "always"
+      }
+    ]
+  },
+  "userConfig": {
+    "autoHandoff": {
+      "type": "boolean",
+      "title": "Hand delegated units off by themselves",
+      "description": "Whether a delegated unit whose session is long continues in a new session by itself at a safe turn end, with no one pressing Continue in new session",
+      "default": true
+    },
+    "spawnLimit": {
+      "type": "number",
+      "title": "Spawned unit limit",
+      "description": "How many units the coordinator's spawn tool may run at once",
+      "default": 4
+    },
+    "continueAtUsageLimit": {
+      "type": "boolean",
+      "title": "Continue units at a usage limit",
+      "description": "Whether spawned unit sessions wait for a usage limit to reset and continue on their own instead of stopping on its dialog",
+      "default": false
+    },
+    "escalationEffort": {
+      "type": "string",
+      "title": "Escalation effort",
+      "description": "The effort a delegated unit is escalated to, on the coordinator's model; a unit with no effort override counts as below it. Set it to this machine's default effort when that is above high",
+      "options": ["high", "xhigh", "max"],
+      "default": "high"
+    }
+  }
+}

@@ -1,13 +1,16 @@
 import { readLabelledJobs } from '../lib/github'
 import { executeProcess } from '../lib/process'
+import { settle } from '../lib/result'
 import type { EnginePort } from './engine-port'
 import type { StartFact } from './run-command'
-import { hostLockPath, readHostLock, withHostLock } from './host-lock'
+import { readHostLock, withHostLock } from './host-lock'
+import { hostLockPath } from './record-paths'
 import type { HostLockOutcome, HostLockQueue } from './host-lock'
 import { atomicReplace } from './record-store'
 import { readSession } from './session-records'
 import { readCommonDir } from './record-paths'
 import { minuteMs } from './timing'
+import { readVerifySlots } from './verify-slots'
 import { moduleState } from '../lib/module-state'
 import type { QueueLine } from '../domain/step-states'
 import { describeReadFailure } from '../domain/read-direction'
@@ -32,12 +35,8 @@ export interface VerifyWait {
   onMove: () => Promise<void>
   /** Called once the hold ends, in place of onMove. */
   onEnd?: () => Promise<void>
-  /** The directory a cancel arrives in, from readCancelMailbox: a change in it, or a second of waiting with none, runs onPoke. */
-  watch?: string
   /** The run log, whose process-group file the holder reads to stop a command its dead session left running. */
   log?: string
-  /** Runs as the wait starts and whenever the watched directory changes, during the wait and the work, and may abort the signal: the cancel watch. */
-  onPoke?: () => Promise<void>
   /** Called once the session has joined the queue, its lock holder's first `pos` or `locked` line, with the exact ticket id the queue lists it by. */
   onJoin?: (id: string) => void
   /** What the session queues for, which every reader of the queue names it by. */
@@ -62,8 +61,6 @@ export interface CiWaitOptions {
   signal: AbortSignal
   /** Called when the CI wait starts or ends. */
   onMove: () => Promise<void>
-  /** Runs after each step of a pause, and may abort the signal: the cancel watch, so a cancel ends the wait within a step. */
-  onStep?: () => Promise<void>
 }
 
 /** The lock's name in the records' locks directory. */
@@ -80,11 +77,13 @@ const sequence = moduleState(() => ({ nonce: crypto.randomUUID().replaceAll('-',
 const calls = ['merge gate', 'verify', 'run'] as const
 
 /**
- * Names the marker a holder writes while CI holds the runner; it names the holder, so a marker a dead holder left reads as nothing.
+ * Names the marker a holder writes while CI holds the runner, one per hold, so two holders' CI waits never overwrite each other; it holds
+ * the holder's id, so a marker a dead holder left reads as nothing.
  * @param common - The git common directory.
+ * @param id - The hold's id, as the queue lists it.
  * @returns The marker's path.
  */
-const ciMarkerPath = (common: string): string => hostLockPath(common, `${lockName}.ci`)
+const ciMarkerPath = (common: string, id: string): string => hostLockPath(common, `${lockName}.ci-${(id.split(' ')[0] ?? id).replaceAll('/', '-')}`)
 
 /**
  * Runs work once this session holds the repository's Verify lock, waiting first come, first served behind every other session's Run,
@@ -100,10 +99,16 @@ export async function withVerifyTurn<T>(port: EnginePort, common: string, sid: s
   // why: the id names the hold as well as the session, so the CI marker of an earlier hold of the same session never reads as this one's; its tail names the call and the issues for every reader.
   const issues = (await readSession(port)).issues.map(issue => ` #${issue}`).join('')
   const id = `${sid}/${await port.now()}-${sequence.nonce}-${++sequence.value} ${wait.call}${issues}`
+  // why: a count the CLI or a hand edit wrote skips the /config hook, so it is judged here, before it could reach the lock script.
+  const slots = readVerifySlots()
+  if (slots.kind === 'refused') {
+    await (wait.onEnd ?? wait.onMove)()
+    return { kind: 'failed', error: slots.error }
+  }
   try {
     return await withHostLock(port, hostLockPath(common, lockName), id, held => work({ common, id, lost: held.lost }), {
-      signal: wait.signal, deadline: wait.deadline, onPosition: wait.onMove, ...wait.onJoin ? { onJoin: () => wait.onJoin?.(id) } : {},
-      ...wait.watch ? { watch: wait.watch } : {}, ...wait.onPoke ? { onPoke: wait.onPoke } : {}, ...wait.log ? { killGroup: `${wait.log}.pgid` } : {},
+      signal: wait.signal, deadline: wait.deadline, onPosition: wait.onMove, slots: slots.slots, ...wait.onJoin ? { onJoin: () => wait.onJoin?.(id) } : {},
+      ...wait.log ? { killGroup: `${wait.log}.pgid` } : {},
     })
   } finally {
     // why: the pane shows the session's place, so a hold that ends, however, shows it gone at once, as every move inside it does.
@@ -121,7 +126,7 @@ export async function withVerifyTurn<T>(port: EnginePort, common: string, sid: s
  * @returns How the wait ended.
  */
 export async function waitCiIdle(port: EnginePort, turn: VerifyTurn, labels: string[], options: CiWaitOptions): Promise<CiWait> {
-  const marker = ciMarkerPath(turn.common)
+  const marker = ciMarkerPath(turn.common, turn.id)
   const state = { isMarked: false }
   const signal = AbortSignal.any([options.signal, turn.lost])
   const started = await port.now()
@@ -135,6 +140,7 @@ export async function waitCiIdle(port: EnginePort, turn: VerifyTurn, labels: str
       const now = await port.now()
       if (now >= options.deadline) return { kind: 'timeout', minutes: (now - started) / minuteMs }
       if (!state.isMarked) {
+        await sweepCiMarkers(port, turn.common)
         await atomicReplace(port, marker, turn.id)
         state.isMarked = true
         await options.onMove()
@@ -144,7 +150,6 @@ export async function waitCiIdle(port: EnginePort, turn: VerifyTurn, labels: str
       for (const step of Array.from({ length: Math.ceil(pause / stepMs) }, (_, index) => Math.min(stepMs, pause - index * stepMs))) {
         if (signal.aborted) break
         await executeProcess(port.processes, ['sleep', String(step / 1000)])
-        await options.onStep?.()
       }
     }
     return { kind: 'cancelled' }
@@ -155,6 +160,27 @@ export async function waitCiIdle(port: EnginePort, turn: VerifyTurn, labels: str
       await options.onMove()
     }
   }
+}
+
+/**
+ * Removes the CI markers of holds that no longer hold a slot, such as one whose session was killed before it removed its own; a
+ * marker is never read for anyone but its own hold, so a stale one only takes room. A list that cannot be read, or a held slot whose ticket
+ * names no id, removes nothing.
+ * @param port - The engine calls.
+ * @param common - The git common directory.
+ */
+async function sweepCiMarkers(port: EnginePort, common: string): Promise<void> {
+  const prefix = hostLockPath(common, `${lockName}.ci-`)
+  const directory = prefix.slice(0, prefix.lastIndexOf('/'))
+  const listed = await settle(port.files.list(directory))
+  if (!listed.isOk) return
+  // why: the holders are read after the listing, so a hold that wrote its marker in between is among them; a holder whose ticket names no id could own any marker, so nothing is swept then.
+  const queue = await readHostLock(port, hostLockPath(common, lockName))
+  if (!queue.isOk || queue.value.holders.includes('')) return
+  const live = new Set(queue.value.holders.map(id => ciMarkerPath(common, id)))
+  const stale = listed.value.map(entry => `${directory}/${entry.name}`).filter(path => path.startsWith(prefix) && !live.has(path))
+  // why: a marker left behind is only room taken, and the next sweep tries again, so a failed removal is not the wait's concern.
+  if (stale.length) await settle(executeProcess(port.processes, ['rm', '-f', '--', ...stale]))
 }
 
 /**
@@ -227,8 +253,8 @@ function parseTicket(id: string): Ticket {
 /**
  * Starts a row with the call it names, or with the rest alone when the call is unknown, so no row names a call it cannot read.
  * @param call - The call.
- * @param rest - What follows the call, such as `waiting (1 ahead)`.
- * @returns The row with its first letter in capitals, such as `Merge gate waiting (1 ahead)` or `Waiting (1 ahead)`.
+ * @param rest - What follows the call, such as `waiting (1 ahead, holder: unknown)`.
+ * @returns The row with its first letter in capitals, such as `Merge gate waiting (1 ahead, holder: unknown)` or `Waiting (1 ahead, holder: unknown)`.
  */
 function startRow(call: QueueCall, rest: string): string {
   const row = call === 'unknown' ? rest : `${call} ${rest}`
@@ -236,15 +262,23 @@ function startRow(call: QueueCall, rest: string): string {
 }
 
 /**
+ * Names a holder as a row shows it: its issues and its call, or unknown when its id names no call.
+ * @param holder - The holder's ticket.
+ * @returns The name.
+ */
+const nameHolder = (holder: Ticket): string => holder.call !== 'unknown' ? `${holder.issues ? `${holder.issues} ` : ''}${holder.call}` : 'unknown'
+
+/**
  * Words this session's wait in the queue for the pane and the sidebar alike.
  * @param own - This session's ticket.
  * @param ahead - How many tickets are ahead of it.
- * @param holder - The holder's ticket, or null while nobody holds the lock.
+ * @param holders - The holders' tickets, one per held slot; none while nobody holds the lock.
  * @returns The two lines.
  */
-function formatWaiting(own: Ticket, ahead: number, holder: Ticket | null): QueueLine {
-  const named = holder && holder.call !== 'unknown' ? `${holder.issues ? `${holder.issues} ` : ''}${holder.call}` : 'unknown'
-  return { kind: 'waiting', pane: startRow(own.call, `waiting: ${ahead} ahead${holder ? ` (holder: ${named})` : ''}`), sidebar: startRow(own.call, `waiting (${ahead} ahead)`) }
+function formatWaiting(own: Ticket, ahead: number, holders: Ticket[]): QueueLine {
+  const named = holders.length === 0 ? '' : `${holders.length === 1 ? 'holder' : 'holders'}: ${holders.map(nameHolder).join(', ')}`
+  return { kind: 'waiting', pane: startRow(own.call, `waiting: ${ahead} ahead${named ? ` (${named})` : ''}`),
+    sidebar: startRow(own.call, `waiting (${ahead} ahead${named ? `, ${named}` : ''})`) }
 }
 
 /**
@@ -270,12 +304,13 @@ export async function readVerifyQueue(port: EnginePort, lock: VerifyLock | null)
   const index = queue.ids.findIndex(id => id.startsWith(`${sid}/`))
   if (index < 0) return null
   const own = parseTicket(queue.ids[index] ?? '')
-  if (index === 0 && queue.isHeld) {
-    const path = ciMarkerPath(common)
+  // why: the holders come first in the list, one per held slot, so a session holds the queue exactly when its ticket is among them.
+  if (index < queue.holders.length) {
+    const path = ciMarkerPath(common, own.id)
     // read site: verify-queue.readVerifyQueue.marker
     const marker = await readTextFile(port.files, path)
     if (marker.kind === 'unreadable') return formatUnreadable({ ...marker.failure, what: `the CI marker ${path}` })
     return marker.kind === 'found' && marker.value.trim() === own.id ? { kind: 'waiting', pane: startRow(own.call, 'holds the queue, waiting for CI'), sidebar: startRow(own.call, 'waiting for CI') } : null
   }
-  return formatWaiting(own, index, queue.isHeld ? parseTicket(queue.ids[0] ?? '') : null)
+  return formatWaiting(own, index, queue.holders.map(parseTicket))
 }

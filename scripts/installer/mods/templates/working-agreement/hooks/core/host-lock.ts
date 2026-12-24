@@ -4,8 +4,6 @@ import { executeProcess } from '../lib/process'
 import { fail, formatError, formatErrorLine, settle, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { recordsPath } from './record-paths'
-import type { SpawnEffects } from './spawn-effects'
 
 /** How a wait for a host lock is bounded, watched and reported. */
 export interface HostLockOptions {
@@ -25,6 +23,8 @@ export interface HostLockOptions {
   onPoke?: () => Promise<void>
   /** Whether the holder renames for the work, which the work's rename then asks of it. */
   renames?: boolean
+  /** How many holders the lock admits at once; absent, one. */
+  slots?: number
 }
 
 /**
@@ -42,8 +42,11 @@ export interface HeldLock {
   link: (from: string, to: string, label?: string) => Promise<boolean>
   ping: () => Promise<boolean>
   /** The spawn lock's effect ledger, which records every fenced write and bracketed host effect of its hold; other locks keep none. */
-  ledger?: SpawnEffects
+  ledger?: { open: (what: string, check: string) => LedgerEntry }
 }
+
+/** One ledger entry, opened just before its effect is dispatched: settled done with the clause the answer names it by, or not done; never settled, it stays unresolved. */
+export interface LedgerEntry { done: (clause: string) => void; notDone: () => void }
 
 /**
  * A holder the teardown left running: a kill-group holder SIGTERM did not end within its wait, never SIGKILLed or closed, since either
@@ -56,7 +59,11 @@ export interface RetainedHold { lock: string; pid: number; group: string }
  * How a hold ended: the work's value, the deadline, the signal, or a holder that could not start or ended before it held the lock; any
  * of them with the holder retained.
  */
-export type HostLockOutcome<T> = ({ kind: 'done'; value: T } | { kind: 'timeout' } | { kind: 'cancelled' } | { kind: 'failed'; error: string }) & { retained?: RetainedHold }
+export type HostLockOutcome<T> = ({ kind: 'done'; value: T } | { kind: 'timeout' } | { kind: 'cancelled' } | { kind: 'failed'; error: string }) & { retained?: RetainedHold
+  /** What the holder's cleanup reported of a command group it could not prove gone, worded for a result. */
+  survived?: string
+  /** The slots the holder refused before it took another, each for a dead run's group not proven gone, worded for a result. */
+  refused?: string }
 
 /**
  * Why a fenced request went unanswered, as observed: its answer deadline passed, the wait for that deadline failed before it, the
@@ -65,10 +72,11 @@ export type HostLockOutcome<T> = ({ kind: 'done'; value: T } | { kind: 'timeout'
 export type Unanswered = { kind: 'timeout' } | { kind: 'wait'; error: string } | { kind: 'stream'; error: string } | { kind: 'ended' } | { kind: 'write'; error: string }
 
 /**
- * The queue as a reader sees it: whether the lock is held, and the ids, the holder's first while held, then the waiters in arrival order.
- * The holder is the ticket its holder marked, never the first to arrive; a held lock with no marked live ticket lists an empty id.
+ * The queue as a reader sees it: whether any slot is held, the holders' ids, one per held slot in slot order, and the ids, the holders'
+ * first, then the waiters in arrival order. A holder is the ticket marked with its slot, never the first to arrive; a held slot with no
+ * marked live ticket lists an empty id.
  */
-export interface HostLockQueue { isHeld: boolean; ids: string[] }
+export interface HostLockQueue { isHeld: boolean; holders: string[]; ids: string[] }
 
 /**
  * How the holder's stream completed: a terminal result, which confirms the holder exited, or a pull that rejected, which proves nothing
@@ -95,12 +103,14 @@ interface LineFeed {
   ticket: () => string | null
   /** How the stream completed, null while it runs. */
   end: () => StreamEnd | null
+  /** The `group-survived` reports the holder's cleanup printed. */
+  survived: () => string[]
   /** Resolves once the stream completed, either way. */
   ended: Promise<StreamEnd>
 }
 
 /** The pump's mutable state. */
-interface FeedState { lines: (string | null)[]; waiters: ((line: string | null) => void)[]; rest: string; stderr: string; end: StreamEnd | null; ticket: string | null }
+interface FeedState { lines: (string | null)[]; waiters: ((line: string | null) => void)[]; rest: string; stderr: string; end: StreamEnd | null; ticket: string | null; survived: string[] }
 
 /**
  * A hold's state its requests and its teardown share: whether the work ended, whether no later request may be submitted, whether a request
@@ -120,13 +130,12 @@ const termWaitMs = 5000
 const killWaitMs = 5000
 
 /**
- * Names a host lock's permanent lock file in the mod's records directory, which is created once and never moved or removed.
- * @param common - The git common directory.
- * @param name - The lock's name.
- * @returns The lock file's path.
+ * Words what a hold leaves to report after its result: a retained holder, and a command group its cleanup could not prove gone.
+ * @param outcome - The hold's outcome.
+ * @returns One line per note, each after a newline; empty with none.
  */
-export function hostLockPath(common: string, name: string): string {
-  return recordsPath(common, 'locks', name)
+export function describeHoldNotes(outcome: { retained?: RetainedHold; survived?: string; refused?: string }): string {
+  return [outcome.refused, outcome.retained ? describeRetainedHold(outcome.retained) : undefined, outcome.survived].filter(Boolean).map(note => `\n${note}`).join('')
 }
 
 /**
@@ -135,7 +144,44 @@ export function hostLockPath(common: string, name: string): string {
  * @returns The line.
  */
 export function describeRetainedHold(retained: RetainedHold): string {
-  return `holder ${retained.pid} was not confirmed ended; ${retained.lock} may still be held; group ${retained.group}. Recover it as known-limits.md describes under "A retained kill-group holder".`
+  return `holder ${retained.pid} was not confirmed ended; ${retained.lock} may still be held; group ${retained.group}. Recover it as known-limits/runtime.md describes under "A retained kill-group holder".`
+}
+
+/**
+ * Words a group stop's report of a group it could not prove gone.
+ * @param pgid - The group's id, `-` when its record could not be read.
+ * @param reason - What the stop observed.
+ * @returns The wording.
+ */
+function describeGroupReport(pgid: string, reason: string): string {
+  return pgid === '-' ? reason : `process group ${pgid} was not proven gone: ${reason}`
+}
+
+/**
+ * Words a lock its holder refused, since a dead run's group it names was not proven gone: no command runs until it is.
+ * @param reports - The holder's worded reports.
+ * @returns The refusal, with its recovery.
+ */
+function describeRefusedLock(reports: string[]): string {
+  return `the lock was refused, so no command ran: a run that ended without its cleanup left a group behind (${reports.join('; ')}). Recover it as known-limits/runtime.md describes under "A lock refused for a dead run's group".`
+}
+
+/**
+ * Words the slots a holder refused before it took another, for a result: each stays refused to every holder until recovered.
+ * @param reports - The holder's worded reports.
+ * @returns The line.
+ */
+function describeRefusedSlots(reports: string[]): string {
+  return `refused ${reports.length === 1 ? 'a slot' : `${reports.length} slots`} of the lock, each left by a run that ended without its cleanup (${reports.join('; ')}). Recover each as known-limits/runtime.md describes under "A lock refused for a dead run's group".`
+}
+
+/**
+ * Words a group the holder's cleanup could not prove gone, for a result.
+ * @param reports - The holder's worded reports.
+ * @returns The line.
+ */
+function describeSurvivedGroup(reports: string): string {
+  return `whether its command still runs is unknown: ${reports}. Recover it as known-limits/runtime.md describes under "A lock refused for a dead run's group".`
 }
 
 /**
@@ -145,7 +191,7 @@ export function describeRetainedHold(retained: RetainedHold): string {
  * @returns The feed: take resolves null once the stream completed, however.
  */
 function feedLines(stream: HookStream<ProcessSpawnChunk, ProcessSpawnResult>): LineFeed {
-  const state: FeedState = { lines: [], waiters: [], rest: '', stderr: '', end: null, ticket: null }
+  const state: FeedState = { lines: [], waiters: [], rest: '', stderr: '', end: null, ticket: null, survived: [] }
   const known: { resolve?: (pid: number | null) => void; finish?: (end: StreamEnd) => void } = {}
   const pid = new Promise<number | null>(resolve => { known.resolve = resolve })
   const ended = new Promise<StreamEnd>(resolve => { known.finish = resolve })
@@ -154,6 +200,8 @@ function feedLines(stream: HookStream<ProcessSpawnChunk, ProcessSpawnResult>): L
     if (announced) { known.resolve?.(Number(announced[1])); return }
     const ticket = line === null ? null : /^ticket (.+)$/.exec(line)
     if (ticket) { state.ticket = ticket[1] ?? null; return }
+    const survived = line === null ? null : /^group-survived (\S+) (.*)$/.exec(line)
+    if (survived) { state.survived.push(describeGroupReport(survived[1] ?? '-', survived[2] ?? '')); return }
     const waiter = state.waiters.shift()
     if (waiter) waiter(line)
     else state.lines.push(line)
@@ -185,6 +233,7 @@ function feedLines(stream: HookStream<ProcessSpawnChunk, ProcessSpawnResult>): L
     pid,
     ticket: () => state.ticket,
     end: () => state.end,
+    survived: () => [...state.survived],
     ended,
   }
 }
@@ -273,16 +322,18 @@ async function holderArgv(port: EnginePort, lock: string, id: string, options: H
   const wait = options.deadline === undefined ? [] : ['--wait', String(Math.max(0, Math.ceil((options.deadline - await port.now()) / 1000)))]
   const watch = options.watch === undefined ? [] : ['--watch', options.watch]
   const killGroup = options.killGroup === undefined ? [] : ['--kill-group', options.killGroup]
-  return ['perl', `${await port.readPluginRoot()}/scripts/${scriptName}`, 'wait', lock, id, ...wait, ...watch, ...killGroup, ...options.renames ? ['--renames'] : []]
+  const slots = options.slots === undefined ? [] : ['--slots', String(options.slots)]
+  return ['perl', `${await port.readPluginRoot()}/scripts/${scriptName}`, 'wait', lock, id, ...slots, ...wait, ...watch, ...killGroup, ...options.renames ? ['--renames'] : []]
 }
 
 /**
  * Waits for the lock through the holder's lines.
  * @param feed - The holder's feed.
  * @param options - The signal and the listeners.
+ * @param refused - Collects the worded reports of the slots the holder refused on its way, which a held lock still carries.
  * @returns Null once the lock is held, or how the wait ended without it.
  */
-async function waitForLock(feed: LineFeed, options: HostLockOptions): Promise<HostLockOutcome<never> | null> {
+async function waitForLock(feed: LineFeed, options: HostLockOptions, refused: string[]): Promise<HostLockOutcome<never> | null> {
   const signal = options.signal ?? new AbortController().signal
   const aborted = onceAborted(signal)
   const join = { isDone: false }
@@ -296,7 +347,10 @@ async function waitForLock(feed: LineFeed, options: HostLockOptions): Promise<Ho
     if (signal.aborted) return { kind: 'cancelled' }
     const line = await Promise.race([aborted, feed.take()])
     if (line === 'aborted') return { kind: 'cancelled' }
+    if (line === null && refused.length) return { kind: 'failed', error: describeRefusedLock(refused) }
     if (line === null) return { kind: 'failed', error: feed.stderr() || 'the host lock process ended before it held the lock' }
+    const unknown = /^group-unknown (\S+) (.*)$/.exec(line)
+    if (unknown) { refused.push(describeGroupReport(unknown[1] ?? '-', unknown[2] ?? '')); continue }
     if (line === 'locked') {
       joined()
       // why: what the watch reads can change between two pokes, so it is read once more before the work may start; an abort it raises cancels the hold.
@@ -462,7 +516,7 @@ async function tearDown(port: EnginePort, stream: HookStream<ProcessSpawnChunk, 
     if (await Promise.race([confirmExit(feed), termReached]) === 'exited') return await leave()
     if (group) {
       const read = await group
-      const text = !('expiry' in read) && read.isOk ? read.value.trim() : ''
+      const text = !('expiry' in read) && read.isOk ? /^pgid (\d+)$/m.exec(read.value)?.[1] ?? '' : ''
       // why: the holder's cleanup signals only a group id above 1, as -0 addresses the signaller's own group and -1 every process it may signal, so only such an id is offered for a recovery to signal.
       return { lock, pid, group: /^\d+$/.test(text) && Number(text) > 1 ? String(Number(text)) : 'unreadable' }
     }
@@ -496,11 +550,14 @@ export async function withHostLock<T>(port: EnginePort, lock: string, id: string
   const stream = port.processes.spawn({ argv: await holderArgv(port, lock, id, options) })
   const feed = feedLines(stream)
   const hold = openHold(port, feed, options)
-  const holding = async (): Promise<HostLockOutcome<T>> => await waitForLock(feed, options) ?? { kind: 'done', value: await hold.run(work) }
+  const refused: string[] = []
+  const holding = async (): Promise<HostLockOutcome<T>> => await waitForLock(feed, options, refused) ?? { kind: 'done', value: await hold.run(work) }
   const settled = await holding().then(outcome => ({ outcome }), (error: unknown) => ({ error }))
   const retained = await tearDown(port, stream, feed, hold.isKilled(), lock, options.killGroup)
   if ('error' in settled) throw retained ? new RetainedHoldError(retained, settled.error) : settled.error
-  return retained ? { ...settled.outcome, retained } : settled.outcome
+  const survived = feed.survived()
+  const held = settled.outcome.kind === 'failed' || !refused.length ? {} : { refused: describeRefusedSlots(refused) }
+  return { ...settled.outcome, ...retained ? { retained } : {}, ...survived.length ? { survived: describeSurvivedGroup(survived.join('; ')) } : {}, ...held }
 }
 
 /**
@@ -515,7 +572,8 @@ export async function readHostLock(port: EnginePort, lock: string): Promise<Resu
   if (typeof run === 'string') return fail(`the lock ${lock} could not be read: ${run}`)
   if (run.exitCode !== 0) return fail(`the lock ${lock} could not be read: ${run.stderr.trim() || `exit ${run.exitCode}`}`)
   const rows = run.stdout.split('\n').filter(Boolean).map(row => /^(held|wait) (.*)$/.exec(row)).filter(row => row !== null)
-  return succeed({ isHeld: rows[0]?.[1] === 'held', ids: rows.map(row => row[2] ?? '') })
+  const holders = rows.filter(row => row[1] === 'held').map(row => row[2] ?? '')
+  return succeed({ isHeld: holders.length > 0, holders, ids: rows.map(row => row[2] ?? '') })
 }
 
 /**

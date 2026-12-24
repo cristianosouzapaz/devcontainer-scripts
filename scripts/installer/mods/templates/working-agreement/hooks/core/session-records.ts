@@ -5,7 +5,8 @@ import { createQueue } from '../lib/queue'
 import { createEmptySession, sameIdentity, parseSession, parseUnitRecord } from '../domain/records'
 import type { Session, SessionRecord } from '../domain/records'
 import type { EnginePort } from './engine-port'
-import { sessionMemory, holdError } from './session-memory'
+import { sessionMemory } from './session-memory'
+import { holdError } from './record-io'
 import { transactProcess } from './process-state'
 import { publishFenced } from './session-publish'
 import { isFiniteNumber, isRecord } from '../lib/guards'
@@ -14,7 +15,8 @@ import { moduleState } from '../lib/module-state'
 import { matchRead } from '../lib/read'
 import type { Read } from '../lib/read'
 import { describeReadFailure } from '../domain/read-direction'
-import { commonDirCheck, readCommonDir, readRecordsCommonDir, unitPath, mirrorRevisionPath, recordsPath } from './record-paths'
+import { readCommonDir, readRecordsCommonDir, unitPath, mirrorRevisionPath, recordsPath } from './record-paths'
+import { commonDirCheck } from './record-paths-pure'
 import { atomicReplace, isConfirmedAbsent } from './record-store'
 
 /** The process a session mirror was written in and the `$.state` version it was written from. */
@@ -23,8 +25,14 @@ interface MirrorRevision { v: 1; generation: string; version: number }
 /** A session's mirror file, as read with its path and modification time. */
 export interface SessionMirror { path: string; session: SessionRecord; mtimeMs: number | null }
 
-/** A session with the version of the authoritative value it was read from. */
-export interface VersionedSession { session: Session; version: number }
+/**
+ * A session with the version of the authoritative value it was read from; marked unseeded when it is the empty record an unseeded
+ * session reads outside every repository, which nothing may write.
+ */
+export interface VersionedSession { session: Session; version: number; isUnseeded?: true }
+
+/** This chat's raw engine state, or why it cannot be known; marked unseeded when it is the empty record of an unseeded session outside every repository. */
+export type SeededState = ({ kind: 'found'; value: SessionRecord; isUnseeded?: true }) | Extract<Read<SessionRecord>, { kind: 'unreadable' }>
 
 /** A session write that landed: mirrored, or unmirrored with why, which readers in other sessions then lag behind until the tick publishes it. */
 export type SessionWrite = (VersionedSession & { kind: 'written' }) | (VersionedSession & { kind: 'unmirrored'; error: string })
@@ -38,7 +46,9 @@ const sessionWriteAttempts = 5
 const mirrorQueue = moduleState(() => ({ run: createQueue() }))
 
 /**
- * Seeds authoritative state from this chat's mirror while it is unseeded; only a mirror confirmed missing seeds an empty record.
+ * Seeds authoritative state from this chat's mirror while it is unseeded; only a mirror confirmed missing seeds an empty record. Outside
+ * every repository nothing is seeded: the mirror, if any, lives in a repository the session is not in, and an empty seed there would
+ * later overwrite it.
  * @param port - The engine calls.
  * @throws When the mirror cannot be read, is no valid record or names another session, naming the file: an empty seed would overwrite the
  * record it holds, so nothing is written.
@@ -46,10 +56,13 @@ const mirrorQueue = moduleState(() => ({ run: createQueue() }))
 export async function initializeSession(port: EnginePort): Promise<void> {
   const held = await port.readSessionState()
   if (held.value !== undefined) return
-  const sid = await port.readSessionId()
-  const read = await readRecordsCommonDir(port)
+  // why: a sharing port keeps the session id it first read but reads the state live, so after a /clear during its call the kept id would seed the cleared chat with the previous chat's record.
+  const live = port.unshared ?? port
+  const sid = await live.readSessionId()
+  const read = await readCommonDir(port)
   // read site: session-records.initializeSession.common
   if (read.kind === 'unreadable') throw new Error(describeReadFailure(read.failure))
+  if (read.kind === 'absent') return
   const path = recordsPath(read.value, 's', `${sid}.json`)
   const parse = (value: unknown): Result<SessionRecord> => {
     const record = parseSession(value)
@@ -59,17 +72,18 @@ export async function initializeSession(port: EnginePort): Promise<void> {
   // read site: session-records.initializeSession
   const saved = matchRead(await readRecordFile(port.files, path, 'session mirror', parse), { found: record => record, absent: () => stripSession(createEmptySession(sid)),
     unreadable: failure => { throw new Error(describeReadFailure({ ...failure, check: `\`jq . ${path}\`` })) } })
-  // why: never fenced by a spawn-lock hold: the seed copies this chat's own mirror into its own engine state, guarded by the engine's compare-and-set.
-  if (!await port.writeSessionState(saved, held.version)) await initializeSession(port)
+  // why: never fenced by a spawn-lock hold: the seed copies this chat's own mirror into its own engine state, guarded by the engine's compare-and-set, which passes between two unseeded chats; so the id is read again, and only a /clear within the one host round trip before the write is missed.
+  if (await live.readSessionId() !== sid || !await port.writeSessionState(saved, held.version)) await initializeSession(port)
 }
 
 /**
  * Reads this chat's raw engine state without the declaration file: an unseeded state is seeded once from the session mirror and read
- * again, and a state still unseeded, or a read that failed, is unreadable, never an empty record.
+ * again; a state still unseeded outside every repository is the empty record, marked unseeded, and any other still unseeded, or a read
+ * that failed, is unreadable, never an empty record.
  * @param port - The engine calls.
  * @returns The raw record, or why it cannot be known.
  */
-export async function readSeededState(port: EnginePort): Promise<Exclude<Read<SessionRecord>, { kind: 'absent' }>> {
+export async function readSeededState(port: EnginePort): Promise<SeededState> {
   const what = "this session's engine state"
   try {
     const first = await port.readSessionState()
@@ -78,6 +92,7 @@ export async function readSeededState(port: EnginePort): Promise<Exclude<Read<Se
     // read site: session-records.readSeededState
     const second = await port.readSessionState()
     if (second.value !== undefined) return { kind: 'found', value: second.value }
+    if (seed.isOk && (await readCommonDir(port)).kind === 'absent') return { kind: 'found', value: stripSession(createEmptySession(await port.readSessionId())), isUnseeded: true }
     return { kind: 'unreadable', failure: { what, error: `it is unseeded, and its seed from the session mirror failed (${seed.isOk ? 'the seed wrote nothing' : seed.error})`,
       check: `${commonDirCheck} and the session mirror under it` } }
   } catch (error) {
@@ -109,7 +124,7 @@ export async function readVersionedSession(port: EnginePort): Promise<VersionedS
   const saved = held.value ?? stripSession(createEmptySession(await port.readSessionId()))
   const declaration = saved.unit ? parseUnitRecord(await readJson(port.files, await unitPath(port, saved.unit))) : null
   const flow = declaration && saved.unit && sameIdentity(declaration.identity, saved.unit) ? declaration.flow : null
-  return { session: { ...saved, flow, issues: saved.unit?.issues ?? [] }, version: held.version }
+  return { session: { ...saved, flow, issues: saved.unit?.issues ?? [] }, version: held.version, ...held.value === undefined ? { isUnseeded: true as const } : {} }
 }
 
 /**
@@ -156,6 +171,8 @@ export function updateSession(port: EnginePort, change: SessionChange, attempt?:
  */
 export async function updateSession(port: EnginePort, change: SessionChange, attempt = 1): Promise<SessionWrite | null> {
   const held = await readVersionedSession(port)
+  // why: an unseeded session outside every repository is seeded only at its first governed observation, so an empty seed never overwrites its mirror.
+  if (held.isUnseeded) throw new Error(`nothing was written: ${await port.readCwd()} is not in a git repository`)
   const next = await change(held.session)
   if (!next) return null
   if (await port.writeSessionState(stripSession(next), held.version)) {
@@ -234,7 +251,25 @@ const parseMirrorRevision = (value: unknown): Result<MirrorRevision> => isRecord
  * @returns Whole session records with their paths and listed modification times, this chat's first with none; or the read that failed.
  */
 export async function readMirrors(port: EnginePort): Promise<Read<SessionMirror[]>> {
-  const session = await readSession(port)
+  return listMirrors(port, await readSession(port))
+}
+
+/**
+ * Reads the mirrors as readMirrors does, but takes this chat's record from its raw engine state, so a chat with none is never seeded.
+ * @param port - The engine calls.
+ * @returns As readMirrors; this chat's record is the empty one when its state holds none.
+ */
+export async function readMirrorsUnseeded(port: EnginePort): Promise<Read<SessionMirror[]>> {
+  return listMirrors(port, (await port.readSessionState()).value ?? stripSession(createEmptySession(await port.readSessionId())))
+}
+
+/**
+ * Lists every other session's mirror beside this chat's record, as readMirrors describes.
+ * @param port - The engine calls.
+ * @param session - This chat's record.
+ * @returns As readMirrors.
+ */
+async function listMirrors(port: EnginePort, session: SessionRecord): Promise<Read<SessionMirror[]>> {
   const read = await readRecordsCommonDir(port)
   if (read.kind === 'unreadable') return read
   const common = read.value

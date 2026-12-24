@@ -3,7 +3,7 @@ import { expect } from 'claude-code/testing'
 import { subIssuesOfOne } from '../../support/hierarchy'
 import { test } from '../../support/kit'
 import { buildWriteCall } from '../../support/builders'
-import { readCurrentStep, readFlowStatus, runFlowCommand, startSkill } from '../../support/helpers'
+import { callModel, readCurrentStep, readFlowStatus, runFlowCommand, startPonytail, startSkill } from '../../support/helpers'
 import { createWorld } from '../../support/world'
 import type { Options } from '../../support/world'
 
@@ -71,10 +71,11 @@ test('a started Tickets with no sub-issues stays current once Code has a change,
 })
 
 test('a repository write while a started optional Tickets is current is allowed', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, buildSpecDoneOptions())
+  const world = createWorld(on, { branch: 'feat' }, buildSpecDoneOptions())
+  await startPonytail($, world)
   await startSkill($, 'to-tickets')
   expect(await readCurrentStep($)).toBe('Tickets')
-  const verdict = await $.tool.call(buildWriteCall('src/a.ts'))
-  expect(verdict.deny).toBeUndefined()
+  const [verdict] = await callModel($, world, [buildWriteCall('src/a.ts')])
+  expect(verdict?.deny).toBeUndefined()
   expect(JSON.stringify(verdict)).not.toContain('Tickets')
 })

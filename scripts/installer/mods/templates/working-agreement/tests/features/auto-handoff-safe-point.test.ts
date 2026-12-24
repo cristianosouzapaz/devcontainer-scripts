@@ -3,77 +3,57 @@ import type { Engine } from 'claude-code/testing'
 
 import { pushedCloseOut } from '../support/builders'
 import { test } from '../support/kit'
-import { runFlowCommand } from '../support/helpers'
-import { createWorld, scopeFile, seedDelegation } from '../support/world'
-import type { Options, World } from '../support/world'
-import { arrangeUnit, continuation, deliver, handoffRuns, handoffTurn, modMonitor, quiet, spawnFile, turn, unitBox } from '../support/auto-handoff'
-import type { Unit } from '../support/auto-handoff'
+import { raceFlowWrite } from '../support/concurrent-write'
+import { readFlowStatus, runFlowCommand } from '../support/helpers'
+import { nounCaller } from '../support/noun-caller'
+import { createWorld } from '../support/world'
+import type { Options } from '../support/world'
+import { arrangeUnit, continuation, handoffRuns, handoffTurn, quiet, turn } from '../support/auto-handoff'
+import { askAutomatic, queueHandoff } from '../support/transient-handoff'
 
-/** A turn end that starts nothing, and the change after which the next turn end meets every condition. */
+/** A turn end op 4 starts nothing at, with the gate it names, and the change after which the next turn end meets every condition of the core. */
 interface Row {
   name: string
+  gate: string
   changes?: Options
-  isDelegated?: boolean
-  /** Runs the turn end that must start nothing. */
-  act: (unit: Unit, $: Engine) => Promise<void>
-  /** Makes the next turn end meet every condition; absent when no later turn end of the test can. */
-  repair?: (unit: Unit, $: Engine) => Promise<void> | void
+  /** How the held turn ends; with an answer when left out. */
+  reason?: 'aborted' | 'error'
+  /** The tokens in context at the held turn's end; a long session's when left out. */
+  tokens?: number
+  /** Makes the next turn end meet every condition; absent when it does by itself. */
+  repair?: ($: Engine) => Promise<unknown>
 }
 
 const rows: Row[] = [
-  { name: 'an undelegated session', isDelegated: false, act: ({ world }, $) => turn($, world, 'a'), repair: ({ world }) => { seedDelegation(world, 'coord', [1]) } },
-  {
-    name: 'a delegation read that is unknown', changes: { failRead: path => path === scopeFile('coord') },
-    act: ({ world }, $) => turn($, world, 'a'), repair: ({ options }) => { options.failRead = undefined },
-  },
-  { name: 'a turn aborted', act: ({ world }, $) => turn($, world, 'a', quiet, 'aborted') },
-  { name: 'a turn ended with an error', act: ({ world }, $) => turn($, world, 'a', quiet, 'error') },
-  { name: 'a session that is not long', act: ({ world, size }, $) => { size.tokens = 1000; return turn($, world, 'a') }, repair: ({ size }) => { size.tokens = 160000 } },
-  {
-    name: 'a handoff failed', changes: { session: { flow: 'fix', handoff: { state: 'failed', reason: 'turn interrupted' } } },
-    act: ({ world }, $) => turn($, world, 'a'), repair: async (_unit, $) => { await runFlowCommand($, 'handoff cancel') },
-  },
-  { name: 'the mod\'s monitor plus another background task', act: ({ world }, $) => turn($, world, 'a', { tasks: [modMonitor, { id: 'b1', type: 'shell', status: 'running', description: 'npm run dev' }], crons: [] }) },
-  { name: 'a session cron', act: ({ world }, $) => turn($, world, 'a', { tasks: [modMonitor], crons: [{ id: 'c1', cron: '*/5 * * * *', prompt: 'check' }] }) },
-  { name: 'no background task list', act: ({ world }, $) => turn($, world, 'a', { crons: [] }) },
-  { name: 'no session cron list', act: ({ world }, $) => turn($, world, 'a', { tasks: [modMonitor] }) },
-  { name: 'no Stop recorded for the turn', act: ({ world }, $) => turn($, world, 'a', null) },
-  {
-    name: 'a Monitor-tool task named like the mod\'s monitor that runs another command',
-    act: ({ world }, $) => turn($, world, 'a', { tasks: [modMonitor, { ...modMonitor, id: 'b2', command: 'sleep 600' }], crons: [] }),
-  },
-  { name: 'the mod\'s monitor listed as a shell task', act: ({ world }, $) => turn($, world, 'a', { tasks: [{ ...modMonitor, type: 'shell' }], crons: [] }) },
-  {
-    name: 'an open cancel gating the unit\'s tools',
-    act: ({ world }, $) => { deliver(world, 'c1', 'Stop.', 'cancel', 'cur'); return turn($, world, 'a') },
-    repair: ({ world }) => { world.files.delete(`${unitBox}/cur/c1.1.json`) },
-  },
+  { name: 'a turn aborted', gate: 'turn ended with aborted', reason: 'aborted' },
+  { name: 'a turn ended with an error', gate: 'turn ended with error', reason: 'error' },
+  { name: 'a session that is not long', gate: 'session not long or without a flow', tokens: 1000 },
+  { name: 'a handoff failed', gate: 'handoff recorded', changes: { session: { flow: 'fix', handoff: { state: 'failed', reason: 'turn interrupted' } } },
+    repair: $ => runFlowCommand($, 'handoff cancel') },
 ]
 
 /**
- * Reads the automatic-handoff gate lines the world logged.
- * @param world - The world.
- * @returns The lines.
+ * Answers a context read as a long session's.
+ * @returns The usage, past the token threshold of an automatic handoff.
  */
-const heldLines = (world: World): World['logs'] => world.logs.filter(entry => entry.text.startsWith('working-agreement: no automatic handoff'))
+const readLongContext: Options['contextUsage'] = () => ({ window: 1000000, tokens: 160000 })
 
-// contract: a delegated, unfinished, long unit whose turn ends with answer after a Stop listing only the mod's monitor runs /handoff by itself; once skill.prompt arms it and its turn writes one document, the mod clears, submits only the continuation and rebinds the spawn record to the new session
-test('a long delegated unit hands itself off at a safe turn end with no person acting', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  expect(world.commands).toEqual(['handoff'])
+// contract: a handoff op 4 started at a long unit's quiet answered turn end clears the chat after its own /handoff turn wrote its document, and submits only the continuation
+test('a handoff op 4 started clears and continues after its own /handoff turn', { plugins: [nounCaller] }, async ($, on) => {
+  const world = await queueHandoff($, on)
   await handoffTurn($, world)
   expect(world.commands).toEqual(['handoff', 'clear'])
   expect(world.prompts).toEqual([continuation])
-  expect((JSON.parse(world.files.get(spawnFile) ?? '{}') as Record<string, unknown>).sessionId).toBe('next')
 })
 
 // contract: the /handoff the mod runs, by itself or for a person, asks for the document to be written with the Write tool, the only write the mod takes as the document
-test('the /handoff run asks for the document to be written with the Write tool, automatic and manual alike', async ($, on) => {
+test('the /handoff run asks for the document to be written with the Write tool, automatic and manual alike', { plugins: [nounCaller] }, async ($, on) => {
   const briefs: string[] = []
   on('command.run', { command: 'handoff' }, (_$, event, next) => { briefs.push(event.args); return next(event) })
   const { world } = arrangeUnit(on)
   await turn($, world, 'w')
+  expect(await askAutomatic($, 'w')).toEqual({ kind: 'started' })
+  await world.clock.settle()
   expect((await runFlowCommand($, 'handoff cancel')).text).toContain('Handoff reset')
   await runFlowCommand($, 'handoff')
   await world.clock.settle()
@@ -82,68 +62,57 @@ test('the /handoff run asks for the document to be written with the Write tool, 
 })
 
 for (const row of rows) {
-  // contract: a turn end that fails one safe-point condition starts no handoff, and the next turn end that meets every condition does
-  test(`nothing starts by itself after ${row.name}, and the next safe turn end starts the handoff`, async ($, on) => {
-    const unit = arrangeUnit(on, ['next'], row.changes ?? {}, row.isDelegated ?? true)
-    await row.act(unit, $)
-    expect(handoffRuns(unit.world)).toBe(0)
-    await row.repair?.(unit, $)
-    await turn($, unit.world, 'b')
-    expect(handoffRuns(unit.world)).toBe(1)
-  })
-}
-
-for (const [name, act, gate, isDelegated] of [
-  ['a Stop not quiet', ($: Engine, world: World) => turn($, world, 'a', { tasks: [modMonitor, { id: 'b1', type: 'shell', status: 'running', description: 'npm run dev' }], crons: [] }),
-    'Stop not quiet (shell:npm run dev, crons 0)', true],
-  ['an aborted turn', ($: Engine, world: World) => turn($, world, 'a', quiet, 'aborted'), 'turn ended with aborted', true],
-  ['an undelegated session', ($: Engine, world: World) => turn($, world, 'a'), 'not delegated (no)', false],
-] as const) {
-  // contract: a turn end of a long session with a flow that starts no handoff logs exactly one debug line naming the gate that held it
-  test(`a turn end held by ${name} logs its gate at debug level`, async ($, on) => {
-    const { world } = arrangeUnit(on, ['next'], {}, isDelegated)
-    await act($, world)
+  // contract: op 4, asked at a turn end that fails one condition the core judges, starts no handoff and names that gate; asked at the next turn end that meets every one, it starts it
+  test(`op 4 starts no handoff after ${row.name}, and starts it at the next safe turn end`, { plugins: [nounCaller] }, async ($, on) => {
+    const { world, size } = arrangeUnit(on, ['next'], row.changes ?? {})
+    const long = size.tokens
+    size.tokens = row.tokens ?? long
+    await turn($, world, 'a', quiet, row.reason)
+    expect(await askAutomatic($, 'a', row.reason)).toMatchObject({ kind: 'held', gate: row.gate })
     expect(handoffRuns(world)).toBe(0)
-    expect(heldLines(world)).toEqual([{ text: `working-agreement: no automatic handoff at this turn end: ${gate}`, to: 'debug' }])
+    size.tokens = long
+    await row.repair?.($)
+    await turn($, world, 'b')
+    expect(await askAutomatic($, 'b')).toEqual({ kind: 'started' })
+    await world.clock.settle()
+    expect(handoffRuns(world)).toBe(1)
   })
 }
 
-// contract: a turn end of a session that is not long logs no automatic-handoff gate
-test('a session that is not long logs no gate at its turn end', async ($, on) => {
-  const short = arrangeUnit(on)
-  short.size.tokens = 1000
-  await turn($, short.world, 'a')
-  expect(heldLines(short.world)).toEqual([])
-})
-
-// contract: a turn end of a long session with no flow logs no automatic-handoff gate
-test('a long session with no flow logs no gate at its turn end', async ($, on) => {
-  const { world } = arrangeUnit(on, ['next'], { session: { isLong: true } })
-  await turn($, world, 'a')
-  expect(heldLines(world)).toEqual([])
-})
-
-// contract: a turn end while a handoff already runs starts no second handoff
-test('a turn end while a handoff runs starts no second one', async ($, on) => {
+// contract: op 4, asked at a turn end while a person's handoff runs, starts no second handoff and says that one is under way
+test('op 4 starts no second handoff while one runs', { plugins: [nounCaller] }, async ($, on) => {
   const { world } = arrangeUnit(on)
   await runFlowCommand($, 'handoff')
   await world.clock.settle()
   await turn($, world, 'a')
+  expect(await askAutomatic($, 'a')).toMatchObject({ kind: 'held', gate: 'handoff under way' })
   expect(handoffRuns(world)).toBe(1)
 })
 
-// contract: a finished unit starts no handoff by itself however long its session
-test('a finished unit starts no handoff by itself', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, contextUsage: () => ({ window: 1000000, tokens: 160000 }) })
-  seedDelegation(world, 'coord', (pushedCloseOut.session as { issues: number[] }).issues)
+// contract: op 4 starts no handoff for a finished unit, whose status says to start a new session, however long its session, and names that gate
+test('op 4 starts no handoff for a finished unit', { plugins: [nounCaller] }, async ($, on) => {
+  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, contextUsage: readLongContext })
   await turn($, world, 'a')
+  expect(await askAutomatic($, 'a')).toMatchObject({ kind: 'held', gate: 'unit finished or unknown' })
+  expect(handoffRuns(world)).toBe(0)
+  expect(await readFlowStatus($)).toContain('Start new session: /clear')
+})
+
+// contract: op 4 starts no handoff for a unit whose PR cannot be read, so that whether it is finished is unknown, and names that gate
+test('op 4 starts no handoff for a unit whose finished state is unknown', { plugins: [nounCaller] }, async ($, on) => {
+  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, failing: 'gh api graphql -F owner={owner} -F name={repo} -f head=feat ', contextUsage: readLongContext })
+  await turn($, world, 'a')
+  expect(await askAutomatic($, 'a')).toMatchObject({ kind: 'held', gate: 'unit finished or unknown' })
   expect(handoffRuns(world)).toBe(0)
 })
 
-// contract: a unit whose finished state cannot be read starts no handoff by itself, as an unknown delegation read does not
-test('a unit whose finished state is unknown starts no handoff by itself', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, failing: 'gh api graphql -F owner={owner} -F name={repo} -f head=feat ', contextUsage: () => ({ window: 1000000, tokens: 160000 }) })
-  seedDelegation(world, 'coord', (pushedCloseOut.session as { issues: number[] }).issues)
-  await turn($, world, 'a')
-  expect(handoffRuns(world)).toBe(0)
+// why: a regression guard: it passed on the tree before /flow ran at once, whose record lock already ordered the two writes.
+// contract: /flow handoff cancel run at its refusal boundary beside a concurrent tool write under the record lock resets the running handoff, and neither write is lost or torn
+test('/flow handoff cancel at the turn end resets the handoff and keeps a concurrent tool write', async ($, on) => {
+  const { world } = arrangeUnit(on)
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  expect(world.sessions.get('sid')?.handoff).toMatchObject({ state: 'running' })
+  expect((await raceFlowWrite($, world, 'handoff cancel', 'turn-end')).text).toContain('Handoff reset')
+  expect(world.sessions.get('sid')?.handoff).toBeUndefined()
 })

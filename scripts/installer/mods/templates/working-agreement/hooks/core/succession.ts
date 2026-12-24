@@ -3,7 +3,8 @@ import type { Identity } from '../domain/records'
 import type { EnginePort } from './engine-port'
 import { readDeclaration, readDeclarationFiles } from './record-declarations'
 import type { SessionMirror } from './session-records'
-import type { UnitSession } from './spawn-record'
+import type { UnitSession } from '../../types'
+export type { UnitSession } from '../../types'
 
 /** A unit's lifetime: its identity and the generation its declaration is at, absent for a declaration that records none. */
 export interface Lifetime { identity: Identity; generation?: string }
@@ -41,7 +42,7 @@ export async function readUnitSuccession(port: EnginePort, issue: number, unit: 
     const declaration = await readDeclaration(port, unit.session.unit)
     return declaration ? judgeSuccession({ identity: declaration.identity, generation: declaration.generation }, mirrors) : { kind: 'empty', members: [] }
   }
-  const declared = (await readDeclarationFiles(port)).filter(({ record }) => record.identity.branch === unit.branch && record.identity.issues.includes(issue))
+  const declared = (await readDeclarationFiles(port, { branch: unit.branch })).filter(({ record }) => record.identity.branch === unit.branch && record.identity.issues.includes(issue))
     .sort((a, b) => issueOrder(a.record.identity.issues) < issueOrder(b.record.identity.issues) ? -1 : 1)
   const [only] = declared
   if (!only) return { kind: 'empty', members: [] }

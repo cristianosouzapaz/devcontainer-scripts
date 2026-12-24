@@ -40,7 +40,7 @@ export const triageLabels = ['needs-triage', 'needs-info', 'ready-for-agent', 'r
 
 const defaultTypes = ['build', 'chore', 'ci', 'config', 'docs', 'feat', 'fix', 'perf', 'refactor', 'revert', 'style']
 
-/** The labels `/flow setup-labels` creates without an `issues` config, which the issue tools then require. */
+/** The labels a repository with no `issues` config holds once `/flow setup-labels` ran under both plugins: those the issue tools require, and the layer's `delegated-review`. */
 export const defaultIssueLabels = [...triageLabels, 'delegated-review', ...defaultTypes.map(type => `type::${type}`), 'priority::high', 'priority::medium', 'priority::low']
 
 /** A complete ticket under the default issues config. */
@@ -56,13 +56,6 @@ export const ticket = {
  * @returns Its values in order.
  */
 export const values = (args: string[], flag: string): string[] => args.flatMap((arg, index) => arg === flag ? [args[index + 1] ?? ''] : [])
-
-/**
- * Reads a body the fake stores as the mod composed it, without the hidden write marker a write made once appends on GitHub.
- * @param body - The body as stored.
- * @returns The body as composed.
- */
-export const composedBody = (body: string): string => body.replace(/\n<!-- wa-write:[0-9a-f-]{36} -->$/, '')
 
 /**
  * Builds a GitHub that keeps issues, labels and comments in memory and records every gh call.
@@ -157,7 +150,9 @@ export function createIssueGithub(options: IssueGithubOptions = {}): IssueGithub
       const unassigned = values(args, '--remove-assignee').map(name => login(name).toLowerCase())
       issue.assignees = [...issue.assignees.filter(name => !unassigned.includes(name.toLowerCase())), ...values(args, '--add-assignee').map(login)]
       const unblocked = values(args, '--remove-blocked-by').map(Number)
-      issue.blockedBy = [...issue.blockedBy.filter(blocker => !unblocked.includes(blocker)), ...values(args, '--add-blocked-by').map(Number)]
+      // why: GitHub refuses a blocked-by link that already exists, after gh has applied the edit's other changes.
+      const taken = values(args, '--add-blocked-by').map(Number).some(blocker => issue.blockedBy.includes(blocker))
+      issue.blockedBy = [...new Set([...issue.blockedBy.filter(blocker => !unblocked.includes(blocker)), ...values(args, '--add-blocked-by').map(Number)])]
       const [parent] = values(args, '--parent')
       if (parent !== undefined) issue.parent = Number(parent)
       if (args.includes('--remove-parent')) issue.parent = null
@@ -166,6 +161,7 @@ export function createIssueGithub(options: IssueGithubOptions = {}): IssueGithub
       if (args.includes('--remove-milestone')) delete issue.milestone
       const [issueType] = values(args, '--type')
       if (issueType !== undefined) issue.issueType = issueType
+      if (taken) return { exitCode: 1, stderr: 'GraphQL: Target issue has already been taken (addBlockedBy)\n' }
       return { stdout: `https://github.com/o/r/issues/${number}\n` }
     }
     if (args[0] === 'issue' && issue && args[1] === 'close') {

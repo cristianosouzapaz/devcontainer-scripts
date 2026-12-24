@@ -2,13 +2,13 @@ import type { PromptOrigin } from 'claude-code'
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import { test } from '../support/kit'
-import { approvalCommand, coordinator, diagnoseRuns, diagnosisComment, guarded, noFlow, trivialFlow, verifyFile, verifyId } from '../support/builders'
+import { approvalCommand, diagnoseRuns, diagnosisComment, noFlow, trivialFlow, verifyFile, verifyId } from '../support/builders'
 import { advanceTicks, readCurrentStep, runFlowCommand, startSession, takeDraft } from '../support/helpers'
-import { createTestPort, createWorld, records, root, scopeFile } from '../support/world'
+import { callNoun, nounCaller } from '../support/noun-caller'
+import { createTestPort, createWorld, records, root } from '../support/world'
 import type { Options } from '../support/world'
-import { boxDiffers } from '../../hooks/core/prompt-box'
-import { suggestStart } from '../../hooks/core/user-steps'
-import { composeCoordinatePrompt } from '../../hooks/domain/coordinator'
+import { boxDiffers, offerStartPrompt } from '../../hooks/core/prompt-box'
+import { handleFlowCommand } from '../../hooks/handlers/flow-command'
 
 const userOnly = ['trivial', 'follow-up #1', 'handoff', 'skip code reviewed']
 test('the user-only /flow subcommands are refused unless typed at the prompt', async ($, on) => {
@@ -23,30 +23,21 @@ const agentOrigins: PromptOrigin[] = [{ kind: 'peer' }, { kind: 'peer-send-messa
   { kind: 'channel', server: 'slack' }, { kind: 'plugin', name: 'other' }, { kind: 'sdk' }, { kind: 'scheduled-trigger' }, { kind: 'task-notification' },
   { kind: 'observer' }, { kind: 'unclassified' } as PromptOrigin]
 
-for (const allowRemoteCommands of [false, undefined] as const) {
-  // contract: with allowRemoteCommands off or unset, a Remote Control /flow delegate is refused with the Remote Control reason
-  test(`a bridge /flow delegate is refused while allowRemoteCommands is ${String(allowRemoteCommands)}`, async ($, on) => {
-    createWorld(on, { branch: 'feat' }, { allowRemoteCommands })
-    const { text } = await runFlowCommand($, 'delegate #4', { kind: 'bridge' })
-    expect(text).toContain('/flow delegate arrived through Remote Control, which is off: run it at the local terminal, or enable working-agreement.allowRemoteCommands there.')
+// contract: when allowRemoteCommands cannot be read, a Remote Control /flow trivial is refused as off, and the refusal says the read failed
+test('a bridge /flow trivial is refused, naming the failed read, while allowRemoteCommands is unreadable', async ($, on) => {
+  createWorld(on, { branch: 'feature' }, { session: noFlow, allowRemoteCommands: 'unreadable' })
+  const { text } = await runFlowCommand($, 'trivial', { kind: 'bridge' })
+  expect(text).toContain('/flow trivial arrived through Remote Control: working-agreement.allowRemoteCommands could not be read, so it counts as off.')
+})
+
+for (const [setting, kind] of [[true, 'allowed'], [false, 'denied'], [undefined, 'denied'], ['unreadable', 'unknown']] as const) {
+  // group: Op 8
+  // contract: op 8, called from another plugin's hook as the delegation layer calls it, answers its closed union: allowed while allowRemoteCommands is on, denied while it is off or unset, unknown while it cannot be read
+  test(`op 8 answers ${kind} while allowRemoteCommands is ${String(setting)}`, { plugins: [nounCaller] }, async ($, on) => {
+    createWorld(on, { branch: 'feat' }, { allowRemoteCommands: setting })
+    expect(await callNoun($, 'allowRemoteCommands')).toEqual({ kind })
   })
 }
-
-// contract: when allowRemoteCommands cannot be read, a Remote Control command is refused as off, and the refusal says the read failed
-test('a bridge /flow delegate is refused, naming the failed read, while allowRemoteCommands is unreadable', async ($, on) => {
-  createWorld(on, { branch: 'feat' }, { allowRemoteCommands: 'unreadable' })
-  const { text } = await runFlowCommand($, 'delegate #4', { kind: 'bridge' })
-  expect(text).toContain('/flow delegate arrived through Remote Control: working-agreement.allowRemoteCommands could not be read, so it counts as off.')
-})
-
-// contract: with allowRemoteCommands on, a Remote Control /flow delegate in a coordinator session changes the scope and says it came through Remote Control
-test('a bridge /flow delegate is accepted in a coordinator session while allowRemoteCommands is on', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { session: coordinator, ...guarded(), allowRemoteCommands: true })
-  const { text } = await runFlowCommand($, 'delegate #4', { kind: 'bridge' })
-  expect(text).toContain('Delegating #4')
-  expect(text).toEndWith('(via Remote Control)')
-  expect(JSON.parse(world.files.get(scopeFile('sid')) ?? '{}')).toMatchObject({ issues: [4] })
-})
 
 // contract: with allowRemoteCommands on, a human-only /flow command through Remote Control runs and says so in its answer
 test('a bridge /flow trivial is accepted while allowRemoteCommands is on', async ($, on) => {
@@ -72,19 +63,21 @@ test('a change to allowRemoteCommands from Remote Control or a plugin is refused
 })
 
 for (const allowRemoteCommands of [false, true]) {
-  // contract: an agent or relay origin is refused a human-only /flow command whatever allowRemoteCommands holds, and the refusal names it
-  test(`agent origins are refused human-only /flow commands while allowRemoteCommands is ${String(allowRemoteCommands)}`, async ($, on) => {
+  // contract: an agent or relay origin is refused /flow trivial whatever allowRemoteCommands holds, and the refusal names it
+  test(`agent origins are refused /flow trivial while allowRemoteCommands is ${String(allowRemoteCommands)}`, async ($, on) => {
     createWorld(on, { branch: 'feature' }, { session: noFlow, allowRemoteCommands })
     for (const origin of agentOrigins) {
-      const { text } = await runFlowCommand($, 'delegate #4', origin)
-      expect(text, origin.kind).toContain(`/flow delegate is the user's to run at the local terminal; it arrived from origin ${origin.kind}`)
+      const { text } = await runFlowCommand($, 'trivial', origin)
+      expect(text, origin.kind).toContain(`/flow trivial is the user's to run at the local terminal; it arrived from origin ${origin.kind}`)
     }
   })
 }
 
+// contract: the core registers /flow and no other command, and its description and argument hint name the core's subcommands
 test('/flow registration names every handler subcommand', async ($, on) => {
   const { registeredCommands } = createWorld(on, { branch: 'feat' })
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  expect(registeredCommands.map(command => command.name)).toEqual(['flow'])
   const flow = registeredCommands.find(command => command.name === 'flow')
   for (const subcommand of ['status', 'handoff', 'trivial', 'follow-up', 'skip', 'approve']) {
     expect(flow?.description).toContain(subcommand)
@@ -201,13 +194,14 @@ for (const [name, fillAnswer, cause] of [
 for (const [name, fillAnswer, cause] of [
   ['no_composer', { kind: 'refuse', refusal: 'no_composer' }, 'the session has no prompt box'],
   ['dialog', { kind: 'refuse', refusal: 'dialog' }, 'a dialog holds the prompt box'],
+  ['unanswered', { kind: 'refuse', refusal: 'unanswered' }, 'no app answered the fill, so the text may have landed in the box'],
   ['a throw', { kind: 'throw', message: 'box broke' }, 'box broke'],
 ] as const) {
   // contract: the engine's own refusals and a thrown error's own message name their cause, through a direct-dispatch port since the pinned kit strips a test hook's cause and replaces its throw
   test(`a start the box refused with ${name} names its cause and carries the prompt`, async (_$, on) => {
     const world = createWorld(on, { branch: 'feature' }, { session: noFlow, fillAnswer: () => fillAnswer })
-    const added = await suggestStart(createTestPort(world), { kind: 'coordinate', text: '' })
-    expect(added).toStartWith(`\nThe prompt box took no start prompt: ${cause}; to start, send:\n${composeCoordinatePrompt('')}`)
+    const start = `Flow declared: Trivial change.${startTail}`
+    expect(await offerStartPrompt(createTestPort(world), start)).toBe(`\nThe prompt box took no start prompt: ${cause}; to start, send:\n${start}`)
   })
 }
 
@@ -252,14 +246,16 @@ test('/flow approve verify with the current id approves nothing and starts no st
   expect([...files.keys()].some(path => path.startsWith(`${records}/ok/`))).toBe(false)
 })
 
-// contract: a /flow start given while the session is busy fills the prompt box with the start prompt, and the mod enters no prompt then or later
-test('a /flow approve given during a turn fills the box with its start prompt, and no prompt is entered later', async ($, on) => {
+// contract: a /flow start given during a turn is refused and leaves the box alone; given once the turn ends it fills the box with the start prompt, and the mod enters no prompt then or later
+test('a /flow approve given during a turn is refused, and given after it fills the box with its start prompt, and no prompt is entered later', async ($, on) => {
   const world = createWorld(on, { branch: 'fix' }, approveOptions())
   await startSession($)
   await $.turn.start({ text: 'work', turnId: 't' })
+  expect((await runFlowCommand($, `approve ${diagnosisComment.url}`)).text).toContain('Run it again once the turn ends.')
+  expect(world.box.text).toBe('')
+  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 't' })
   const reply = (await runFlowCommand($, `approve ${diagnosisComment.url}`)).text ?? ''
   expect({ isReady: reply.includes('in the prompt box, ready for Enter'), box: world.box.text }).toEqual({ isReady: true, box: expect.stringMatching(/^Diagnosis approved: .+ Start the current step\.$/s) })
-  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 't' })
   await advanceTicks(world, 3)
   expect(world.prompts).toEqual([])
 })
@@ -272,4 +268,24 @@ test('a /flow trivial given while idle fills the box with its start prompt and s
   await world.clock.advance(61000)
   await world.clock.settle()
   expect({ box: world.box.text, prompts: world.prompts }).toEqual({ box: `Flow declared: Trivial change.${startTail}`, prompts: [] })
+})
+
+// contract: with the core alone, a bare /flow in a session with no flow opens the pane once and answers the core's no-flow line
+test('the core alone opens the pane at a bare /flow with no flow', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
+  await world.ready
+  const { text } = await handleFlowCommand(createTestPort(world), { args: '', origin: { kind: 'composer' } } as never)
+  expect(text).toStartWith('No flow declared (talk).')
+  expect(world.opened).toHaveLength(1)
+})
+
+// contract: with the core alone, each subcommand of the delegation layer answers that the core does not know it and that nothing ran, and changes no record
+test('the core alone answers the layer\'s subcommands that nothing ran', async ($, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
+  await startSession($)
+  const before = [...world.files]
+  for (const args of ['coordinate', 'report', 'delegate #4', 'retire #1']) {
+    expect((await runFlowCommand($, args)).text).toBe(`/flow ${args.split(' ')[0]} is not a subcommand the core knows: nothing ran.`)
+  }
+  expect([...world.files]).toEqual(before)
 })

@@ -18,8 +18,7 @@ import type { Result } from '../lib/result'
 import { symbol } from '../ui/symbols'
 import type { EnginePort } from './engine-port'
 import { describeProbeFailure, markIssuesDeclared, mergeIssue, readGithubStatus, readIssueAnswers } from './github-sync'
-import { findHeldIssue } from './delegation-liveness'
-import { judgeLiveDelegated, recordedParents } from './delegation-coverage'
+import { findBranchHold } from './unit-hold'
 import { logFailure } from './best-effort'
 import { carryLog } from './flow-log'
 import { refreshView } from './pane-view'
@@ -32,7 +31,7 @@ import { judgeSuccession } from './succession'
 import type { Lifetime } from './succession'
 import { describeReadFailure } from '../domain/read-direction'
 import { readIsTreeChanged, sessionMemory } from './session-memory'
-import { readGit } from './repository'
+import { readGit } from './repository-pure'
 import { readUnitSlice } from './unit-slice'
 import { readCandidates, readDeclaredConclusion, selectBasePullRequest } from './unit-github'
 import { judgeFollowUp } from './follow-up-entry'
@@ -79,7 +78,7 @@ export async function declareFlow(engine: EnginePort, flow: string, issues: numb
   if (!git.head) return fail('check out a branch with a commit first')
   if (!issues.every(issue => Number.isSafeInteger(issue) && issue > 0)) return fail('Issue numbers must be positive integers.')
   const declared = [...new Set(issues)].sort((a, b) => a - b)
-  const holder = await findHeldIssue(port, declared)
+  const holder = await findBranchHold(port, declared, git.branch, flow)
   if (holder) return fail(holder)
 
   const identity = { branch: git.branch, issues: declared }
@@ -244,11 +243,9 @@ export async function declareFlow(engine: EnginePort, flow: string, issues: numb
   const origin = isOnDefault ? '' : recordedBranch ? `, base from ${recordedBranch}${source}` : isKeptBase ? ', base kept from the record' : ', base at the declaration tip'
   const shown = projectDisplayStates(position.states)
   const isTreeChanged = await readIsTreeChanged(port, next.unit, position.unit.generation)
-  // read site: declaration.declareFlow
-  const isDelegated = await judgeLiveDelegated(port, next.issues, recordedParents('read', next.info))
-  const steps = position.states.map((state, index) => `${symbol[markStep(shown[index]!, position, isTreeChanged).mark]} ${formatStepLabel(state.step, position.pullRequest)} (${describeRequirement(state, next, position, isDelegated)})`).join('; ')
-  const composed = composeStart(position, next, `Flow declared: ${definition.label}${which}.`, isDelegated)
-  return succeed({ reply: `Flow declared: ${definition.label}${which}${origin}.${notice} Steps: ${steps}. ${composeInstruction(position, next, isDelegated)}`, start: composed.kind === 'prompt' ? composed.text : null })
+  const steps = position.states.map((state, index) => `${symbol[markStep(shown[index]!, position, isTreeChanged).mark]} ${formatStepLabel(state.step, position.pullRequest)} (${describeRequirement(state, next, position)})`).join('; ')
+  const composed = composeStart(position, next, `Flow declared: ${definition.label}${which}.`)
+  return succeed({ reply: `Flow declared: ${definition.label}${which}${origin}.${notice} Steps: ${steps}. ${composeInstruction(position, next)}`, start: composed.kind === 'prompt' ? composed.text : null })
 }
 
 /**

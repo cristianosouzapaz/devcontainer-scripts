@@ -1,9 +1,11 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
+import type { HookFailure } from 'claude-code'
 import type { EnginePort } from '../../hooks/core/engine-port'
 import type { CallRef } from '../../hooks/core/command-calls'
 import { answerCommandHook, answerFailedCommandCall, countLedgerEntries, stopDroppedCall, withdrawBoundMs } from '../../hooks/core/command-calls'
-import { hostLockPath, withHostLock } from '../../hooks/core/host-lock'
+import { withHostLock } from '../../hooks/core/host-lock'
+import { hostLockPath } from '../../hooks/core/record-paths'
 import { withStoppableDispatch } from '../../hooks/core/tool-run'
 import { handleRun } from '../../hooks/handlers/run'
 import { handleVerify } from '../../hooks/handlers/verify'
@@ -19,6 +21,8 @@ const argv = ['./check']
 const verifyFile = '{"always":[["./check"]]}'
 /** Why an answer says the engine dropped its call. */
 const dropCause = "the engine dropped this call after the mod's hooks ran past their time budget"
+/** How the engine fails a call it dropped once the mod's hooks ran past their time budget. */
+const dropped: HookFailure = { kind: 'timeout', budget: 10_000 }
 /** The path of a command log an answer names. */
 const logPattern = /\/repo\.git\/working-agreement\/runs\/sid-\S+\.log/
 /** The host's Verify lock. */
@@ -182,14 +186,15 @@ for (const tool of ['run', 'verify'] as const) {
 }
 
 for (const tool of ['run', 'verify'] as const) {
-  // contract: an exit of 75, which only a merge gate reads as not verified, is a plain failure for run and Verify: answered as failed and recorded as a failure with code 75
-  test(`${tool} records an exit of 75 as a failure`, async ($, on) => {
+  // contract: an exit of 75 judges no tree: run answers not verified and records no evidence, and Verify answers not verified and records the run as a failure with code 75, never a pass
+  test(`${tool} reads an exit of 75 as not verified`, async ($, on) => {
     const world = createWorld(on, dirtyFix(), fixOptions({ spawnCode: 75 }))
     const answer = await callTool($, tool)
-    expect(answer).toContain(tool === 'run' ? 'Run fail: exit 75.' : 'Verify failed')
+    expect(answer).toContain(tool === 'run' ? 'Run fail: exit 75.' : 'Verify not verified')
+    expect(answer).toContain('not verified')
     const unit = world.sessions.get('sid')?.units[0]
-    const records = tool === 'run' ? unit?.runs : unit?.verifyRuns
-    expect(records?.at(-1)?.outcome).toEqual({ kind: 'fail', code: 75, signal: null })
+    if (tool === 'run') expect(unit?.runs ?? []).toEqual([])
+    else expect(unit?.verifyRuns.at(-1)?.outcome).toEqual({ kind: 'fail', code: 75, signal: null })
   })
 }
 
@@ -332,7 +337,7 @@ test('a record write pending across a drop says whether it was written is unknow
   const pending = dispatchRun(harness.port, ownCall('pending-write'))
   await advanceUntil(world, () => writing.isHeld, 100)
   expect(writing.isHeld).toBe(true)
-  const answer = stopDroppedCall('run', 'sid', ownCall('pending-write'))
+  const answer = stopDroppedCall('run', 'sid', ownCall('pending-write'), dropped)
   expect(answer).toContain(`Run stopped: ${dropCause}, while recording its result; stop requested, still withdrawing; whether its record was written is unknown; call run again once it has withdrawn.`)
   expect(answer).not.toContain('recorded;')
   expect(answer).not.toContain('no record written')
@@ -363,13 +368,23 @@ test('a dropped call whose dispatch already answered gets that answer, once', as
   const world = createWorld(on, dirtyFix('red'), fixOptions({ spawnCode: 7 }))
   const harness = createModuleHarness(world)
   await finish(world, dispatchRun(harness.port, ownCall('late')))
-  const answer = stopDroppedCall('run', 'sid', ownCall('late'))
+  const answer = stopDroppedCall('run', 'sid', ownCall('late'), dropped)
   expect(answer).toContain(`Run: ${dropCause}; its dispatch had already finished, and answered:\nRun fail: exit 7.`)
   expect(answer).toContain('red recorded')
-  const again = stopDroppedCall('run', 'sid', ownCall('late'))
+  const again = stopDroppedCall('run', 'sid', ownCall('late'), dropped)
   expect(again).toBe('Run: the outcome of this call is unknown: the mod holds no record of it; check /flow status (Run log) before you call run again.')
   expect(again).not.toContain('nothing of it is still running')
   expect(countLedgerEntries()).toBe(0)
+})
+
+// contract: a run call whose hook threw beneath the guard after its dispatch settled gets that answer, prefixed with the thrown error, never with the time-budget drop
+test('a run call that threw after its dispatch answered gets that answer, naming the error', async (_$, on) => {
+  const world = createWorld(on, dirtyFix('red'), fixOptions({ spawnCode: 7 }))
+  const harness = createModuleHarness(world)
+  await finish(world, dispatchRun(harness.port, ownCall('late')))
+  const answer = stopDroppedCall('run', 'sid', ownCall('late'), { kind: 'throw', message: 'boom', budget: 10_000 })
+  expect(answer).toContain('Run: boom; its dispatch had already finished, and answered:\nRun fail: exit 7.')
+  expect(answer).not.toContain(dropCause)
 })
 
 // contract: a dropped call whose key fell back to the tool name is told its outcome is unknown, and the call in flight it cannot be matched to is not stopped
@@ -379,7 +394,7 @@ test('a dropped call with no tool use id gets the owner-unknown answer and stops
   const harness = createModuleHarness(world)
   const pending = dispatchRun(harness.port, ownCall('owned'))
   await world.clock.settle()
-  const answer = stopDroppedCall('run', 'sid', { key: 'mcp__working-agreement__run', isOwnerKnown: false })
+  const answer = stopDroppedCall('run', 'sid', { key: 'mcp__working-agreement__run', isOwnerKnown: false }, dropped)
   expect(answer).toBe('Run: the outcome of this call is unknown: the run in flight could not be matched to this call; check /flow status (Run log) before you call run again.')
   gate.open()
   expect(await finish(world, pending)).toContain('red recorded')
@@ -436,7 +451,7 @@ for (const clock of ['read', 'never read'] as const) {
     const pending = dispatchRun(harness.port, ownCall('withdrawing'))
     await world.clock.settle()
     stopped.isArmed = true
-    expect(stopDroppedCall('run', 'sid', ownCall('withdrawing'))).toContain('stop requested, still withdrawing')
+    expect(stopDroppedCall('run', 'sid', ownCall('withdrawing'), dropped)).toContain('stop requested, still withdrawing')
     await world.clock.settle()
     const atLeast = clock === 'read' ? '' : 'at least '
     expect(await finish(world, dispatchRun(retry, ownCall('soon')))).toBe(`the previous run call was stopped ${atLeast}0 s ago and is still withdrawing; call it again in a few seconds`)
@@ -484,8 +499,8 @@ test("the session's next call prunes a settled entry", async (_$, on) => {
   expect(await finish(world, dispatchRun(harness.port, ownCall('first')))).toContain('red recorded')
   expect(await finish(world, dispatchRun(harness.port, ownCall('second')))).toContain('red recorded')
   expect(countLedgerEntries()).toBe(1)
-  expect(stopDroppedCall('run', 'sid', ownCall('first'))).toBe('Run: the outcome of this call is unknown: the mod holds no record of it; check /flow status (Run log) before you call run again.')
-  expect(stopDroppedCall('run', 'sid', ownCall('second'))).toContain(`Run: ${dropCause}; its dispatch had already finished, and answered:\nRun fail: exit 7.`)
+  expect(stopDroppedCall('run', 'sid', ownCall('first'), dropped)).toBe('Run: the outcome of this call is unknown: the mod holds no record of it; check /flow status (Run log) before you call run again.')
+  expect(stopDroppedCall('run', 'sid', ownCall('second'), dropped)).toContain(`Run: ${dropCause}; its dispatch had already finished, and answered:\nRun fail: exit 7.`)
   expect(countLedgerEntries()).toBe(0)
 })
 
@@ -496,8 +511,8 @@ test('the ledger keeps at most one settled call per session', async (_$, on) => 
   const other = createModuleHarness(world, { readSessionId: async () => 'other' }).port
   for (const [index, port] of [own, other, own, other, own].entries()) await finish(world, dispatchRun(port, ownCall(`call-${index}`)))
   expect(countLedgerEntries()).toBe(2)
-  expect(stopDroppedCall('run', 'other', ownCall('call-3'))).toContain('its dispatch had already finished')
-  expect(stopDroppedCall('run', 'sid', ownCall('call-4'))).toContain('its dispatch had already finished')
+  expect(stopDroppedCall('run', 'other', ownCall('call-3'), dropped)).toContain('its dispatch had already finished')
+  expect(stopDroppedCall('run', 'sid', ownCall('call-4'), dropped)).toContain('its dispatch had already finished')
   expect(countLedgerEntries()).toBe(0)
 })
 
@@ -582,7 +597,7 @@ for (const tool of ['run', 'verify'] as const) {
     try {
       await advanceUntil(world, () => state.isHeld, 100)
       expect(state.isHeld).toBe(true)
-      const answer = stopDroppedCall(tool, 'sid', ownCall('cannot-start'))
+      const answer = stopDroppedCall(tool, 'sid', ownCall('cannot-start'), dropped)
       expect(answer).toContain('while its command did not start')
       expect(answer).not.toContain('Verify queue')
       expect(answer).not.toContain('ended')
@@ -612,7 +627,7 @@ for (const tool of ['run', 'verify'] as const) {
     try {
       await advanceUntil(world, () => writes.isHeld, 100)
       expect(writes.isHeld).toBe(true)
-      const answer = stopDroppedCall(tool, 'sid', ownCall('lost-before'))
+      const answer = stopDroppedCall(tool, 'sid', ownCall('lost-before'), dropped)
       expect(answer).toContain('while its command did not start')
       expect(answer).not.toContain('waiting in the Verify queue')
     } finally {
@@ -640,7 +655,7 @@ for (const tool of ['run', 'verify'] as const) {
     seedVerifyHolder(world)
     const pending = dispatchTool(tool, createModuleHarness(world).port, 'queued')
     await world.clock.settle()
-    expect(stopDroppedCall(tool, 'sid', ownCall('queued'))).toContain('while waiting in the Verify queue or for CI')
+    expect(stopDroppedCall(tool, 'sid', ownCall('queued'), dropped)).toContain('while waiting in the Verify queue or for CI')
     releaseVerifyHolder(world)
     await finish(world, pending)
   })
@@ -693,7 +708,7 @@ test('a verify whose lock is lost before its second command spawns names the com
   try {
     await advanceUntil(world, () => state.isHeld, 100)
     expect(state.isFired).toBe(true)
-    const answer = stopDroppedCall('verify', 'sid', ownCall('second'))
+    const answer = stopDroppedCall('verify', 'sid', ownCall('second'), dropped)
     expect(answer).toMatch(/while command 1 of 2 ended; checking its result \(log: \/repo\.git\/working-agreement\/runs\/sid-\S+\.log\)/)
     expect(answer).not.toContain('Verify queue')
   } finally {
@@ -738,7 +753,7 @@ test('a Verify dropped while finishing after its record names the record, never 
   const busy = await finish(world, dispatchRun(harness.port, ownCall('parallel')))
   expect(busy).not.toContain('Verify queue')
   expect(busy).toContain('is still in flight (finishing, recorded)')
-  const answer = stopDroppedCall('verify', 'sid', ownCall('finishing'))
+  const answer = stopDroppedCall('verify', 'sid', ownCall('finishing'), dropped)
   expect(answer).not.toContain('Verify queue')
   expect(answer).toBe(`Verify stopped: ${dropCause}, while finishing, recorded; stop requested, still withdrawing; call verify again once it has withdrawn.`)
   gate.open()
@@ -754,7 +769,7 @@ test('a dropped call that crossed a reload is answered unknown', async (_$, on) 
   const pending = dispatchRun(harness.port, ownCall('crossing'))
   await world.clock.settle()
   await reloadModule(harness)
-  const answer = stopDroppedCall('run', 'sid', ownCall('crossing'))
+  const answer = stopDroppedCall('run', 'sid', ownCall('crossing'), dropped)
   expect(answer).toBe('Run: the outcome of this call is unknown: the mod holds no record of it; check /flow status (Run log) before you call run again.')
   expect(answer).not.toContain('nothing of it is still running')
   gate.open()

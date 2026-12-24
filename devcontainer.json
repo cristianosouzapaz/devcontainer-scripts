@@ -16,7 +16,9 @@
         },
         "dockerfile": "Dockerfile"
     },
+    "init": true,
     "name": "project-name",
+    "overrideCommand": false,
     "postCreateCommand": "/opt/devcontainer/devcontainer-setup.sh",
     "remoteEnv": {
         "CODING_AGENTS": "claude",
@@ -27,7 +29,8 @@
     },
     "remoteUser": "root",
     "runArgs": [
-        "--name=project-name"
+        "--name=project-name",
+        "--add-host=UNKNOWN:127.0.0.1"
     ],
     "shutdownAction": "none",
     "workspaceFolder": "/workspace/project-name",

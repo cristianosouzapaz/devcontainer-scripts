@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../../support/kit'
 import { buildWriteCall, noFlow } from '../../support/builders'
-import { readFlowStatus, readPromptContext } from '../../support/helpers'
+import { callModel, readFlowStatus, readPromptContext, startPonytail } from '../../support/helpers'
 import { common, createWorld, records, root } from '../../support/world'
 
 for (const tool of ['Write', 'Edit', 'NotebookEdit']) {
@@ -14,31 +14,35 @@ for (const tool of ['Write', 'Edit', 'NotebookEdit']) {
       : tool === 'Edit' ? { file_path: path, old_string: 'old', new_string: 'new' } : { file_path: path, content: '' }
     const result = await $.tool.call({ tool, ...input } as never)
     expect(result.deny).toContain('writing on the default branch (main)')
-    expect(result.deny).toContain('git switch -c')
+    // why: the advice cuts from the landing branch (here main, with no holder), never `git switch -c` from HEAD.
+    expect(result.deny).toMatch(/worktree add -b \S+ \S+ main/)
+    expect(result.deny).not.toContain('git switch -c')
     expect(ran).toHaveLength(0)
   })
 }
 
 test('feature-branch writes pass even after switching away from the unit branch', async ($, on) => {
   const git = { branch: 'feat-a' }
-  createWorld(on, git)
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  const world = createWorld(on, git)
+  await startPonytail($, world)
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
   git.branch = 'feat-b'
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
 })
 
 for (const branch of ['main', 'feature']) {
   test(`a subagent write is judged on its ${branch} checkout, not the session checkout`, async ($, on) => {
-    createWorld(on, { branch: branch === 'main' ? 'feature' : 'main', worktrees: { '/linked': { branch } } })
-    const call = { ...buildWriteCall('/linked/new/deep/file.ts'), agentId: 'worker' }
-    const result = await $.tool.call(call)
-    if (branch === 'main') expect(result.deny).toContain('default branch (main)')
-    else expect(result.deny).toBeUndefined()
+    const world = createWorld(on, { branch: branch === 'main' ? 'feature' : 'main', worktrees: { '/linked': { branch } } })
+    await startPonytail($, world, 'worker')
+    const [result] = await callModel($, world, [buildWriteCall('/linked/new/deep/file.ts')], 'worker')
+    if (branch === 'main') expect(result?.deny).toContain('default branch (main)')
+    else expect(result?.deny).toBeUndefined()
   })
 }
 
+// contract: in an inert session, outside every repository with no unit, the file-write guard still refuses a relative path
 test('relative paths are denied even outside a repository', async ($, on) => {
-  createWorld(on, { branch: 'feature' }, { isOutsideRepo: true })
+  createWorld(on, { branch: 'feature' }, { session: noFlow, isOutsideRepo: true, isStateAbsent: true })
   expect((await $.tool.call({ tool: 'Write', file_path: 'src/a.ts', content: '' })).deny).toContain('pass an absolute path')
 })
 
@@ -74,13 +78,46 @@ for (const [name, path, repositoryCommon] of [
   })
 }
 
+for (const [name, path, repositoryCommon] of [
+  ['submodule', `${root}/submodule`, `${common}/modules/submodule`],
+  ['nested repository', `${root}/nested`, `${root}/nested/.git`],
+  ['other repository', '/other', '/other/.git'],
+  ['second clone of the session repository', '/clone', '/clone/.git'],
+] as const) {
+  for (const tool of ['Write', 'Edit', 'NotebookEdit']) {
+    test(`${tool} into a ${name} that carries the working agreement, on its default branch, is denied`, async ($, on) => {
+      const world = createWorld(on, { branch: 'feature' }, { repositories: { [path]: { common: repositoryCommon, branch: 'main' } } })
+      world.files.set(`${path}/.claude/working-agreement.json`, '{}')
+      const target = `${path}/src/a.ts`
+      const input = tool === 'NotebookEdit' ? { notebook_path: target, new_source: '' }
+        : tool === 'Edit' ? { file_path: target, old_string: 'old', new_string: 'new' } : { file_path: target, content: '' }
+      const result = await $.tool.call({ tool, ...input } as never)
+      expect(result.deny).toContain(`writing on the default branch (main) of ${path}`)
+      expect(result.deny).toContain(`git -C ${path} switch -c <name>`)
+    })
+  }
+}
+
+for (const [name, branch, path, ignored] of [
+  ['on a non-default branch', 'feature', '/other/src/a.ts', []],
+  ['with a detached HEAD', 'HEAD', '/other/src/a.ts', []],
+  ['at a git-ignored path', 'main', '/other/cache/a.ts', ['/other/cache/a.ts']],
+] as [string, string, string, string[]][]) {
+  test(`a write into another repository that carries the working agreement ${name} passes`, async ($, on) => {
+    const world = createWorld(on, { branch: 'feature' }, { repositories: { '/other': { common: '/other/.git', branch } }, ignored })
+    world.files.set('/other/.claude/working-agreement.json', '{}')
+    expect((await $.tool.call(buildWriteCall(path))).deny).toBeUndefined()
+  })
+}
+
 test('paths outside every repository pass', async ($, on) => {
   createWorld(on, { branch: 'main' })
   expect((await $.tool.call(buildWriteCall('/tmp/notes.md'))).deny).toBeUndefined()
 })
 
+// contract: in an inert session, outside every repository with no unit, an absolute write passes
 test('an absolute write from a session outside a repository passes', async ($, on) => {
-  createWorld(on, { branch: 'main' }, { isOutsideRepo: true })
+  createWorld(on, { branch: 'main' }, { session: noFlow, isOutsideRepo: true, isStateAbsent: true })
   expect((await $.tool.call(buildWriteCall('/tmp/notes.md'))).deny).toBeUndefined()
 })
 
@@ -102,14 +139,16 @@ for (const branch of ['main', 'feature', 'HEAD']) {
 }
 
 test('detached HEAD at the default branch commit passes', async ($, on) => {
-  createWorld(on, { branch: 'HEAD', ahead: 0 })
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  const world = createWorld(on, { branch: 'HEAD', ahead: 0 })
+  await startPonytail($, world)
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
 })
 
 for (const flow of [null, 'large-feature', 'small-feature', 'fix']) {
   test(`flow ${flow} and unavailable GitHub do not gate feature-branch writes`, async ($, on) => {
-    createWorld(on, { branch: 'feature' }, { session: { ...noFlow, flow }, failing: 'gh', unit: { skills: [] } })
-    expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+    const world = createWorld(on, { branch: 'feature' }, { session: { ...noFlow, flow }, failing: 'gh', unit: { skills: [] } })
+    await startPonytail($, world)
+    expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
   })
 }
 
@@ -145,6 +184,7 @@ for (const [read, command] of [
 // contract: a HEAD read that exits 1 on its own, a detached HEAD, still allows the write
 test('a detached HEAD read as exit 1 still allows the write', async ($, on) => {
   const world = createWorld(on, { branch: 'main' }, { failRun: argv => argv.join(' ').includes('symbolic-ref -q HEAD') ? { exitCode: 1 } : undefined })
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  await startPonytail($, world)
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
   expect(world.runs.some(run => run.includes('symbolic-ref -q HEAD'))).toBe(true)
 })

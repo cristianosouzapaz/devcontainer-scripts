@@ -3,6 +3,90 @@ set -euo pipefail
 
 # Public Herdr wrapper. Project-specific configuration, sockets, and sessions
 # stay below /workspace without changing the XDG home of other tools.
+# The devkit keeper is the only starter of herdr's server, so the invocations that would
+# autospawn one in herdr v0.9.5 (the bare client launch and remote-client-bridge) wait for its
+# server instead, failing at once when herdr's binary is missing or the keeper's stamp reads
+# not-live (it starts no server on a copy not live), and a named session, which the keeper does not
+# serve, is refused. Every other invocation passes straight through.
 
 export XDG_CONFIG_HOME='/workspace/.config'
-exec /usr/local/lib/herdr/herdr "$@"
+
+# ----- FUNCTIONS --------------------------------------------------------------
+
+# herdr_load_logging: sources the shared library for the wait and refusal messages only, keeping every pass-through invocation free of it
+herdr_load_logging() {
+	local script_path lib_dir
+	# why: readlink -f, so the link on PATH still finds the script tree
+	script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+	lib_dir="$(cd -- "$(dirname -- "$script_path")/../setup/lib" && pwd)"
+	# shellcheck source=public/scripts/setup/lib/loader.sh
+	source "$lib_dir/loader.sh"
+}
+
+# herdr_wait_for_server <herdr_bin>: waits up to _DEVKIT_WRAPPER_WAIT seconds for the keeper's server to answer, failing naming the keeper
+# Notes: herdr's API subcommands never autospawn, so `workspace list` probes the server, bounded and
+#   killed with SIGKILL past the bound so a hung server never hangs the wrapper; a socket file proves
+#   nothing, since it outlives a killed server in the volume.
+herdr_wait_for_server() {
+	local herdr_bin="$1" wait_s="${_DEVKIT_WRAPPER_WAIT:-30}" probe_s="${_DEVKIT_PROBE_BOUND:-5}" waited=0 deadline
+	# why: --foreground keeps the probe in the terminal's foreground group, so Ctrl-C reaches it
+	timeout --foreground -s KILL "$probe_s" "$herdr_bin" workspace list >/dev/null 2>&1 && return 0
+	herdr_load_logging
+	log_info "Waiting up to ${wait_s} s for herdr's server, which the devkit keeper starts"
+	# why: the deadline also counts the time a hung probe takes, which the seam counter does not; + 1 since the clock's whole seconds drop the part of the current one already gone
+	deadline=$(($(devkit_now) + wait_s + 1))
+	while ((waited < wait_s && $(devkit_now) < deadline)); do
+		"${_DEVKIT_SLEEP:-sleep}" 1
+		waited=$((waited + 1))
+		timeout --foreground -s KILL "$probe_s" "$herdr_bin" workspace list >/dev/null 2>&1 && return 0
+	done
+	log_error "herdr's server is not up after ${wait_s} s: the devkit keeper starts it; see ${_DEVKIT_RUN_DIR}/keeper"
+	return 1
+}
+
+# main <args...>: refuses a named session, fails a client launch at once on a not-live copy or when herdr's binary is missing, else waits for the server before it, then execs herdr
+main() {
+	local herdr_bin="${_DEVKIT_HERDR_BIN:-/usr/local/lib/herdr/herdr}" named=false
+	local -a rest=()
+	# why: herdr strips --session <name> from any argv and rewrites session attach <name> into the bare launch (session::configure_from_args)
+	while (($# > 0)); do
+		if [[ "$1" == --session ]]; then
+			named=true
+			shift 2 || shift
+		elif [[ "$1" == --session=* ]]; then
+			named=true
+			shift
+		else
+			rest+=("$1")
+			shift
+		fi
+	done
+	if [[ "${rest[0]:-}" == session && "${rest[1]:-}" == attach ]]; then
+		named=true
+		rest=()
+	fi
+	if [[ ${#rest[@]} -eq 0 || "${rest[0]}" == remote-client-bridge ]]; then
+		if "$named"; then
+			herdr_load_logging
+			log_error "A named herdr session is refused: the devkit keeper serves only the default session; run herdr without --session"
+			return 1
+		fi
+		# why: the library's default run dir, read without loading it, so a launch on a live copy stays free of it
+		if grep -qx 'state=not-live' "${_DEVKIT_RUN_DIR:-/run/devkit}/keeper" 2>/dev/null; then
+			herdr_load_logging
+			log_error "This copy is not live: the devkit keeper does not start herdr's server on it; run devkit-switch status on the PC to see which machine is live."
+			return 1
+		fi
+		if [[ ! -x "$herdr_bin" ]]; then
+			herdr_load_logging
+			log_error "herdr's binary ${herdr_bin} is missing or not executable; rebuild the container: devkit rebuild on the host"
+			return 127
+		fi
+		herdr_wait_for_server "$herdr_bin"
+	fi
+}
+
+# ----- ENTRY POINT ------------------------------------------------------------
+
+main "$@"
+exec "${_DEVKIT_HERDR_BIN:-/usr/local/lib/herdr/herdr}" "$@"

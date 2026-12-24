@@ -41,6 +41,8 @@ main() {
 
 	SECONDS=0
 	setup_error_traps
+	# why: the keeper starts herdr's server only behind a setup that completed, so a run that fails leaves no stamp
+	rm -f -- "${_DEVKIT_RUN_DIR}/setup-complete"
 	log_file_start
 
 	[[ -f "$SCRIPT_DIR/VERSION" ]] && script_version="$(<"$SCRIPT_DIR/VERSION")"
@@ -71,6 +73,9 @@ main() {
 	persistent_data_summary_sign_ins
 	print_action_needed "${SIGN_IN_ACTIONS[@]+"${SIGN_IN_ACTIONS[@]}"}"
 
+	if ! { devkit_ensure_run_dir && atomic_write "${_DEVKIT_RUN_DIR}/setup-complete" date -u +%FT%TZ; }; then
+		log_fatal "Setup failed: could not write the setup-complete stamp in ${_DEVKIT_RUN_DIR}"
+	fi
 	log_success "Setup completed in $(format_duration "$SECONDS")"
 }
 

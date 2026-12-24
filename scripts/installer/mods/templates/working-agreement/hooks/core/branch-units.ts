@@ -7,7 +7,7 @@ import type { EnginePort } from './engine-port'
 import { matchRead } from '../lib/read'
 import { describeReadFailure } from '../domain/read-direction'
 import { updateSession, readMirrors } from './session-records'
-import { readDeclaration, readDeclarations } from './record-declarations'
+import { readDeclaration } from './record-declarations'
 
 /**
  * Reads the union of a unit's evidence across every session mirror, preferring this chat.
@@ -17,7 +17,7 @@ import { readDeclaration, readDeclarations } from './record-declarations'
  * @throws When a mirror or declaration cannot be read, naming it.
  */
 export async function readUnit(port: EnginePort, identity: Identity): Promise<Unit> {
-  return mergeUnits(port, (await readEntries(port)).filter(entry => sameIdentity(entry.identity, identity)))
+  return mergeUnits(port, await readEntries(port, entry => sameIdentity(entry.identity, identity)))
 }
 
 /**
@@ -32,7 +32,7 @@ async function mergeUnits(port: EnginePort, units: UnitEntry[]): Promise<Unit> {
       .filter((run, index, runs) => runs.findIndex(other => other.tree === run.tree && other.base === run.base) === index),
     base: merged.base ?? unit.base, baseBranch: merged.base ? merged.baseBranch : unit.baseBranch, skips: [...(merged.skips ?? []), ...(unit.skips ?? [])]
       .filter((skip, index, skips) => skips.findIndex(other => other.step === skip.step && other.reason === skip.reason) === index),
-    ...(merged.delegated || unit.delegated ? { delegated: mergeUnique(merged.delegated ?? [], unit.delegated ?? []) } : {}),
+    ...(merged.steps || unit.steps ? { steps: mergeUnique(merged.steps ?? [], unit.steps ?? []) } : {}),
     ...(merged.created || unit.created ? { created: mergeCreated(merged.created ?? [], unit.created ?? []) } : {}),
     // why: A pin judges only the approval it was stored with, so both come from the same entry.
     ...(merged.approval ? { approval: merged.approval, approvedRed: merged.approvedRed } : { approval: unit.approval, approvedRed: unit.approvedRed }),
@@ -59,13 +59,14 @@ async function mergeUnits(port: EnginePort, units: UnitEntry[]): Promise<Unit> {
 /**
  * Reads the unit entries of every chat that belong to active declarations, refusing to read any record as absent.
  * @param port - The engine calls.
- * @returns The active entries.
- * @throws When the mirrors cannot be listed, or a mirror or an entry's declaration cannot be read or parsed, naming it.
+ * @param isWanted - Picks the entries to read, given every entry, before any declaration is read, so an unwanted entry's damaged declaration fails nothing.
+ * @returns The wanted active entries.
+ * @throws When the mirrors cannot be listed, or a mirror or a wanted entry's declaration cannot be read or parsed, naming it.
  */
-async function readEntries(port: EnginePort): Promise<UnitEntry[]> {
+async function readEntries(port: EnginePort, isWanted: (entry: UnitEntry, all: UnitEntry[]) => boolean): Promise<UnitEntry[]> {
   const mirrors = matchRead(await readMirrors(port), { found: value => value, absent: () => [],
     unreadable: failure => { throw new Error(describeReadFailure(failure)) } })
-  const entries = mirrors.flatMap(mirror => mirror.session.units)
+  const entries = mirrors.flatMap(mirror => mirror.session.units).filter((entry, _index, all) => isWanted(entry, all))
   const active = await Promise.all(entries.map(async entry => isActiveEntry(entry, await readDeclaration(port, entry.identity))))
   return entries.filter((_, index) => active[index])
 }
@@ -88,7 +89,7 @@ export function isActiveEntry(entry: UnitEntry, declaration: UnitRecord | null |
  * @throws When a record cannot be read, naming it: a record read as absent would drop a unit.
  */
 export async function readBranchUnits(port: EnginePort, branch: string): Promise<UnitEntry[]> {
-  return mergeEntries(port, (await readEntries(port)).filter(entry => entry.identity.branch === branch))
+  return mergeEntries(port, await readEntries(port, entry => entry.identity.branch === branch))
 }
 
 /**
@@ -99,16 +100,17 @@ export async function readBranchUnits(port: EnginePort, branch: string): Promise
  * @returns The identities with their merged evidence, or the failure of a record read: a record read as absent would drop a unit.
  */
 export async function readBaseBranchUnits(port: EnginePort, baseBranch: string): Promise<Result<UnitEntry[]>> {
-  const read: Result<UnitEntry[]> = await settle(readEntries(port))
+  // why: only the identities some entry names this base for can count, so another unit's damaged declaration fails nothing here.
+  const read: Result<UnitEntry[]> = await settle(readEntries(port, (entry, all) => all.some(other => other.baseBranch === baseBranch && sameIdentity(other.identity, entry.identity))))
   if (!read.isOk) return read
   const entries = read.value
   // why: A unit's base branch is decided across all its entries, so an entry naming another base can still be the one that counts.
   const named = entries.filter(entry => entry.baseBranch === baseBranch)
   const units = await mergeEntries(port, entries.filter(entry => named.some(other => sameIdentity(entry.identity, other.identity))))
-  const declarations = await settle(readDeclarations(port))
+  const cut = units.filter(unit => unit.baseBranch === baseBranch)
+  const declarations = await settle(Promise.all(cut.map(unit => readDeclaration(port, unit.identity))))
   if (!declarations.isOk) return declarations
-  const isCloseOut = (unit: UnitEntry): boolean => declarations.value.some(record => sameIdentity(record.identity, unit.identity) && record.flow === 'close-out')
-  return succeed(units.filter(unit => unit.baseBranch === baseBranch && !isCloseOut(unit)))
+  return succeed(cut.filter((_, index) => declarations.value[index]?.flow !== 'close-out'))
 }
 
 /**

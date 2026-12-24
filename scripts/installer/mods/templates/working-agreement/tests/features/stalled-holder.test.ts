@@ -2,19 +2,17 @@ import type { On } from 'claude-code'
 import { expect } from 'claude-code/testing'
 
 import type { EnginePort } from '../../hooks/core/engine-port'
-import { mergeChildren } from '../../hooks/core/child-merge'
-import { gateLoad } from '../../hooks/core/gate-record'
-import { tickMergeGates } from '../../hooks/core/gate-runner'
+import { enqueueRun, runLoad, tickGateRuns } from '../../hooks/core/gate-runs'
 import { RetainedHoldError, withHostLock } from '../../hooks/core/host-lock'
 import type { HeldLock, HostLockOptions, HostLockOutcome } from '../../hooks/core/host-lock'
-import { buildChangedCheckout, coordinator } from '../support/builders'
-import { driveDirectGate, driveKitGate } from '../support/gates'
-import { callModTool, inside, seedVerifyHolder } from '../support/helpers'
+import type { GateRunEnqueue } from '../../types'
+import { buildChangedCheckout, coordinator, noFlow } from '../support/builders'
+import { driveGateRun } from '../support/gate-runs'
+import { seedVerifyHolder } from '../support/helpers'
 import type { FakeHolder, HolderControls } from '../support/host-locks'
 import { test } from '../support/kit'
-import { mailBox, unitAt } from '../support/mail'
-import { gatedCheckout, gateOptions, seedDelegatedChild, tipA } from '../support/parallel-worktrees'
-import { common, createTestPort, createWorld, records, seedDelegation } from '../support/world'
+import { gatedCheckout, gateOptions, tipA } from '../support/parallel-worktrees'
+import { common, createTestPort, createWorld, records } from '../support/world'
 import type { Options, World } from '../support/world'
 
 /** A call started unawaited: whether it settled, and how. */
@@ -42,6 +40,8 @@ const groupFile = `${records}/run.log.pgid`
 const group = '4242'
 const changed = buildChangedCheckout()
 const verifyFile = JSON.stringify({ always: [['check']] })
+/** The gate of child `a`'s tip over `par`'s, as op 3 takes it. */
+const gate: GateRunEnqueue = { key: 'g1:0', target: tipA, base: 'p1', root: '/par', origin: { branch: 'a', issues: [2] }, isFailSlow: true }
 
 /**
  * Watches a promise without awaiting it, so a test reads its settled state after moving the clock.
@@ -67,6 +67,13 @@ const errorName = (watched: Watched<unknown>): string => watched.error instanceo
  * @returns The message, or an empty string.
  */
 const errorText = (watched: Watched<unknown>): string => watched.error instanceof Error ? watched.error.message : ''
+
+/**
+ * Writes a run's group record as its wrapper does.
+ * @param id - The group id it names.
+ * @returns The record.
+ */
+const groupRecord = (id: string): string => `pgid ${id}\ntoken run-1\nboot boot-1\npidns pid:[1]\n`
 
 /**
  * Lists the request files the world holds.
@@ -138,15 +145,6 @@ async function stepUntil(world: World, call: Promise<{ result?: unknown }>): Pro
   }
   await step(60)
   return watched.isSettled ? String(watched.value?.result ?? watched.error) : 'not settled'
-}
-
-/**
- * Delivers a coordinator's cancel to unit 1's mailbox.
- * @param world - The world.
- */
-function deliverCancel(world: World): void {
-  world.files.set(`${mailBox(1)}/new/cancel-1.1.json`, JSON.stringify({ v: 2, id: 'cancel-1', kind: 'cancel', from: 'coordinator-coord', to: unitAt(1), issue: 1,
-    in_reply_to: '', seq: 1, created_at: '2026-01-01T00:00:00.000Z', expects: '', attempt: 1, body: 'Stop.', refs: [], author: 'agent', options: [] }))
 }
 
 /**
@@ -447,7 +445,7 @@ test('a pid announced just before the term deadline is still killed by the kill 
 // contract: a kill-group holder whose cleanup has not finished is retained by the term deadline, never SIGKILLed or closed, and keeps the lock, so a second hold meets its own deadline
 test('a kill-group holder whose cleanup has not finished is retained, keeping the lock', async (_$, on) => {
   const world = await arrange(on)
-  world.files.set(groupFile, `${group}\n`)
+  world.files.set(groupFile, groupRecord(group))
   const { outcome, holder, release } = await hold<string>(world, { isGroupPending: true }, { killGroup: groupFile })
   release('value')
   await world.clock.advance(termMs)
@@ -464,7 +462,7 @@ test('a kill-group holder whose cleanup has not finished is retained, keeping th
 // contract: a kill-group holder whose pull rejected is retained by the term deadline, never SIGKILLed or closed
 test('a kill-group holder whose stream failed is retained', async (_$, on) => {
   const world = await arrange(on)
-  world.files.set(groupFile, group)
+  world.files.set(groupFile, groupRecord(group))
   const { outcome, holder, release } = await hold<string>(world, { isGroupPending: true }, { killGroup: groupFile })
   holder.failStream(new Error('pipe broke'))
   await world.clock.settle()
@@ -490,7 +488,7 @@ for (const invalid of ['0', '1']) {
   // contract: a retained hold whose kill-group file names a group id the holder's cleanup would refuse names its group unreadable, never a group a recovery could signal
   test(`a retained hold whose kill-group file names group ${invalid} names it unreadable`, async (_$, on) => {
     const world = await arrange(on)
-    world.files.set(groupFile, `${invalid}\n`)
+    world.files.set(groupFile, groupRecord(invalid))
     world.hostLocks.next = { isGroupPending: true }
     const thrown = watch(withHostLock(createTestPort(world), lock, 'sid', async () => { throw new Error('the work broke') }, { killGroup: groupFile }))
     await world.clock.advance(termMs)
@@ -502,7 +500,7 @@ for (const invalid of ['0', '1']) {
 // contract: a retained hold is carried on every outcome kind, the work's rejection rethrown with the retained hold and its original cause
 test('a retained hold is carried on every outcome and on a thrown work', async (_$, on) => {
   const world = await arrange(on)
-  world.files.set(groupFile, group)
+  world.files.set(groupFile, groupRecord(group))
   const pending: Partial<HolderControls> = { isGroupPending: true }
   const outcomes: Watched<HostLockOutcome<string>>[] = []
   world.hostLocks.seed(lock, 'other/0')
@@ -523,13 +521,13 @@ test('a retained hold is carried on every outcome and on a thrown work', async (
   await world.clock.advance(termMs)
   expect(thrown.error instanceof RetainedHoldError).toBe(true)
   expect(thrown.error instanceof RetainedHoldError ? [(thrown.error.cause as Error).message, thrown.error.retained.group] : []).toEqual(['the work broke', group])
-  expect(errorText(thrown)).toMatch(/^the work broke\nholder \d+ was not confirmed ended; .* may still be held; group 4242\. .*known-limits\.md/)
+  expect(errorText(thrown)).toMatch(/^the work broke\nholder \d+ was not confirmed ended; .* may still be held; group 4242\. .*known-limits\/runtime\.md/)
 })
 
 // contract: a stalled holder that renames and runs a kill group leaves the request unknown by its deadline with no SIGKILL, and its teardown retains it by the term deadline from its start
 test('a stalled kill-group holder\'s request is unknown with no SIGKILL, then retained', async (_$, on) => {
   const world = await arrange(on)
-  world.files.set(groupFile, group)
+  world.files.set(groupFile, groupRecord(group))
   world.hostLocks.next = { isTaking: false, isGroupPending: true }
   const box: { error?: unknown } = {}
   const outcome = watch(withHostLock(createTestPort(world), lock, 'sid', held => held.rename(source, target).catch((error: unknown) => { box.error = error }),
@@ -680,56 +678,24 @@ test('a Verify with a retained holder names it on its result', async ($, on) => 
   const world = createWorld(on, { ...changed }, { verifyFile, approvedConfig: verifyFile, afterSpawn: () => {
     const holder = world.hostLocks.holders.find(each => each.lock === verifyLock)
     const file = holder?.argv[holder.argv.indexOf('--kill-group') + 1]
-    if (file) world.files.set(file, `${group}\n`)
+    if (file) world.files.set(file, groupRecord(group))
   } })
   world.hostLocks.next = { isGroupPending: true }
   const result = await stepUntil(world, $.tool.call({ tool: 'mcp__working-agreement__verify' }))
   const holder = world.hostLocks.holders.find(each => each.lock === verifyLock)
   expect(result).toContain('Verify passed')
   expect(result).toContain(`holder ${holder?.pid ?? 0} was not confirmed ended; ${verifyLock} may still be held; group ${group}`)
-  expect(result).toContain('known-limits.md')
-})
-
-// contract: a Verify stopped by a cancel during its CI wait, its holder retained, says both
-test('a Verify cancelled during its work with a retained holder says both', async ($, on) => {
-  const config = JSON.stringify({ always: [['check']], waitForCiLabels: ['home'] })
-  const world = createWorld(on, { ...changed }, { verifyFile: config, approvedConfig: config, actionsJobs: [{ status: 'in_progress', labels: ['home'] }], herdrEnv: inside })
-  seedDelegation(world, 'coord', [1])
-  world.hostLocks.next = { isGroupPending: true }
-  const run = $.tool.call({ tool: 'mcp__working-agreement__verify' })
-  await world.clock.settle()
-  deliverCancel(world)
-  await world.clock.advance(1000)
-  await world.clock.advance(termMs)
-  const result = (await run).result ?? ''
-  expect(result).toContain('Stopped waiting for CI: cancel cancel-1')
-  expect(result).toMatch(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group unreadable/)
+  expect(result).toContain('known-limits/runtime.md')
 })
 
 // contract: a Verify whose held work throws, its holder retained, carries the work's error and the retained hold
 test('a Verify whose work throws with a retained holder carries both', async ($, on) => {
   const config = JSON.stringify({ always: [['check']], waitForCiLabels: ['home'] })
   const world = createWorld(on, { ...changed }, { verifyFile: config, approvedConfig: config, actionsJobs: [{ status: 'in_progress', labels: ['home'] }],
-    failRun: argv => argv[0] === 'mv' && argv.at(-1)?.endsWith('/locks/verify.ci') ? { exitCode: 1, stderr: 'mv: the marker broke' } : undefined })
+    failRun: argv => argv[0] === 'mv' && argv.at(-1)?.includes('/locks/verify.ci-') ? { exitCode: 1, stderr: 'mv: the marker broke' } : undefined })
   world.hostLocks.next = { isGroupPending: true }
   const result = await stepUntil(world, $.tool.call({ tool: 'mcp__working-agreement__verify' }))
   expect(result).toContain('the marker broke')
-  expect(result).toMatch(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group unreadable/)
-})
-
-// contract: a Verify stopped by a cancel in the queue, before its holder held the lock, with that holder retained, says both
-test('a Verify stopped in the queue with a retained holder says both', async ($, on) => {
-  const world = createWorld(on, { ...changed }, { verifyFile, approvedConfig: verifyFile, herdrEnv: inside })
-  seedDelegation(world, 'coord', [1])
-  seedVerifyHolder(world)
-  world.hostLocks.next = { isGroupPending: true }
-  const run = $.tool.call({ tool: 'mcp__working-agreement__verify' })
-  await world.clock.settle()
-  deliverCancel(world)
-  await world.clock.advance(1000)
-  await world.clock.advance(termMs)
-  const result = (await run).result ?? ''
-  expect(result).toContain('Stopped waiting for the Verify queue: cancel cancel-1')
   expect(result).toMatch(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group unreadable/)
 })
 
@@ -741,13 +707,11 @@ test('a Run with a retained holder names it on its result', async ($, on) => {
 })
 
 // contract: a merge gate whose kill-group holder is retained says so in its outcome
-test('a merge gate with a retained holder names it in its outcome', async ($, on) => {
-  const world = createWorld(on, gatedCheckout(), { session: coordinator, ...gateOptions, herdrEnv: inside })
-  await seedDelegatedChild(world)
+test('a merge gate with a retained holder names it in its outcome', async (_$, on) => {
+  const world = createWorld(on, gatedCheckout(), { session: noFlow, ...gateOptions })
   world.hostLocks.next = { isGroupPending: true }
-  await callModTool($, 'merge_child', { child: 'a', tip: tipA })
-  const settled = await driveKitGate($, world)
-  expect(settled?.outcome?.text).toMatch(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group /)
+  expect(await driveGateRun(world, createTestPort(world), gate)).toMatchObject({ kind: 'settled',
+    run: { text: expect.stringMatching(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group /) } })
 })
 
 // contract: a Run whose dispatch throws under the lock with its holder retained carries the dispatch's failure and the retained hold
@@ -789,25 +753,25 @@ test('a Run that timed out in the queue with a retained holder says both', async
 for (const [name, isQueued, options, act, expected] of [
   ['could not queue', true, {}, (world: World) => { world.hostLocks.holders.find(each => each.lock === verifyLock)?.failStream(new Error('pipe broke')) }, 'Verify of the merged tree could not queue: '],
   ['was cancelled in the queue', true, {}, (_world: World, control: AbortController) => { control.abort() }, 'Verify of the merged tree cancelled in the queue'],
-  ['timed out in the queue', true, {}, () => {}, 'Verify of the merged tree timed out after 30 min in the queue'],
+  ['timed out in the queue', true, {}, (world: World) => world.clock.advance(30 * 60000), 'Verify of the merged tree timed out after 30 min in the queue'],
   ['threw under the lock', false, { spawnStart: 'fork-fails' }, () => {}, 'the gate did not finish (fork failed: resource temporarily unavailable)'],
 ] as const) {
   // contract: a merge gate whose queue wait failed, was cancelled or timed out, or whose held work threw, with its holder retained, says both in its outcome
   test(`a merge gate that ${name} with a retained holder says both`, async (_$, on) => {
-    const world = createWorld(on, gatedCheckout(), { session: coordinator, ...gateOptions, herdrEnv: inside, ...options })
-    await seedDelegatedChild(world)
+    const world = createWorld(on, gatedCheckout(), { session: noFlow, ...gateOptions, ...options })
     if (isQueued) seedVerifyHolder(world)
     world.hostLocks.next = { isGroupPending: true }
     const port = createTestPort(world)
-    await mergeChildren(port, [{ branch: 'a', tip: tipA }], new AbortController().signal)
+    await enqueueRun(port, gate)
     // why: a gate's run watches the load's control from its start, so a control of the test's own stands in for it, and the load's is put back at once.
     const control = new AbortController()
-    const kept = gateLoad.control
-    gateLoad.control = control
-    try { await tickMergeGates(port) } finally { gateLoad.control = kept }
+    const kept = runLoad.control
+    runLoad.control = control
+    try { await tickGateRuns(port) } finally { runLoad.control = kept }
     await world.clock.settle()
-    act(world, control)
-    const text = (await driveDirectGate(world, port))?.outcome?.text ?? 'not settled'
+    await act(world, control)
+    const read = await driveGateRun(world, port, gate)
+    const text = read.kind === 'settled' ? read.run.text : JSON.stringify(read)
     expect(text).toContain(expected)
     expect(text).toMatch(/holder \d+ was not confirmed ended; .*locks\/verify may still be held; group /)
   })

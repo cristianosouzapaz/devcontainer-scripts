@@ -21,6 +21,14 @@ for (const command of [['sh', '-c', 'cd sub/pkg && claude plugin test .'], ['bas
   })
 }
 
+// contract: a run whose command passes lists no failing test lines, though its output holds a not ok line
+test('a passing run lists no failing test lines', async ($, on) => {
+  const output = ['not ok 1 flaky on its first run', 'ok 1 flaky on its first run', 'Flaky test: a.test.bats › flaky on its first run (first run: timeout)'].join('\n')
+  createWorld(on, { branch: 'fix', isDirty: true, tree: 'red' }, { session: { flow: 'fix' }, spawnCode: 0, spawnOutput: output })
+  const result = String((await $.tool.call({ tool: 'mcp__working-agreement__run', argv })).result)
+  expect(result).not.toContain('failing test lines')
+})
+
 test('the run result lists failing test lines that precede the output tail', async ($, on) => {
   const output = ['not ok 1 early bats failure', '(fail) early bun failure', ...Array.from({ length: 100 }, (_, index) => `(pass) case ${index}`)].join('\n')
   createWorld(on, { branch: 'fix', isDirty: true, tree: 'red' }, { session: { flow: 'fix' }, spawnCode: 1, spawnOutput: output })

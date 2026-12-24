@@ -1,17 +1,19 @@
 import { stop, unknown } from '../domain/outcome'
-import { checkIssueFields, closeReasons, findRemovalConflict, listSetupLabels, parseIssuesConfig, reviewLabel, setupHint } from '../domain/issue-fields'
+import { checkIssueFields, closeReasons, findRemovalConflict, listSetupLabels, parseIssuesConfig } from '../domain/issue-fields'
 import type { IssueInput, IssuesConfig, LabelSpec } from '../domain/issue-fields'
 import { judgeUnlanded, readBackFailedWrite } from '../lib/gh-call'
-import { appendWriteMarker, readCreatedIssues, readGhLogin, readGraphql, readLabel, readMarkedComments, runGh, writeMarkerStart } from '../lib/github'
-import type { GhRunFailure, WrittenRow } from '../lib/github'
+import { readCreatedIssues, readGhLogin, readGraphql, readLabel, runGh } from '../lib/github'
+import type { GhRunFailure } from '../lib/github'
 import { isRecord } from '../lib/guards'
 import { filterRecords, toStringOrEmpty } from '../lib/json'
 import type { ProcessPort } from '../lib/process'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { readRepositoryRoot } from './repository'
-import { configPath, isVerifyApproved, readRepositoryConfig } from './verify-config'
+import { postComment, readIssuesUrl, writeOnce } from './issue-comment-write'
+import { readRepositoryRoot } from './repository-pure'
+import { configPath, isVerifyApproved } from './verify-config'
+import { readRepositoryConfig } from './config-reader'
 
 /** The repository's label names and the native issue types GitHub reports, empty where it has none. */
 interface RepoFacts { labels: Set<string>; issueTypes: string[] }
@@ -49,35 +51,12 @@ export interface GuardedIssue { labels: string[]; parent: number | null }
 /** Refuses an edit from the issue as it stands before it, or lets it through with undefined. */
 export type EditGuard = (current: GuardedIssue) => Promise<string | undefined>
 
-/** An edit's outcome, with the delegated decision it rested on when one was posted. */
-export interface EditWrite extends IssueWrite { decision?: string }
-
-/**
- * Records the delegated decision an edit rests on once every check passed, just before the edit: its URL, or none when the edit needs no
- * decision; a failure stops the edit, which then applies nothing.
- */
-export type EditDecision = (current: string[]) => Promise<Result<string | undefined>>
-
 /** What a write must have left on the issue; every field left out is not checked, and a null parent or milestone must be unset. */
 interface Expected {
   assignee?: boolean; labels?: string[]; absentLabels?: string[]; absentAssignees?: string[]; parent?: number | null; blockedBy?: number[]; absentBlockedBy?: number[]
   milestone?: string | null; issueType?: string; state?: string; stateReason?: string
 }
 
-/** Lists what a write may have made. */
-type WrittenList = (processes: ProcessPort) => Promise<Result<WrittenRow[]>>
-
-/** What a read-back found: the write, nothing that rules it out, or nothing. */
-type Landed = { kind: 'found'; url: string } | { kind: 'uncertain' } | { kind: 'none' }
-
-/** What a review-label edit did: applied, refused with gh's error, or unknown with the phrase that says what may have changed and where to check. */
-export type LabelEdit = { kind: 'applied' } | { kind: 'refused' | 'unknown'; error: string }
-
-/** A write made once: the URL it made, with gh's error when gh failed after it landed, or why it failed, whether gh ran and whether it may have landed. */
-type OnceWrite = { isOk: true; url: string; error?: string } | { isOk: false; error: string; isSent: boolean; isUncertain: boolean }
-
-/** GitHub's limit on an issue or comment body, in characters. */
-const bodyLimit = 65536
 // why: the type labels are Conventional Commit types, which never share a name with GitHub's native types.
 const defaultNativeTypes: Record<string, string> = { fix: 'Bug', feat: 'Feature' }
 const fallbackNativeType = 'Task'
@@ -121,23 +100,12 @@ async function readLabelNames(processes: ProcessPort): Promise<Result<string[]>>
 }
 
 /**
- * Checks that the repository carries the delegated-review label a decision needs.
- * @param processes - The engine's process runner.
- * @returns Why a decision cannot be posted, or undefined when the label exists.
- */
-export async function findMissingReviewLabel(processes: ProcessPort): Promise<string | undefined> {
-  const labels = await readLabelNames(processes)
-  if (!labels.isOk) return labels.error
-  return labels.value.includes(reviewLabel) ? undefined : `The repository lacks the label ${reviewLabel} — ${setupHint}.`
-}
-
-/**
  * Reads back the fields an issue write sets.
  * @param processes - The engine's process runner.
  * @param issue - The issue number.
  * @returns The issue's state, or the read failure.
  */
-async function readIssueState(processes: ProcessPort, issue: number): Promise<Result<IssueState>> {
+export async function readIssueState(processes: ProcessPort, issue: number): Promise<Result<IssueState>> {
   const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issue(number:${issue}){state stateReason ` +
     'labels(first:100){nodes{name}} assignees(first:20){nodes{login}} parent{number} blockedBy(first:50){nodes{number}} milestone{title state} issueType{name}}}}'
   const read = await readGraphql(processes, query, [], { fallback: 'not found' })
@@ -213,7 +181,7 @@ const describeSkippedType = (type: NativeType | undefined): string =>
  * @param after - The issue as read back after it.
  * @param input - The call's fields, for the title, body and project it replaced or added.
  * @param inheritedFrom - The parent whose milestone the edit inherited, or null when it inherited none.
- * @returns The changes after a colon, or that nothing changed.
+ * @returns The changes after a colon, or that nothing changed, then the asked blocker and parent changes the issue already had.
  */
 function describeEdit(before: IssueState, after: IssueState, input: IssueInput, inheritedFrom: number | null): string {
   const changes = [
@@ -231,7 +199,12 @@ function describeEdit(before: IssueState, after: IssueState, input: IssueInput, 
     ...(input.title ? ['title replaced'] : []), ...(input.sections ? ['body replaced'] : []), ...(input.project ? [`added to project ${input.project}`] : []),
     ...(before.state !== 'OPEN' && after.state === 'OPEN' ? ['reopened'] : []),
   ]
-  return `: ${changes.length ? changes.join(', ') : 'nothing changed'}`
+  const noOps = [
+    ...(input.blockedBy ?? []).filter(number => before.blockedBy.includes(number)).map(number => `already blocked by #${number}`),
+    ...(input.removeBlockedBy ?? []).filter(number => !before.blockedBy.includes(number)).map(number => `not blocked by #${number}`),
+    ...(input.removeParent && before.parent === null ? ['no parent to remove'] : []),
+  ]
+  return `: ${changes.length ? changes.join(', ') : 'nothing changed'}${noOps.length ? `; left as is: ${noOps.join(', ')}` : ''}`
 }
 
 /**
@@ -354,7 +327,7 @@ export async function createIssue(port: EnginePort, config: IssuesConfig, input:
   const created = await writeOnce(port, ['issue', 'create', '--title', input.title,
     ...repeat('--label', checked.value.labels), ...repeat('--assignee', assignees),
     ...(milestone ? ['--milestone', milestone] : []), ...(project ? ['--project', project] : []), ...(type ? ['--type', type] : []),
-    ...(input.parent ? ['--parent', String(input.parent)] : []), ...repeat('--blocked-by', input.blockedBy ?? [])], checked.value.body ?? '', false, readCreatedIssues, writeId)
+    ...(input.parent ? ['--parent', String(input.parent)] : []), ...repeat('--blocked-by', [...new Set(input.blockedBy ?? [])])], checked.value.body ?? '', false, readCreatedIssues, writeId)
   if (!created.isOk) {
     const issues = created.isSent ? await readIssuesUrl(port.processes) : ''
     return { result: created.isUncertain ? unknown(`gh issue create may have been written: ${created.error}${extra}`, `${issues} before creating it again`)
@@ -422,10 +395,9 @@ async function judgeFailedReopen(processes: ProcessPort, number: number, isEdite
  * @param config - The issues config.
  * @param input - The call's fields.
  * @param guard - What may refuse the edit once the issue's labels are read.
- * @param decide - Records the decision the edit rests on, after every check and before the edit.
- * @returns The confirmation, or the refusal or failure, with the decision posted before the edit.
+ * @returns The confirmation, or the refusal or failure.
  */
-export async function editIssue(port: EnginePort, config: IssuesConfig, input: IssueInput, guard?: EditGuard, decide?: EditDecision): Promise<EditWrite> {
+export async function editIssue(port: EnginePort, config: IssuesConfig, input: IssueInput, guard?: EditGuard): Promise<IssueWrite> {
   if (input.number === undefined) return refuse('number is required.')
   const conflict = findRemovalConflict(config, input)
   if (conflict) return refuse(conflict)
@@ -456,36 +428,35 @@ export async function editIssue(port: EnginePort, config: IssuesConfig, input: I
   const native = resolveNativeType(config, facts.value, input.type)
   const type = native?.kind === 'set' ? native.name : undefined
   const extra = `${inherited.value.note}${describeSkippedType(native)}`
-  const removedBlockedBy = input.removeBlockedBy ?? []
+  // why: GitHub refuses a blocked-by link that already exists, so only the changes the issue lacks are sent; the rest are named as no-ops.
+  const addedBlockedBy = [...new Set(input.blockedBy ?? [])].filter(blocker => !current.value.blockedBy.includes(blocker))
+  const removedBlockedBy = (input.removeBlockedBy ?? []).filter(blocker => current.value.blockedBy.includes(blocker))
   const flags = [
     ...(input.title ? ['--title', input.title] : []), ...(checked.value.body === undefined ? [] : ['--body', checked.value.body]),
     ...repeat('--add-label', added), ...repeat('--remove-label', removed), ...repeat('--add-assignee', input.assignees ?? []), ...repeat('--remove-assignee', removedAssignees),
     ...(milestone ? ['--milestone', milestone] : []), ...(input.removeMilestone ? ['--remove-milestone'] : []),
     ...(input.project ? ['--add-project', input.project] : []), ...(type && type !== current.value.issueType ? ['--type', type] : []),
-    ...(input.parent && input.parent !== current.value.parent ? ['--parent', String(input.parent)] : []), ...(input.removeParent ? ['--remove-parent'] : []),
-    ...repeat('--add-blocked-by', input.blockedBy ?? []), ...repeat('--remove-blocked-by', removedBlockedBy)]
-  const decided = await decide?.(current.value.labels)
-  if (decided && !decided.isOk) return { result: decided, written: null }
-  const decision = decided?.value ? { decision: decided.value } : {}
+    ...(input.parent && input.parent !== current.value.parent ? ['--parent', String(input.parent)] : []), ...(input.removeParent && current.value.parent !== null ? ['--remove-parent'] : []),
+    ...repeat('--add-blocked-by', addedBlockedBy), ...repeat('--remove-blocked-by', removedBlockedBy)]
   // why: gh issue edit refuses an empty flag list when not interactive, which must not block a bare reopen.
   const edited = flags.length ? await runGh(port.processes, ['issue', 'edit', String(input.number), ...flags]) : succeed('')
   if (!edited.isOk) {
     const unread = [input.title && 'title', checked.value.body !== undefined && 'body', input.project && 'project'].filter((field): field is string => typeof field === 'string')
     const asked = { added, removed, assignees: input.assignees ?? [], removedAssignees, parent: input.parent, isParentRemoved: input.removeParent === true,
-      blockedBy: input.blockedBy ?? [], removedBlockedBy, milestone, isMilestoneRemoved: input.removeMilestone === true, type, unread }
-    return { result: addNote(await judgeFailedEdit(port.processes, input.number, current.value, asked, edited), extra), written: input.number, ...decision }
+      blockedBy: [...new Set(input.blockedBy ?? [])], removedBlockedBy, milestone, isMilestoneRemoved: input.removeMilestone === true, type, unread }
+    return { result: addNote(await judgeFailedEdit(port.processes, input.number, current.value, asked, edited), extra), written: input.number }
   }
   if (input.state === 'open') {
     const reopened = await runGh(port.processes, ['issue', 'reopen', String(input.number)])
-    if (!reopened.isOk) return { result: addNote(await judgeFailedReopen(port.processes, input.number, flags.length > 0, reopened), extra), written: input.number, ...decision }
+    if (!reopened.isOk) return { result: addNote(await judgeFailedReopen(port.processes, input.number, flags.length > 0, reopened), extra), written: input.number }
   }
   const confirmed = await confirm(port.processes, input.number, { assignee: true, labels, absentLabels: removed, absentAssignees,
     ...(input.parent ? { parent: input.parent } : {}), ...(input.removeParent ? { parent: null } : {}),
     ...(input.blockedBy ? { blockedBy: input.blockedBy } : {}), absentBlockedBy: removedBlockedBy,
     ...(milestone ? { milestone } : {}), ...(input.removeMilestone ? { milestone: null } : {}), ...(type ? { issueType: type } : {}),
     ...(input.state === 'open' ? { state: 'OPEN' } : {}) })
-  if (!confirmed.isOk) return { result: stop(`Edited #${input.number}, but ${confirmed.error}${extra}`), written: input.number, ...decision }
-  return { result: succeed(`Edited #${input.number}${describeEdit(current.value, confirmed.value, input, inherited.value.from)}${extra}`), written: input.number, ...decision }
+  if (!confirmed.isOk) return { result: stop(`Edited #${input.number}, but ${confirmed.error}${extra}`), written: input.number }
+  return { result: succeed(`Edited #${input.number}${describeEdit(current.value, confirmed.value, input, inherited.value.from)}${extra}`), written: input.number }
 }
 
 /**
@@ -584,45 +555,6 @@ async function judgeFailedClose(processes: ProcessPort, number: number, reason: 
 }
 
 /**
- * Posts a comment once: a transient failure is read back, never repeated blindly.
- * @param port - The engine calls.
- * @param number - The issue.
- * @param body - The comment's markdown.
- * @returns The comment's URL; a failure when nothing was posted; an unknown outcome when it may have been.
- */
-export async function postComment(port: EnginePort, number: number, body: string): Promise<Result<string>> {
-  // why: addComment is gh's only request for a comment, so a comment is a single write.
-  const posted = await writeOnce(port, ['issue', 'comment', String(number)], body, true, processes => readCommentRows(processes, number))
-  if (!posted.isOk) {
-    return posted.isUncertain ? unknown(`gh issue comment may have been written: ${posted.error}`, `${await readIssuesUrl(port.processes)}/${number} before posting it again`)
-      : fail(`gh issue comment failed: ${posted.error}`)
-  }
-  if (!posted.url.includes('#issuecomment-')) {
-    return unknown(`gh issue comment printed no comment URL: ${posted.url || 'nothing'}`, `${await readIssuesUrl(port.processes)}/${number} before posting it again`)
-  }
-  return succeed(posted.url)
-}
-
-/**
- * Adds or removes the delegated-review label; a failed edit is read back after the settle wait.
- * @param processes - The engine's process runner.
- * @param number - The issue.
- * @param flag - --add-label or --remove-label.
- * @returns Applied when gh succeeded or the labels read back as asked; unknown when they do not and the edit may still land, or the
- * read-back fails; refused otherwise.
- */
-export async function editReviewLabel(processes: ProcessPort, number: number, flag: '--add-label' | '--remove-label'): Promise<LabelEdit> {
-  const edited = await runGh(processes, ['issue', 'edit', String(number), flag, reviewLabel])
-  if (edited.isOk) return { kind: 'applied' }
-  const isAdd = flag === '--add-label'
-  const after = await readBackFailedWrite(processes, reader => readIssueState(reader, number))
-  if (after.isOk && after.value.labels.includes(reviewLabel) === isAdd) return { kind: 'applied' }
-  if (after.isOk && judgeUnlanded(edited) === 'refused') return { kind: 'refused', error: edited.error }
-  const cause = after.isOk ? edited.error : `${edited.error}; ${after.error}`
-  return { kind: 'unknown', error: `${reviewLabel} may have been ${isAdd ? 'added to' : 'removed from'} #${number} (${cause}): check with gh issue view ${number} --json labels` }
-}
-
-/**
  * Creates or updates every configured label; re-running changes nothing.
  * @param port - The engine calls.
  * @returns The labels set, or the first failure.
@@ -665,66 +597,3 @@ async function judgeFailedLabel(processes: ProcessPort, name: string, spec: Labe
   return judgeUnlanded(sent) === 'unknown' ? unknown(`${unsure}; ${reads}`, check) : fail(`gh label create ${name} failed: ${sent.error}`)
 }
 
-/**
- * Makes a write that a repeat would duplicate, once: it is never sent again. The body carries a hidden marker with a fresh id, and a
- * failed write is read back by that marker alone. A write found is done; a single write whose request never left, or that failed for
- * good, and reads back none is refused; anything else is uncertain.
- * @param port - The engine calls.
- * @param args - The gh arguments, without the body.
- * @param body - The body as composed.
- * @param isSingleWrite - Whether the gh command makes this write as its one request, as `issue comment` does and `issue create` does not.
- * @param list - Lists what the write may have made.
- * @param writeId - The id the marker carries.
- * @returns The URL gh printed or the readback found, or the failure, whether gh ran and whether the write may have landed.
- */
-async function writeOnce(port: EnginePort, args: string[], body: string, isSingleWrite: boolean, list: WrittenList, writeId: string = crypto.randomUUID()): Promise<OnceWrite> {
-  if (body.includes(writeMarkerStart)) return { isOk: false, error: `the body contains a write marker (\`${writeMarkerStart}\`); remove it`, isSent: false, isUncertain: false }
-  const marked = appendWriteMarker(body, writeId)
-  if (marked.length > bodyLimit) {
-    return { isOk: false, error: `the body is ${body.length} characters, ${marked.length} with its write marker, past GitHub's ${bodyLimit}-character limit`, isSent: false, isUncertain: false }
-  }
-  const sent = await runGh(port.processes, [...args, '--body', marked], 'once')
-  if (sent.isOk) return { isOk: true, url: sent.value.trim().split('\n').pop() ?? '' }
-  const landed = await findLanded(port.processes, writeId, list)
-  if (landed.kind === 'found') return { isOk: true, url: landed.url, error: sent.error }
-  // why: one gh command may send several requests, so only a single write that never left, or failed for good, is ruled out by none.
-  const isRuledOut = isSingleWrite && landed.kind === 'none' && (!sent.isOutcomeUnknown || sent.isNeverSent === true)
-  return { isOk: false, error: sent.error, isSent: true, isUncertain: !isRuledOut }
-}
-
-/**
- * Reads back a write whose outcome is unknown, after a short settle wait, by its marker alone: exactly one row carrying the write's id
- * is the write; none is none; more than one, or a readback that fails, is uncertain.
- * @param processes - The engine's process runner.
- * @param writeId - The write's id.
- * @param list - Lists what the write may have made.
- * @returns The landed write's URL, uncertain, or none.
- */
-async function findLanded(processes: ProcessPort, writeId: string, list: WrittenList): Promise<Landed> {
-  const written = await readBackFailedWrite(processes, list)
-  if (!written.isOk) return { kind: 'uncertain' }
-  const matches = written.value.filter(each => each.writeId === writeId)
-  if (matches.length === 1 && matches[0]) return { kind: 'found', url: matches[0].url }
-  return matches.length ? { kind: 'uncertain' } : { kind: 'none' }
-}
-
-/**
- * Lists an issue's comments as a readback identifies them.
- * @param processes - The engine's process runner.
- * @param issue - The issue number.
- * @returns The comments, or the read failure.
- */
-async function readCommentRows(processes: ProcessPort, issue: number): Promise<Result<WrittenRow[]>> {
-  const comments = await readMarkedComments(processes, issue)
-  return comments.isOk ? succeed(comments.value.map(comment => ({ url: comment.url, writeId: comment.writeId }))) : comments
-}
-
-/**
- * Reads the repository's issues page, where a user checks a write that may have landed.
- * @param processes - The engine's process runner.
- * @returns Its URL, or a pointer to it when the repository cannot be read.
- */
-async function readIssuesUrl(processes: ProcessPort): Promise<string> {
-  const repository = await readGraphql(processes, 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){url}}')
-  return repository.isOk && typeof repository.value.url === 'string' ? `${repository.value.url}/issues` : "the repository's issues"
-}

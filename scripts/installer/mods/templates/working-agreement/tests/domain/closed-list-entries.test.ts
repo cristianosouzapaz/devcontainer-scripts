@@ -1,14 +1,11 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { coordinator, noFlow } from '../support/builders'
-import { declareFlow } from '../support/helpers'
+import { noFlow } from '../support/builders'
+import { callModTool } from '../support/helpers'
 import { test } from '../support/kit'
-import { buildScope, createWorld, markSpawned, records, scopeFile } from '../support/world'
+import { createWorld, records } from '../support/world'
 import type { Graph, Options, World } from '../support/world'
-
-/** A session the closed list applies to. */
-type Role = 'plain' | 'unit'
 
 // why: the closed list's own refusal, so a refusal by another guard cannot satisfy a git row.
 const closedListRefusal = 'This command is refused before it runs (it runs'
@@ -75,22 +72,13 @@ const graph = (): Graph => ({
 })
 
 /**
- * Arranges a session of a role on `feat` with a clone at /tmp/clone: a plain one with no flow, or a delegated unit for issue 3 with the Fix flow declared.
- * @param $ - The engine.
+ * Arranges a session with no flow on `feat` with a clone at /tmp/clone.
  * @param on - The hook registrar.
- * @param role - The session's role.
- * @param options - Further world options.
+ * @param options - Further world options, which the world keeps reading.
  * @returns The world.
  */
-async function arrange($: Engine, on: Parameters<typeof createWorld>[0], role: Role, options: Options = {}): Promise<World> {
-  const world = createWorld(on, { branch: 'feat', graph: graph() },
-    Object.assign(options, { session: noFlow, repositories: { '/tmp/clone': { common: '/tmp/clone/.git', branch: 'main' } } }))
-  if (role !== 'unit') return world
-  markSpawned(world, [3])
-  world.files.set(scopeFile('coord'), buildScope('coord', [3]))
-  await declareFlow($, 'fix', [3])
-  return world
-}
+const arrange = (on: Parameters<typeof createWorld>[0], options: Options = {}): World => createWorld(on, { branch: 'feat', graph: graph() },
+  Object.assign(options, { session: noFlow, repositories: { '/tmp/clone': { common: '/tmp/clone/.git', branch: 'main' } } }))
 
 /**
  * Runs a Bash command and returns its deny.
@@ -100,63 +88,59 @@ async function arrange($: Engine, on: Parameters<typeof createWorld>[0], role: R
  */
 const bash = async ($: Engine, command: string): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command })).deny
 
-for (const role of ['plain', 'unit'] as const) {
-  // contract: gh is judged by an allowlist of forms: every form outside it, aliases, extensions and REST writes included, is refused in every session
-  test(`a ${role} session refuses every gh form outside the allowlist`, async ($, on) => {
-    await arrange($, on, role)
-    // why: in a plain session no other guard judges these forms, so the closed list's own refusal is asserted; a unit's PR rule may refuse first.
-    const deny = role === 'plain' ? expect.stringContaining(closedListRefusal) : expect.any(String)
-    for (const command of ghDenied) expect({ command, deny: await bash($, command) }).toEqual({ command, deny })
-  })
+// contract: gh is judged by an allowlist of forms: every form outside it, aliases, extensions and REST writes included, is refused by the closed list
+test('the closed list refuses every gh form outside the allowlist', async ($, on) => {
+  arrange(on)
+  for (const command of ghDenied) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: expect.stringContaining(closedListRefusal) })
+})
 
-  for (const third of [0, 1, 2] as const) {
-    // contract: every allowed gh form runs, the rerun exception and gh api's reads included
-    test(`a ${role} session runs every allowed gh form of share ${third}`, async ($, on) => {
-      await arrange($, on, role)
-      for (const command of ghAllowed.filter((_command, index) => index % 3 === third)) {
-        expect({ command, deny: await bash($, command) }).toEqual({ command, deny: undefined })
-      }
-    })
-  }
-
-  // contract: gh pr's writes and checkout run outside a delegated unit only
-  test(`a ${role} session ${role === 'unit' ? 'refuses' : 'runs'} gh pr's writes`, async ($, on) => {
-    await arrange($, on, role)
-    for (const command of prWrites) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: role === 'unit' ? expect.any(String) : undefined })
-  })
-
-  // contract: git config from the environment, alias case, fetch refspecs, the forms that discard work, push plumbing, checkout's path form and xargs' appended input are refused by the closed list
-  test(`a ${role} session's closed list refuses the git write entries and their evasion routes`, async ($, on) => {
-    await arrange($, on, role)
-    for (const command of gitDenied) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: expect.stringContaining(closedListRefusal) })
-  })
-
-  // contract: the git forms beside the new entries that only read, or that agents use routinely, run
-  test(`a ${role} session runs the git forms beside the new entries`, async ($, on) => {
-    await arrange($, on, role)
-    for (const command of gitAllowed) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: undefined })
-  })
-
-  // contract: herdr's leading options are skipped before pane run, so its command is judged, and leading options without pane run or workspace create after them are refused
-  test(`a ${role} session judges herdr pane run behind herdr's options`, async ($, on) => {
-    await arrange($, on, role)
-    for (const command of ['herdr --session s pane run P \'git push\'', 'herdr --json pane run P \'git push\'', 'herdr -s s pane run P \'git push\'', 'herdr --x y z w']) {
-      expect({ command, deny: await bash($, command) }).toEqual({ command, deny: expect.any(String) })
+for (const third of [0, 1, 2] as const) {
+  // contract: every allowed gh form runs, the rerun exception and gh api's reads included
+  test(`the core runs every allowed gh form of share ${third}`, async ($, on) => {
+    arrange(on)
+    for (const command of ghAllowed.filter((_command, index) => index % 3 === third)) {
+      expect({ command, deny: await bash($, command) }).toEqual({ command, deny: undefined })
     }
-  })
-
-  // contract: checkout's operand counts as a commit only when git resolves it; a read that fails refuses it
-  test(`a ${role} session refuses git checkout when git cannot resolve its operand`, async ($, on) => {
-    const options: Options = {}
-    await arrange($, on, role, options)
-    options.failRun = argv => argv.includes('rev-parse') && argv.includes('--verify') ? { exitCode: 128, stderr: 'fatal' } : undefined
-    expect(await bash($, 'git checkout feat')).toContain(closedListRefusal)
   })
 }
 
+// contract: gh pr's create, edit, comment, ready and checkout, which the closed list does not hold, run
+test('the core runs gh pr\'s writes and checkout', async ($, on) => {
+  arrange(on)
+  for (const command of prWrites) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: undefined })
+})
+
+// contract: git config from the environment, alias case, fetch refspecs, the forms that discard work, push plumbing, checkout's path form and xargs' appended input are refused by the closed list
+test('the closed list refuses the git write entries and their evasion routes', async ($, on) => {
+  arrange(on)
+  for (const command of gitDenied) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: expect.stringContaining(closedListRefusal) })
+})
+
+// contract: the git forms beside the new entries that only read, or that agents use routinely, run
+test('the core runs the git forms beside the new entries', async ($, on) => {
+  arrange(on)
+  for (const command of gitAllowed) expect({ command, deny: await bash($, command) }).toEqual({ command, deny: undefined })
+})
+
+// contract: herdr's leading options are skipped before pane run, so its command is judged, and leading options without pane run or workspace create after them are refused
+test('the closed list judges herdr pane run behind herdr\'s options', async ($, on) => {
+  arrange(on)
+  for (const command of ['herdr --session s pane run P \'git push\'', 'herdr --json pane run P \'git push\'', 'herdr -s s pane run P \'git push\'', 'herdr --x y z w']) {
+    expect({ command, deny: await bash($, command) }).toEqual({ command, deny: expect.any(String) })
+  }
+})
+
+// contract: checkout's operand counts as a commit only when git resolves it; a read that fails refuses it
+test('the closed list refuses git checkout when git cannot resolve its operand', async ($, on) => {
+  const options: Options = {}
+  arrange(on, options)
+  options.failRun = argv => argv.includes('rev-parse') && argv.includes('--verify') ? { exitCode: 128, stderr: 'fatal' } : undefined
+  expect(await bash($, 'git checkout feat')).toContain(closedListRefusal)
+})
+
 // contract: a remote-only branch's checkout is refused naming git switch
 test('git checkout of a branch only on the remote is refused naming git switch', async ($, on) => {
-  await arrange($, on, 'plain')
+  arrange(on)
   expect(await bash($, 'git checkout y')).toContain('`git switch y`')
 })
 
@@ -174,61 +158,11 @@ test('a cd in a nested context keeps the outer line in the records', async ($, o
   expect(await bash($, `(cd ${records}/locks) && rm /tmp/verify.lock`)).toBeUndefined()
 })
 
-/**
- * Arranges a unit whose tool calls fail the reads that name a text, a given number of times per call.
- * @param $ - The engine.
- * @param on - The hook registrar.
- * @returns The world, and the call that fails its reads.
- */
-async function arrangeFaults($: Engine, on: Parameters<typeof createWorld>[0]) {
-  const options: Options = {}
-  const world = await arrange($, on, 'unit', options)
-  const failures = { read: '', left: 0 }
-  /**
-   * Fails the next reads that name the given text.
-   * @param text - A process argument or a file path the read names.
-   * @returns Whether this read fails.
-   */
-  const fails = (text: string): boolean => {
-    if (failures.left === 0 || !text.includes(failures.read)) return false
-    failures.left -= 1
-    return true
-  }
-  options.failRun = argv => {
-    if (fails(argv.join(' '))) throw new Error(`${failures.read} failed`)
-    return undefined
-  }
-  options.failRead = path => fails(path)
-  const call = (name: string, input: Record<string, unknown>, read: string, left: number): Promise<{ deny?: string }> => {
-    Object.assign(failures, { read, left })
-    return $.tool.call({ tool: `mcp__working-agreement__${name}`, ...input } as never)
-  }
-  return { world, call }
-}
-
-// contract: with the git common directory failing, commit and issue_comment are refused: a unit's cancel gate, which reads that directory first, denies either as an unknown cancel state
-test('a failed common-directory read refuses commit and issue_comment', async ($, on) => {
-  const { call } = await arrangeFaults($, on)
-  for (const [name, input] of [['commit', { message: 'm' }], ['issue_comment', { number: 3, body: 'b' }]] as const) {
-    expect({ name, deny: (await call(name, input, '--git-common-dir', 1)).deny }).toEqual({ name, deny: expect.stringContaining('whether this unit owes a cancel is unknown') })
-  }
-})
-
-// why: the spawn record and the git common directory are the send tool's own reads, which it needs to address the coordinator, so either fault leaves the message undelivered without refusing the call; the coordinator pre-check reads the role from engine state, so no best-effort read takes the common-directory fault before them.
-for (const [read, isDelivered] of [['--git-common-dir', false], ['hash-object', true], [`${records}/u/`, true], [`${records}/spawn/3.json`, false]] as const) {
-  // contract: send is never refused by a fault in a read before or beneath its check, and delivers its message past the check's best-effort reads; its pass on doubt is the classification's, which no overrun reaches in the test world
-  test(`send is never refused when its read of ${read} fails`, async ($, on) => {
-    const { world, call } = await arrangeFaults($, on)
-    expect(await call('send', { kind: 'inform', body: 'b' }, read, 1)).not.toHaveProperty('deny')
-    const delivered = [...world.files.keys()].some(path => path.startsWith(`${records}/mail/coordinator-coord/new/`))
-    expect({ read, delivered }).toEqual({ read, delivered: isDelivered })
-  })
-}
-
-// contract: the coordinator's Bash is judged by the gh allowlist too
-test('a coordinator session refuses a gh form outside the allowlist', async ($, on) => {
-  createWorld(on, { branch: 'feat', graph: graph() }, { session: coordinator })
-  expect(await bash($, 'gh workflow run ci.yml')).toEqual(expect.any(String))
+// contract: a git common directory that cannot be read never holds back a core tool that needs no record: the boundary holds only a session proven outside every repository, so a declared unit's issue_comment still posts
+test('a failed common-directory read does not hold back the core\'s issue_comment', async ($, on) => {
+  createWorld(on, { branch: 'feat', graph: graph() }, { failing: 'git rev-parse --path-format=absolute --git-common-dir',
+    gh: args => args[0] === 'issue' && args[1] === 'comment' ? { stdout: 'https://github.com/o/r/issues/1#issuecomment-1\n' } : undefined })
+  expect(await callModTool($, 'issue_comment', { number: 1, body: 'b' })).toEqual({ text: expect.stringContaining('#issuecomment-1'), isError: false })
 })
 
 // contract: an alias read a signal ended leaves the aliases unreadable, never no aliases; git config's own exit 1 is no aliases
@@ -243,7 +177,7 @@ test('an alias read a signal ended makes the aliases unreadable, and its exit 1 
 // contract: an operand read a signal ended is a failed read, which refuses checkout, never an operand that names no commit
 test('git checkout whose operand read a signal ended is refused', async ($, on) => {
   const options: Options = {}
-  await arrange($, on, 'plain', options)
+  arrange(on, options)
   options.failRun = argv => argv.includes('rev-parse') && argv.includes('--verify') ? { signal: 'SIGKILL' } : undefined
   expect(await bash($, 'git checkout feat')).toContain(closedListRefusal)
 })

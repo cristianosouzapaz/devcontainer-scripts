@@ -241,3 +241,24 @@ export function hasExitedZero(run: Result<ProcessOutput>, fallback = 'exited non
   if (!run.isOk || run.value.exitCode === 0) return run
   return fail(run.value.stderr.trim().split('\n')[0] || fallback)
 }
+
+/**
+ * Appends text to a file through the process boundary, creating its directory on a first failure.
+ * @param processes - The engine's process runner.
+ * @param path - The file.
+ * @param text - Whole lines.
+ * @returns Once appended.
+ * @throws When the append fails again after the directory was created.
+ */
+export async function appendText(processes: ProcessPort, path: string, text: string): Promise<void> {
+  const write = async () => hasExitedZero(await runProcess(processes, ['tee', '-a', '--', path], undefined, {
+    stdin: text,
+    // why: tee echoes its stdin and only its exit code is read, so a cut echo still proves the append.
+    isCutAccepted: true,
+  }))
+  if ((await write()).isOk) return
+  // why: a log bucket does not exist before a clone's first line.
+  await runProcess(processes, ['mkdir', '-p', '--', path.slice(0, path.lastIndexOf('/'))])
+  const retried = await write()
+  if (!retried.isOk) throw new Error(retried.error)
+}

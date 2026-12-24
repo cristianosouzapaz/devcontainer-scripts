@@ -1,13 +1,9 @@
 import { expect } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
-
-import { arrangeIdle, idleReportsOf, longBoundMs, tickAfter } from '../support/idle'
-import { tickMs } from '../../hooks/core/timing'
 import { noFlow } from '../support/builders'
-import { callModTool, declareFlow, inside, readCurrentStep, readFlowStatus, readPromptContext, startSkill } from '../support/helpers'
+import { callModTool, declareFlow, readCurrentStep, readFlowStatus, readPromptContext, startSkill } from '../support/helpers'
 import { createIssueGithub } from '../support/issue-github'
 import { test } from '../support/kit'
-import { coordinatorHost, createWorld, markSpawned, scopeFile } from '../support/world'
+import { createWorld } from '../support/world'
 import type { Options } from '../support/world'
 
 const spec = {
@@ -24,13 +20,6 @@ const spec = {
 const onIssue = (labels: string[], skills: string[]): Options => ({
   session: { flow: 'small-feature', issues: [1], info: { 1: { title: 'feat', labels } } }, unit: { skills }, issueLabels: { 1: labels },
 })
-
-/**
- * Ends a turn as the engine's Stop hook sees it.
- * @param $ - The test's engine.
- * @returns What the Stop hook answered.
- */
-const stop = ($: Engine): Promise<{ block?: string }> => $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never) as Promise<{ block?: string }>
 
 // group: Grill and Spec
 // contract: a Small feature with no issue shows Spec as the current step once grilling has started, and names /to-spec as the user's step
@@ -81,23 +70,4 @@ test('an optional Tickets is set aside until to-tickets starts, then current and
   await startSkill($, 'to-tickets')
   expect(await readCurrentStep($)).toBe('Tickets')
   expect(await readFlowStatus($)).toContain('/to-tickets started')
-})
-
-// group: Delegated units at Spec
-// contract: a delegated Small feature unit at Spec after grilling gets no turn-end ask
-test('a delegated unit at Spec after grilling gets no turn-end ask', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { ...onIssue([], ['grilling']), herdrEnv: inside })
-  on('classic.Notification', () => ({}))
-  world.files.set(scopeFile('coord'), JSON.stringify({ v: 1, sessionId: 'coord', issues: [1], coversCreated: false, paneId: 'w22:p8', host: coordinatorHost }))
-  markSpawned(world, [1])
-  expect(await readCurrentStep($)).toBe('Spec')
-  await $.turn.start({ text: 'work', turnId: 't' })
-  expect((await stop($)).block).toBeUndefined()
-})
-
-// contract: a delegated Small feature unit at Spec after grilling gets no idle stall report
-test('a delegated unit at Spec after grilling gets no idle stall report', async (_$, on) => {
-  const { world } = await arrangeIdle(on, [{ issue: 1, branch: 'par', path: '/par', entry: { skills: ['grilling'] } }], { verifyFile: undefined, approvedConfig: undefined })
-  await Array.from({ length: Math.ceil(longBoundMs / tickMs) + 1 }).reduce<Promise<void>>(async (ticked) => { await ticked; await tickAfter(world, tickMs) }, Promise.resolve())
-  expect(idleReportsOf(world)).toEqual([])
 })

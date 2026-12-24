@@ -25,6 +25,12 @@ export interface HolderControls {
   isCloseIgnored: boolean
   /** A `--kill-group` holder whose SIGTERM cleanup has not finished: SIGTERM never ends it. */
   isGroupPending: boolean
+  /** A reap the holder cannot prove gone, as `<pgid> <reason>`: at the head of the queue it prints `group-unknown` and ends without the lock. */
+  groupUnknown: string | undefined
+  /** A cleanup that could not prove its group gone, as `<pgid> <reason>`: ended by SIGTERM, it prints `group-survived` before it exits. */
+  groupSurvived: string | undefined
+  /** Slots the holder refuses on its way, as `<pgid> <reason>` each: at the head of the queue it prints a `group-unknown` line per slot, then takes another. */
+  refusedSlots: string[]
 }
 
 /** A running fake holder: its pid, its lock, its controls, and what happened to its process and its stream. */
@@ -146,7 +152,7 @@ const budgetBeatMs = 5000
 
 /** The controls of a holder no test changed: it serves, answers and ends as the script does. */
 const healthy: HolderControls = { isTaking: true, isPerforming: true, answerAt: undefined, pidAt: undefined, isTermIgnored: false, isKillIgnored: false,
-  isCloseIgnored: false, isGroupPending: false }
+  isCloseIgnored: false, isGroupPending: false, groupUnknown: undefined, groupSurvived: undefined, refusedSlots: [] }
 
 /**
  * Tells whether an argv runs the mod's host-lock script.
@@ -233,10 +239,13 @@ export function createHostLocks(clock: MockClock, listDir: (dir: string) => stri
     const wait = readOption(argv, '--wait')
     const watch = readOption(argv, '--watch')
     const renames = argv.includes('--renames')
+    const slots = Number(readOption(argv, '--slots') ?? 1)
     const path = `${lock}.q/${String(++sequence.value).padStart(12, '0')}`
     const state: { shown: string; watched: string; pokedAt: number; spins: number; at: number; answer: { text: string; due: Promise<void> } | null } =
       { shown: '', watched: watch === undefined ? '' : listDir(watch), pokedAt: clock.now(), spins: 0, at: clock.now(), answer: null }
     const isStreamDone = (): boolean => life.result !== null || life.failure !== null
+    // why: only the head, the first ticket holding no slot, takes one, and only while fewer than its own count hold, as the script does.
+    const canTake = (): boolean => queue.find(each => !each.isLocked) === ticket && queue.filter(each => each.isLocked).length < slots
     // why: a wake that never waits would hang the test file with no message, so a loop spinning on a still clock fails it instead.
     const guard = (): void => {
       state.spins = state.at === clock.now() ? state.spins + 1 : 0
@@ -300,8 +309,22 @@ export function createHostLocks(clock: MockClock, listDir: (dir: string) => stri
         if (!ticket.isLocked) {
           const index = queue.indexOf(ticket)
           const position = `pos ${index + 1} ${queue.length}`
+          // why: judged on the queue its position line shows, as the script does.
+          const isHead = canTake()
           if (position !== state.shown) { state.shown = position; yield line(position) }
-          if (index === 0) { ticket.isLocked = true; yield line('locked'); continue }
+          if (isHead && controls.groupUnknown !== undefined) {
+            yield line(`group-unknown ${controls.groupUnknown}`)
+            holder.exit({ code: 0, signal: null })
+            break
+          }
+          if (isHead) {
+            for (const refused of controls.refusedSlots) yield line(`group-unknown ${refused}`)
+            ticket.isLocked = true
+            // why: with more than one slot, a slot taken makes the next waiter the head, which may take another.
+            wake()
+            yield line('locked')
+            continue
+          }
           if (clock.now() >= deadline) {
             yield line('timeout')
             // why: a kill-group holder whose cleanup has not finished never ends on its own, whatever it printed.
@@ -311,7 +334,7 @@ export function createHostLocks(clock: MockClock, listDir: (dir: string) => stri
           }
         }
         // why: a release or a watched write that landed while a yield above was pulled woke no sleeper, so the queue and the directory are read again before the sleep, never missed until a heartbeat.
-        if (!ticket.isLocked && `pos ${queue.indexOf(ticket) + 1} ${queue.length}` !== state.shown) continue
+        if (!ticket.isLocked && (`pos ${queue.indexOf(ticket) + 1} ${queue.length}` !== state.shown || canTake())) continue
         if (watch !== undefined && listDir(watch) !== state.watched) continue
         // why: the script's wait deadline bounds only the wait for the lock, so a holder past it sleeps on, as a held lock does.
         // why: a waiter that watches nothing still wakes on the test's clock, now and then, so a wait the clock carries past a hook's budget starts a piece within it.
@@ -320,6 +343,7 @@ export function createHostLocks(clock: MockClock, listDir: (dir: string) => stri
         // why: the kit charges a spawn hook per piece, anew at each pull, where a host process's wait costs no hook time at all; a blank line, which the mod reads past, starts the next piece.
         if (!isStreamDone()) yield line('')
       }
+      if (controls.groupSurvived !== undefined && ticket.isLocked && life.result?.signal === 'SIGTERM') yield line(`group-survived ${controls.groupSurvived}`)
       return finish()
     }
   }
@@ -406,11 +430,11 @@ export function createHostLocks(clock: MockClock, listDir: (dir: string) => stri
       const holder = streams.get(stream)
       return holder && !holder.isEnded() ? holder.exited.then(() => stream.return(value)) : stream.return(value)
     },
-    // why: the script names the holder by the mark on its ticket, never by arrival order, so the locked ticket is listed first wherever it stands.
+    // why: the script names each holder by the mark on its ticket, never by arrival order, so the locked tickets are listed first wherever they stand.
     list: argv => {
       const queue = queueOf(argv[3] ?? '')
-      const holder = queue.find(ticket => ticket.isLocked)
-      return [...holder ? [`held ${holder.id}`] : [], ...queue.filter(ticket => ticket !== holder).map(ticket => `wait ${ticket.id}`)].map(row => `${row}\n`).join('')
+      return [...queue.filter(ticket => ticket.isLocked).map(ticket => `held ${ticket.id}`), ...queue.filter(ticket => !ticket.isLocked).map(ticket => `wait ${ticket.id}`)]
+        .map(row => `${row}\n`).join('')
     },
   }
   return locks

@@ -1,21 +1,11 @@
 {
   "name": "working-agreement",
-  "version": "2.9.0",
+  "version": "3.0.0",
   "description": "Enforces and shows the AGENTS.md work flows",
   "author": {
     "name": "cristianosouzapaz"
   },
   "types": "./types/index.d.ts",
-  "experimental": {
-    "monitors": [
-      {
-        "name": "coordinator-mail",
-        "command": "perl \"${CLAUDE_PLUGIN_ROOT}\"/scripts/coordinator-monitor.pl",
-        "description": "working-agreement mail wake",
-        "when": "always"
-      }
-    ]
-  },
   "userConfig": {
     "handoffTokens": {
       "type": "number",
@@ -23,28 +13,16 @@
       "description": "Context size, in tokens, from which the Flow pane offers Continue in new session",
       "default": 150000
     },
-    "autoHandoff": {
-      "type": "boolean",
-      "title": "Hand delegated units off by themselves",
-      "description": "Whether a delegated unit whose session is long continues in a new session by itself at a safe turn end, with no one pressing Continue in new session",
-      "default": true
-    },
-    "spawnLimit": {
+    "verifySlots": {
       "type": "number",
-      "title": "Spawned unit limit",
-      "description": "How many units the coordinator's spawn tool may run at once",
-      "default": 4
-    },
-    "continueAtUsageLimit": {
-      "type": "boolean",
-      "title": "Continue units at a usage limit",
-      "description": "Whether spawned unit sessions wait for a usage limit to reset and continue on their own instead of stopping on its dialog",
-      "default": false
+      "title": "Verify slots",
+      "description": "How many runs, Verifies and merge gates this machine's Verify queue runs at once. One slot runs one full suite, which spreads itself over every core, and a merge gate shares the machine with the other slots: raise it only on a machine with memory to spare",
+      "default": 1
     },
     "allowRemoteCommands": {
       "type": "boolean",
       "title": "Allow /flow commands through Remote Control",
-      "description": "Whether the user's human-only /flow commands (delegate, approve, skip, follow-up...) are accepted when they arrive through Remote Control; only the local terminal may turn it on",
+      "description": "Whether the user's human-only /flow commands (approve, skip, follow-up...) are accepted when they arrive through Remote Control; only the local terminal may turn it on",
       "default": false
     }
   }

@@ -130,8 +130,8 @@ from the tracker.
 ancestor's unit branch, which is the integration branch unless an intermediate
 unit collects its children, in the one repository where integration happens, and
 is integrated back by a merge into that branch, with no push per unit. The branch is pushed at the milestone's Close out; an
-earlier push is allowed as a backup, never required. Known limit: one integration
-repository, no parallel work across machines.
+earlier push is allowed as a backup, never required. Known limit: one live machine
+at a time.
 
 **Git steps.** Creating the integration branch, integrating a unit and merging
 the default branch into it are prepared by the agent and run by the user, or by

@@ -1,7 +1,6 @@
 import type { Next, NextResult, PaneCloseInput, RenderElement, RenderPropsOf } from 'claude-code'
 
-import type { EnginePort } from '../core/engine-port'
-import type { PaneView } from '../core/engine-port'
+import type { CorePort, PaneView } from '../core/core-port'
 import { refreshView } from '../core/pane-view'
 import { readRunLog } from '../core/run-view'
 import { dismissViolations } from '../core/violation-store'
@@ -25,7 +24,7 @@ type PaneProps = Pick<RenderPropsOf['Pane'], 'bodyColumns' | 'scroll'>
  * @param closeOnEscape - Whether Escape requests a person close.
  * @returns Once the view and pane options are updated.
  */
-async function showPaneView(port: EnginePort, paneView: PaneView, closeOnEscape?: true): Promise<void> {
+async function showPaneView(port: CorePort, paneView: PaneView, closeOnEscape?: true): Promise<void> {
   await port.writePaneView(paneView)
   await port.openPane(closeOnEscape)
 }
@@ -39,7 +38,7 @@ async function showPaneView(port: EnginePort, paneView: PaneView, closeOnEscape?
  * @param signal - The render's dispatch signal, which aborts when a newer render supersedes it.
  * @returns The pane.
  */
-export async function handlePaneRender(port: EnginePort, elements: PaneElements, props: PaneProps, signal: AbortSignal): Promise<RenderElement> {
+export async function handlePaneRender(port: CorePort, elements: PaneElements, props: PaneProps, signal: AbortSignal): Promise<RenderElement> {
   try {
     return await drawPane(port, elements, props)
   } catch (error) {
@@ -57,7 +56,7 @@ export async function handlePaneRender(port: EnginePort, elements: PaneElements,
  * @param props - The pane's props: its body's width and height.
  * @returns The pane.
  */
-async function drawPane(port: EnginePort, elements: PaneElements, props: PaneProps): Promise<RenderElement> {
+async function drawPane(port: CorePort, elements: PaneElements, props: PaneProps): Promise<RenderElement> {
   const view = await port.readView()
   const paneView = await port.readPaneView()
   if (paneView === 'progress') return renderProgress(elements, await port.readProgress(), props.bodyColumns, props.scroll.bodyRows)
@@ -91,8 +90,12 @@ async function drawPane(port: EnginePort, elements: PaneElements, props: PanePro
       // why: a paint meanwhile may name another command, which was not the one copied, so only the same command is marked.
       await port.patchView(current => current.notes.find(note => note.kind === 'merge' || note.kind === 'merge-waiting')?.value === text ? { ...current, mergeCopy } : current)
     },
-    startNewSession: () => { if (!view?.footer?.isRunning) void startNewSession(createFeaturePort(port)) },
-    startHandoff: () => { if (!view?.footer?.isRunning) void startHandoff(createFeaturePort(port)) },
+    // why: the handoff judges a running or carried handoff itself, so its refusal reaches the person as a toast, never as a silent press.
+    startNewSession: () => { void startNewSession(createFeaturePort(port)).then(refusal => { if (refusal) port.toast(refusal) }) },
+    startHandoff: () => {
+      if (view?.footer?.isRunning) return port.logDebug('working-agreement: Continue in new session is ignored: a handoff is already running')
+      void startHandoff(createFeaturePort(port))
+    },
     openRunLog: () => { void showPaneView(port, 'run-log', true) },
     openProgress: () => { void openProgressView(port) },
   })
@@ -105,7 +108,7 @@ async function drawPane(port: EnginePort, elements: PaneElements, props: PanePro
  * @param next - The remaining close chain.
  * @returns Once the pane is restored or the close passes through.
  */
-export async function handlePaneClose(port: EnginePort, event: PaneCloseInput, next: Next<'ui.close'>): Promise<NextResult<'ui.close'>> {
+export async function handlePaneClose(port: CorePort, event: PaneCloseInput, next: Next<'ui.close'>): Promise<NextResult<'ui.close'>> {
   if (event.origin.kind === 'person' && await port.readPaneView() !== 'flow') {
     await showPaneView(port, 'flow')
     return { value: undefined }

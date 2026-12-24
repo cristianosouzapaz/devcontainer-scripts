@@ -1,9 +1,8 @@
 import { expect } from 'claude-code/testing'
 import { test } from '../../support/kit'
-import { mailNudge, mailBox, unitAt } from '../../support/mail'
 import { approvalCommand, buildVerifyRun, diagnosisComment, fixed, noFlow, verifyFile } from '../../support/builders'
-import { approveVerify, declareFlow, readCurrentStep, readFlowStatus, readFoundGit, readPromptContext } from '../../support/helpers'
-import { configBlob, createGate, createTestPort, createWorld, linearGraph, markSpawned, records, seedDelegation } from '../../support/world'
+import { approveVerify, declareFlow, peerPrompt, readCurrentStep, readFlowStatus, readFoundGit, readPromptContext } from '../../support/helpers'
+import { configBlob, createGate, createTestPort, createWorld, linearGraph, records, seedDelegation } from '../../support/world'
 import type { Checkout, Options } from '../../support/world'
 import { changed, config } from '../../support/verify-step'
 import type { VerifyRecord } from '../../../types'
@@ -175,46 +174,39 @@ test('a stop on a passing Verify the tree has moved past is blocked once, and th
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block).toBeUndefined()
   checkout.tree = 'two'
   expect(await readCurrentStep($)).toBe('Code')
+  await $.turn.start({ text: 'edit', turnId: 't' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block).toContain('Verify is stale: the tree changed after it')
   expect((await $.classic.Stop({ stop_hook_active: true, background_tasks: [] } as never)).block).toBeUndefined()
 })
 
-// contract: a nudge turn that found no mail asks for nothing, so its Stop is not held for a stale Verify
-test('an empty nudge turn\'s stop is not held for a stale Verify', async ($, on) => {
+// contract: a turn that called no tool, as one a peer's message woke for nothing, is not held at its Stop for a stale Verify, while the next turn, which calls a tool outside the mod's own, is
+test('a turn that called no tool is not held for a stale Verify, and the next turn\'s Stop, after a tool call, is', async ($, on) => {
   const checkout: Checkout = { ...changed }
   const world = createWorld(on, checkout, { verifyFile })
   approveVerify(world)
   await $.tool.call({ tool: 'mcp__working-agreement__verify' })
   checkout.tree = 'two'
-  await $.classic.UserPromptSubmit({ prompt: mailNudge, permission_mode: 'default' } as never)
+  await $.classic.UserPromptSubmit({ prompt: peerPrompt('mail 0e1.1 for 1'), permission_mode: 'default' } as never)
   await $.turn.start({ text: 'nudge', turnId: 't' })
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block).toBeUndefined()
+  await $.classic.UserPromptSubmit({ prompt: 'go on', permission_mode: 'default' } as never)
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' } as never)
+  expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block).toContain('Verify is stale: the tree changed after it')
 })
 
-// contract: an empty nudge turn whose Stop delivers mail is work again, so that Stop is held for a stale Verify too
-test('an empty nudge turn whose Stop delivers mail is held for a stale Verify', async ($, on) => {
-  const checkout: Checkout = { ...changed }
-  const world = createWorld(on, checkout, { verifyFile })
-  markSpawned(world, [1])
-  approveVerify(world)
-  await $.tool.call({ tool: 'mcp__working-agreement__verify' })
-  checkout.tree = 'two'
-  await $.classic.UserPromptSubmit({ prompt: mailNudge, permission_mode: 'default' } as never)
-  await $.turn.start({ text: 'nudge', turnId: 't' })
-  world.files.set(`${mailBox(1)}/new/late.1.json`, JSON.stringify({ v: 2, id: 'late', kind: 'inform', from: 'coordinator-coord', to: unitAt(1), issue: 1, in_reply_to: '',
-    seq: 1, created_at: '2026-11-09T00:00:00.000Z', expects: '', attempt: 1, body: 'Late news.', refs: [], author: 'agent', options: [] }))
-  const block = (await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block ?? ''
-  expect(block).toContain('Late news.')
-  expect(block).toContain('Verify is stale: the tree changed after it')
-})
-
+// contract: the Stop of a turn that called a tool is not held while the unit has no passing Verify that could be stale
 test('a stop with no passing Verify is never blocked', async ($, on) => {
   createWorld(on, { ...changed }, { verifyFile })
+  await $.turn.start({ text: 'edit', turnId: 't' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' } as never)
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] } as never)).block).toBeUndefined()
 })
 
 for (const isDelegated of [true, false]) {
-  test(`a commit made outside the tools after Verify ${isDelegated ? 'moves a delegated Fix flow past Code and Verify to its PR step' : 'reopens Code in an ordinary unit'}`, async ($, on) => {
+  // contract: a commit made outside the tools moves the tree past the unit's passing Verify, so Code is current again; the core reads no delegation, so a unit a running coordinator's scope covers reads the same
+  test(`a commit made outside the tools after Verify reopens Code in ${isDelegated ? 'a delegated' : 'an ordinary'} unit`, async ($, on) => {
     const graph = linearGraph({ feat: 1 }, verifyFile, 1)
     const outside = { ...graph, commits: { ...graph.commits, c2: { parents: ['c1'], files: { ...graph.commits.c1!.files, 'src/a.ts': 'two' } } } }
     const git: Checkout = { branch: 'feat', graph }
@@ -224,17 +216,7 @@ for (const isDelegated of [true, false]) {
     approveVerify(world)
     expect((await $.tool.call({ tool: 'mcp__working-agreement__verify' })).result).toContain('Verify passed')
     git.graph = { ...outside, refs: { ...outside.refs, feat: 'c2' } }
-    const status = await readFlowStatus($)
-    if (!isDelegated) {
-      // why: outside delegation every commit is the user's, so one after Verify is the normal path back to Verify.
-      expect(status).toContain('▸ Code · changed after Verify')
-      expect(status).not.toContain('committed outside Verify')
-      return
-    }
-    expect(status).toContain('✓ Code')
-    expect(status).toContain('↷ Verify · committed outside Verify')
-    expect(status).toContain('✓ Commit')
-    expect(await readCurrentStep($)).toBe('PR')
+    expect(await readFlowStatus($)).toContain('▸ Code · changed after Verify')
   })
 }
 
@@ -246,6 +228,9 @@ test('an unreadable queue turn during a running Verify keeps Verify current and 
   const world = createWorld(on, { ...changed }, { verifyFile, approvedConfig: verifyFile, unit: { verifyRuns: [buildVerifyRun({ tree: 'zero' })] },
     spawnGate: gate.promise,
     beforeRun: argv => { if (state.isFailing && argv[1]?.endsWith('/host-lock.pl') && argv[2] === 'list') throw new Error('EIO: list failed') } })
+  // why: only a turn that called a tool outside the mod's own is judged for a stale Verify at its Stop.
+  await $.turn.start({ text: 'verify', turnId: 't' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' } as never)
   const run = $.tool.call({ tool: 'mcp__working-agreement__verify' })
   await world.clock.settle()
   state.isFailing = true

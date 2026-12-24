@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+
+# The attach-hook runner: /etc/ssh/sshrc runs it for every SSH session and VS Code's
+# postAttachCommand on every attach. Runs each executable in the hook dir (its argument, else the
+# attach.d beside this script tree) in name order, with stdin closed and stdout sent to stderr, and
+# ignores a hook's failure, so no hook can corrupt or block an attach. Always exits 0.
+
+# main [hook_dir]: runs every executable hook of the dir
+main() {
+	# why: readlink -f, so a link to this file still finds the script tree
+	local tree hook_dir hook
+	tree=$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+	hook_dir="${1:-${tree}/attach.d}"
+	for hook in "$hook_dir"/*; do
+		[[ -f "$hook" && -x "$hook" ]] || continue
+		"$hook" </dev/null 1>&2 || :
+	done
+}
+
+main "$@"
+exit 0

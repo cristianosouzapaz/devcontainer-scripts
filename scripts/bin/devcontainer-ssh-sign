@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+# git's gpg.ssh.program, written by the ssh-signing module. `ssh-keygen -Y sign` signs through
+# the SSH agent, so before it this checks that an agent is reachable and holds a key, and fails
+# with what to do instead of ssh-keygen's bare error; every other call (verification) goes to
+# ssh-keygen unchanged. An SSH_AUTH_SOCK whose agent does not answer, as a long-lived herdr
+# pane keeps after a reconnect, falls back once to the stable socket the attach hook links.
+
+# ----- SHARED UTILITIES LOADING -----------------------------------------------
+
+# why: readlink -f, so a link to this file still finds the script tree
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+source "$(cd -- "$(dirname -- "$SCRIPT_PATH")/../setup/lib" && pwd)/loader.sh"
+
+# ----- FUNCTIONS --------------------------------------------------------------
+
+# main <ssh-keygen args...>: gates `-Y sign` on a usable agent, then runs ssh-keygen
+main() {
+	local status=0
+	local stable="${_DEVKIT_RUN_DIR}/ssh-agent.sock"
+	if [[ "${1:-} ${2:-}" == '-Y sign' ]]; then
+		ssh-add -l >/dev/null 2>&1 || status=$?
+		# why: exit 2 is an unreachable agent: a socket with no listener is as stale as a missing one
+		if [[ "$status" -eq 2 && "${SSH_AUTH_SOCK:-}" != "$stable" ]]; then
+			export SSH_AUTH_SOCK="$stable"
+			status=0
+			ssh-add -l >/dev/null 2>&1 || status=$?
+		fi
+		case "$status" in
+		0) ;;
+		1)
+			log_error "Your SSH agent holds no key: add the signing key to your agent on the host (ssh-add) and retry"
+			exit 1
+			;;
+		*)
+			log_error "Commit signing needs your SSH agent: connect with agent forwarding (the kit's SSH entry sets ForwardAgent yes; ssh -A otherwise) and retry"
+			exit 1
+			;;
+		esac
+	fi
+	exec ssh-keygen "$@"
+}
+
+# ----- ENTRY POINT ------------------------------------------------------------
+
+main "$@"

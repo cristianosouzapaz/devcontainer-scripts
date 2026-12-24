@@ -126,7 +126,7 @@ stage_git_credentials() {
 
 			token=$(resolve_token_for_host "$host")
 			if [[ -z "$token" ]]; then
-				log_item_info "No token for ${host}: credentials not written"
+				log_item_warning "No token for ${host}: git push and private fetches will fail without an editor; set its token in .env or run gh auth login && gh auth setup-git"
 				continue
 			fi
 			if [[ -z "$staged_file" ]]; then

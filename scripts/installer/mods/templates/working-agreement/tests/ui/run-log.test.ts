@@ -4,6 +4,7 @@ import type { Next, On, PaneCloseInput } from 'claude-code'
 import type { Mounted } from 'claude-code/testing'
 import type { FlowView, RunCommandView, RunView, VerifyRecord } from '../../types'
 import type { EnginePort } from '../../hooks/core/engine-port'
+import type { CorePort } from '../../hooks/core/core-port'
 import { readUnit } from '../../hooks/core/branch-units'
 import { readSession } from '../../hooks/core/session-records'
 import { readRunLog, withRunView } from '../../hooks/core/run-view'
@@ -16,7 +17,7 @@ import { checkTheme, expectText, mountPane, readFlowStatus, readKeyLabels, readP
 import type { DrawnNode } from '../support/helpers'
 import { keyWidth } from '../../hooks/ui/theme'
 import { outputCapUnits } from '../../hooks/lib/process'
-import { buildScope, configBlob, createGate, createTestPort, createWorld, markSpawned, records, scopeFile } from '../support/world'
+import { configBlob, createGate, createTestPort, createWorld, records } from '../support/world'
 import type { Options, World } from '../support/world'
 
 interface RenderTable { elements?: PaneElements }
@@ -240,6 +241,7 @@ test('completed commands stay above the running command, and each log block keep
   await flow.unmount()
 })
 
+// contract: a Verify past its deadline clears the live section and leaves Verify current with its short not-verified fact, never an error, while Run log keeps the command's timeout
 test('timeout clears the live section and leaves the short Verify fact', async ($, on) => {
   const file = JSON.stringify({ always: [['./silent']], timeoutMinutes: 0.01 })
   const { clock } = createWorld(on, { branch: 'feat', isDirty: true, tree: 'changed' }, { approvedConfig: file, verifyFile: file, spawnGate: new Promise(() => {}) })
@@ -252,9 +254,9 @@ test('timeout clears the live section and leaves the short Verify fact', async (
   await clock.advance(600)
   await pending
   const ended = textOf(await flow.drawn())
-  expect(ended).toContain('✗ Verify · timed out after 0.01 min')
+  expect(ended).toContain('▸ Verify · not verified, timed out after 0.01 min')
   expect(ended).not.toContain('./silent')
-  await expectText(flow, 'timed out after 0.01 min', { color: 'error', wrap: 'truncate-end' })
+  expect(ended).not.toContain('✗ Verify')
   await flow.press({ key: 'l' })
   const log = flow
   await expectText(log, 'timed out', { color: 'error' })
@@ -348,9 +350,6 @@ test('a run outside Diagnose shows its outcome as not recorded in a neutral tone
   }
   const world = createWorld(on, { branch: 'feat', isDirty: true, tree: 'feat-tree' }, options)
   const { clock } = world
-  // why: outside Diagnose only a delegated unit's run is queued; anywhere else run is unavailable.
-  markSpawned(world, [1])
-  world.files.set(scopeFile('coord'), buildScope('coord', [1]))
   for (const [code, outcome] of [[1, 'fail'], [0, 'pass']] as const) {
     options.spawnCode = code
     expect((await $.tool.call({ tool: 'mcp__working-agreement__run', argv: ['./check'] })).result).toContain('no Diagnose evidence recorded')
@@ -466,10 +465,11 @@ test('resize stacks whole footer buttons above the primary, while identifiers yi
   const { clock } = createWorld(on, { branch: 'very-long-branch-name-with-a-distinct-end', isDirty: true }, options)
   const pending = $.tool.call({ tool: 'mcp__working-agreement__run', argv })
   await clock.settle()
-  const pane = await mountPane($, { columns: 48 })
+  // why: `[ Progress ]`, `[ Run log ]` and `[ Continue in new session ]` take 54 columns with their gaps, the body's width less its padding.
+  const pane = await mountPane($, { columns: 58 })
   const wideBoxes = await pane.findAll({ type: 'Box' })
   expect(wideBoxes.some(box => box.props['flexDirection'] === 'row' && box.props['justifyContent'] === 'flex-end' && box.props['gap'] === 2)).toBe(true)
-  await pane.redraw({ title: 'Flow', isFocused: true, bodyColumns: 43, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} })
+  await pane.redraw({ title: 'Flow', isFocused: true, bodyColumns: 57, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} })
   const buttons = await pane.findAll({ type: 'Button' })
   expect(buttons.slice(-2).map(button => button.props['label'])).toEqual(['Run log', 'Continue in new session'])
   const boxes = await pane.findAll({ type: 'Box' })
@@ -482,7 +482,7 @@ test('resize stacks whole footer buttons above the primary, while identifiers yi
   expect(textOf(await pane.drawn())).not.toContain('Unit finished.')
   expect((await pane.find({ key: 'l' }))?.props['hotkey']).toBe('l')
   expect((await pane.find({ key: 'c' }))?.props['hotkey']).toBe('c')
-  await pane.redraw({ title: 'Flow', isFocused: true, bodyColumns: 44, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} })
+  await pane.redraw({ title: 'Flow', isFocused: true, bodyColumns: 58, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} })
   expect((await pane.findAll({ type: 'Box' })).some(box => box.props['flexDirection'] === 'row' && box.props['justifyContent'] === 'flex-end' && box.props['gap'] === 2)).toBe(true)
   gate.open()
   await clock.settle()
@@ -781,7 +781,7 @@ test('a Run log render the host abandons ends quietly, while an unabandoned fail
   const world = createWorld(on, { branch: 'feat', isDirty: true, tree: 'changed' }, { session: { flow: 'fix' } })
   const base = createTestPort(world)
   // why: the host cuts every `$` call of an abandoned render, its processes and its state reads alike.
-  const port: EnginePort = { ...base, processes: { ...base.processes, run: () => Promise.reject(new Error('$.process.run(git) aborted')) },
+  const port: CorePort = { ...base, processes: { ...base.processes, run: () => Promise.reject(new Error('$.process.run(git) aborted')) },
     readSessionState: () => Promise.reject(new Error('$.state.get aborted')) }
   world.paneViews.push('run-log')
   const table: RenderTable = {}

@@ -1,14 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
-# Opens files in the connected editor from any terminal, including a long-lived session whose
-# inherited editor socket is dead: the live connection is resolved at every call (see
-# setup/lib/editor.sh), and every argument but its own options goes to the editor CLI unchanged,
-# so it takes what `code` takes.
-#   devcontainer-editor [--editor <id>] [--wait] <file>...
+# Opens files in the connected editor's current window from any terminal, including a long-lived
+# session whose inherited editor socket is dead: the live connection is resolved at every call (see
+# setup/lib/editor.sh). It is the code command in the container, so it never opens or replaces a
+# window: a new client window reruns the Dev Containers resolver against the running container.
+# Every argument is checked against an exact allowlist before any connection is looked up, and an
+# open gets -r unless it has it. A query passes through unchanged.
+#   devcontainer-editor [--editor <id>] [-r] [-w] [-g] [-d] [-m] [--] <file>...
+#   devcontainer-editor [--editor <id>] -v|-h|--list-extensions [--show-versions] [--category <c>]
+#     |--install-extension <id|vsix> [--force]|--uninstall-extension <id>|--update-extensions
+#     |--locate-shell-integration-path <shell>
 #   devcontainer-editor [--editor <id>] --status
-# --editor, or DEVCONTAINER_EDITOR, restricts the choice to one editor. Exit codes follow
-# xdg-open: 1 for a usage error, 3 when no live editor is found, 4 when it rejects the call.
+# A file is an existing regular file, or an absent path in a searchable directory; a directory, a
+# *.code-workspace file, a dangling symlink, a FIFO, a socket or a device is refused. A value
+# option takes a non-empty value, next or after =, and a separate value does not start with -, so
+# --editor '' and --editor= are refused. --editor, or DEVCONTAINER_EDITOR, restricts the choice to one editor.
+# Exit codes follow xdg-open: 1 for a refused or malformed call, 3 when no live editor is found,
+# 4 when the editor CLI exits non-zero (for an open, VS Code's CLI does that only when it cannot
+# reach the editor's server).
 
 # ----- SHARED UTILITIES LOADING -----------------------------------------------
 
@@ -42,30 +52,100 @@ print_status() {
 	fi
 }
 
-# main [--editor <id>] [--status] <arg...>: opens the arguments in the editor, or prints the status
+# refuse <arg>: logs that the argument is not allowed, naming it and the allowed options, and exits 1
+refuse() {
+	log_error "Refused '$1': code only opens files in this window. Allowed: files, -r/--reuse-window, -w/--wait, -g/--goto, -d/--diff, -m/--merge, - (piped stdin), -- <file>...; the queries -v/--version, -h/--help, --locate-shell-integration-path <shell>, --list-extensions, --install-extension <id|vsix>, --uninstall-extension <id>, --update-extensions, with --show-versions, --category <c> or --force beside one; --editor <id>, --status"
+	exit 1
+}
+
+# is_file_target <path>: succeeds when the path is an existing regular file, or an absent path whose nearest existing ancestor is a searchable directory, and names no workspace
+# Notes: anything else (a directory, a dangling or looping symlink, a FIFO, a socket, a device) would
+#   reach the CLI as a folder or be dropped, and either opens a new window.
+is_file_target() {
+	local path="$1" dir
+	[[ -n "$path" && "$path" != */ && "${path,,}" != *.code-workspace ]] || return 1
+	if [[ -e "$path" || -L "$path" ]]; then
+		[[ -f "$path" ]] || return 1
+		dir=$(readlink -f -- "$path") || return 1
+		[[ "${dir,,}" != *.code-workspace ]]
+		return
+	fi
+	dir="$path"
+	while [[ ! -e "$dir" && ! -L "$dir" ]]; do
+		if [[ "$dir" == */* ]]; then
+			dir="${dir%/*}"
+			dir="${dir:-/}"
+		else
+			dir=.
+		fi
+	done
+	[[ -d "$dir" && -x "$dir" ]]
+}
+
+# main [--editor <id>] [--status] <arg...>: opens files in the editor's current window, passes a CLI query through, or prints the status
+# Notes: every argument is judged before any connection is looked up; anything that could open or
+#   replace a window is refused with exit 1.
 main() {
-	local editor="${DEVCONTAINER_EDITOR:-}" status=false
-	local -a args=()
+	local editor="${DEVCONTAINER_EDITOR:-}" status=false query=false reuse=false goto=false modifier='' path
+	local -a args=() paths=()
+	local -i targets=0
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
-			--editor)
-				if [[ $# -lt 2 ]]; then
-					log_error "--editor needs an editor id"
-					exit 1
-				fi
-				editor="$2"
+			--editor|--install-extension|--uninstall-extension|--category|--locate-shell-integration-path)
+				[[ $# -ge 2 && -n "$2" && "$2" != -* ]] || refuse "$1"
+				case "$1" in
+					--editor) editor="$2" ;;
+					--category) modifier="$1"; args+=("$1" "$2") ;;
+					*) query=true; args+=("$1" "$2") ;;
+				esac
 				shift 2
+				continue
 				;;
-			--editor=*) editor="${1#*=}"; shift ;;
-			--status) status=true; shift ;;
-			--) args+=("$@"); break ;;
-			*) args+=("$1"); shift ;;
+			--editor=*|--install-extension=*|--uninstall-extension=*|--category=*|--locate-shell-integration-path=*)
+				[[ -n "${1#*=}" ]] || refuse "${1%%=*}"
+				case "$1" in
+					--editor=*) editor="${1#*=}" ;;
+					--category=*) modifier="${1%%=*}"; args+=("$1") ;;
+					*) query=true; args+=("$1") ;;
+				esac
+				;;
+			--status) status=true ;;
+			-r|--reuse-window) reuse=true; args+=("$1") ;;
+			-g|--goto) goto=true; args+=("$1") ;;
+			-w|--wait|-d|--diff|-m|--merge) args+=("$1") ;;
+			-v|--version|-h|--help|--list-extensions|--update-extensions) query=true; args+=("$1") ;;
+			--show-versions|--force) modifier="$1"; args+=("$1") ;;
+			--) shift; paths+=("$@"); args+=(-- "$@"); break ;;
+			-) paths+=("$1"); args+=("$1") ;;
+			-*) refuse "$1" ;;
+			*) paths+=("$1"); args+=("$1") ;;
 		esac
+		shift
 	done
 	if [[ "$status" == true ]]; then
 		print_status "$editor" || exit
 		return 0
 	fi
+	if [[ "$query" == true ]]; then
+		[[ ${#paths[@]} -eq 0 ]] || refuse "${paths[0]}"
+		editor_run "$editor" '' "${args[@]}" || exit
+		return 0
+	fi
+	[[ -z "$modifier" ]] || refuse "$modifier"
+	for path in "${paths[@]}"; do
+		if [[ "$path" == - ]]; then
+			# why: the CLI reads - from stdin only when stdin is not a terminal; otherwise it names nothing
+			[[ -t 0 ]] || targets+=1
+			continue
+		fi
+		is_file_target "$path" || refuse "$path"
+		if [[ "$goto" == true ]] && [[ "$path" =~ ^(.*[^0-9:]):[0-9]+(:[0-9]+)?$ ]]; then
+			is_file_target "${BASH_REMATCH[1]}" || refuse "$path"
+		fi
+		targets+=1
+	done
+	[[ $targets -gt 0 ]] || refuse 'no file to open'
+	[[ "$reuse" == true ]] || args=(-r "${args[@]}")
 	editor_run "$editor" '' "${args[@]}" || exit
 }
 

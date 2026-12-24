@@ -1,7 +1,7 @@
 import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { coordinator } from '../support/builders'
+import { noFlow } from '../support/builders'
 import { callModTool, readFlowStatus, runFlowCommand } from '../support/helpers'
 import { createIssueGithub, defaultIssueLabels, ticket, triageLabels, values } from '../support/issue-github'
 import type { IssueGithub } from '../support/issue-github'
@@ -194,10 +194,13 @@ test('issue_close reports an issue that never had an assignee as closed', async 
   expect(outcome.text).toContain('Posted https://github.com/o/r/issues/7#issuecomment-1; #7 reads closed as not planned')
 })
 
-test('a coordinator comments through issue_comment',async ($, on) => {
+// contract: issue_comment needs no declared flow: a session with none posts its comment
+test('a session with no flow comments through issue_comment', async ($, on) => {
   const github = createIssueGithub()
-  createWorld(on, { branch: 'feat' }, { gh: github.gh, session: coordinator })
-  expect((await callModTool($, 'issue_comment', { number: 7, body: 'Decision.' })).isError).toBe(false)
+  createWorld(on, { branch: 'feat' }, { gh: github.gh, session: noFlow })
+  const outcome = await callModTool($, 'issue_comment', { number: 7, body: 'Decision.' })
+  expect(outcome.isError).toBe(false)
+  expect(outcome.text).toContain('#issuecomment-1')
 })
 
 for (const command of [
@@ -227,6 +230,7 @@ for (const command of ['gh issue view 3 --comments','gh api repos/{owner}/{repo}
   })
 }
 
+// contract: /flow setup-labels run by a plugin is refused and creates nothing; run by the user it creates or updates exactly the configured labels, and a second run repeats the same calls and the same answer
 test('/flow setup-labels is the user\'s and creates every configured label idempotently', async ($, on) => {
   const github = createIssueGithub()
   createIssueWorld(on, github, { issues: { ...typed, labels: { 'type::feat': { color: '2da160', description: 'New feature' } } } })
@@ -235,7 +239,7 @@ test('/flow setup-labels is the user\'s and creates every configured label idemp
   const first = (await runFlowCommand($, 'setup-labels')).text
   const created = github.calls.filter(args => args[0] === 'label')
   expect(created.every(args => args.includes('--force'))).toBe(true)
-  expect(new Set(created.map(args => args[2]))).toEqual(new Set([...triage, 'delegated-review', 'type::feat', 'type::fix', 'priority::high', 'priority::low']))
+  expect(new Set(created.map(args => args[2]))).toEqual(new Set([...triage, 'type::feat', 'type::fix', 'priority::high', 'priority::low']))
   expect(values(created.find(args => args[2] === 'type::feat') ?? [], '--color')).toEqual(['2da160'])
   expect((await runFlowCommand($, 'setup-labels')).text).toBe(first)
   expect(github.calls.filter(args => args[0] === 'label')).toEqual([...created, ...created])
@@ -372,4 +376,14 @@ test('issue_edit whose assignee landed in another case before gh failed names it
   } })
   const outcome = await callModTool($, 'issue_edit', { number: 7, assignees: ['Alice'] })
   expect(outcome.text).toContain('issue_edit stopped: #7: assignee Alice applied')
+})
+
+test('issue_create with a blocker named twice sends it once and succeeds', async ($, on) => {
+  const github = createIssueGithub()
+  createIssueWorld(on, github)
+  const outcome = await callModTool($, 'issue_create', { ...ticket, blockedBy: [445, 445] })
+  expect(outcome.isError).toBe(false)
+  const created = github.calls.find(args => args[1] === 'create') ?? []
+  expect(values(created, '--blocked-by')).toEqual(['445'])
+  expect(github.issues.get(101)?.blockedBy).toEqual([445])
 })

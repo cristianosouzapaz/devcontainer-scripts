@@ -1,8 +1,6 @@
 import { expect } from 'claude-code/testing'
 
 import { coordinator } from '../support/builders'
-import { mergeA } from '../support/child-merge'
-import { mergeThroughGate } from '../support/gates'
 import { answerHierarchy } from '../support/hierarchy'
 import { test } from '../support/kit'
 import { buildChildEntry, gatedCheckout, gateOptions, seedChildren, seedDelegatedChild, seedUnit, tipA, withCommit, withoutBranch } from '../support/parallel-worktrees'
@@ -10,6 +8,7 @@ import { progressCases } from '../support/progress-fixtures'
 import type { ProgressCase } from '../support/progress-fixtures'
 import { createProgressWorld, observeIn, projectModel } from '../support/progress-world'
 import { createWorld, markSpawned } from '../support/world'
+import type { Graph } from '../support/world'
 
 /** The trunk of the recorded-tie case. */
 const trunk = 'chore/1-integrate'
@@ -43,6 +42,14 @@ const recordedTies: ProgressCase = {
   },
 }
 
+/**
+ * Moves `par` onto `ma`, the merge of child `a` into it, under the given subject.
+ * @param subject - The merge commit's subject, which names the child's branch only when git wrote it.
+ * @returns The history change.
+ */
+const landChild = (subject: string) => (git: Graph): Graph =>
+  ({ ...git, commits: { ...git.commits, ma: { ...git.commits.ma!, subject } }, refs: { ...git.refs, par: 'ma' } })
+
 for (const progressCase of progressCases) {
   // contract: the observed model of each shared case equals its hand-written expected model: its roadmap, trunk, counts, and every row's place and state
   test(`the observed model of ${progressCase.name} is the expected one`, async (_$, on) => {
@@ -65,17 +72,13 @@ test('a group unit merge covers each issue and a recorded tie outranks a name-on
 })
 
 // contract: the mod's child-unit record decides trunk integration before E1: a record S4 judges integrated reads merged with no E1, and a record S4 judges not integrated never reads merged, the node taking its unit's row
-test('a child-unit record decides integration before E1', async ($, on) => {
-  const live = gatedCheckout()
+test('a child-unit record decides integration before E1', async (_$, on) => {
+  const live = gatedCheckout(landChild('squash-like custom subject'))
   const world = createWorld(on, live, { session: coordinator, ...gateOptions, gh: answerHierarchy({ 1: { labels: ['roadmap'], milestone: '4.4.3' }, 2: { parent: 1 } }) })
   await seedDelegatedChild(world)
-  expect((await mergeThroughGate($, world, { child: 'a', tip: tipA })).text).toContain(`Merged a into par (merge ${mergeA})`)
-  const merge = live.graph!.commits[mergeA]!
-  live.graph = { ...live.graph!, commits: { ...live.graph!.commits, [mergeA]: { ...merge, subject: 'squash-like custom subject' } } }
-  // why: the merge's own ticks published a model at this instant, and a tie keeps the file.
-  await world.clock.advance(1000)
   expect(projectModel((await observeIn(world))!).rows.find(row => row.number === 2)).toMatchObject({ section: 'trunk', state: 'merged' })
-  live.graph = withCommit({ ...live.graph!, commits: { ...live.graph!.commits, [mergeA]: merge } }, 'a3', [tipA], 'a')
+  live.graph = withCommit(landChild("Merge branch 'a' into par")(live.graph!), 'a3', [tipA], 'a')
+  // why: a model published at the same instant as the last one is a tie, which keeps the last one's file.
   await world.clock.advance(1000)
   expect(projectModel((await observeIn(world))!).rows.find(row => row.number === 2)).toMatchObject({ section: 'branch', state: 'working' })
 })

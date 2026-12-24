@@ -100,15 +100,27 @@ export interface HandoffRunning {
 }
 /** Names the API error that ended a /handoff turn: the handoff's key, its /handoff prompt's id when recorded, and the error's kind once known. */
 export interface HandoffApiError { key: string; promptId?: string; kind?: string }
-/** Marks a handoff that stopped before /clear, and says why, whether it was a retry and the API error that ended its turn, if one did. */
+/**
+ * Marks a handoff that stopped before /clear, and says why, whether it was a retry and the API error that ended its turn, if one did, with
+ * whether the mod had started that one by itself; its
+ * key is absent on a record written before failures carried one.
+ */
 export interface HandoffFailed {
   state: 'failed'
+  key?: string
   reason: string
   isRetry?: true
+  isAutomatic?: true
   apiError?: HandoffApiError
 }
 /** Names where the session's handoff stands. */
 export type HandoffState = HandoffRunning | HandoffFailed
+/**
+ * A handoff this session claimed and handed to /clear: its key, its document, whether the mod started it, the engine process that
+ * claimed it, absent where that process's identity could not be read, and the top level of the worktree it was claimed in, absent outside
+ * a repository. Only this session writes it; the record that takes the handoff over marks it carried instead.
+ */
+export interface HandoffClaim { key: string; document: string; isAutomatic: boolean; host?: ProcessHost; root?: string }
 /**
  * Marks a cleared session whose carry-over has not finished yet, by the handoff's key and document: the token the carrying load checks
  * after /clear, and `isSubmitted` once its continuation was submitted, which a load taking over settles instead of failing.
@@ -170,14 +182,14 @@ export interface SessionRecord {
   handoff?: HandoffState
   handoffNotice?: HandoffNotice
   handoffCorrection?: HandoffCorrection
+  /** The handoff this session claimed before its /clear, until this session ends it here; the pane and every handoff start ignore it. */
+  claim?: HandoffClaim
+  /** The key of the claimed handoff this record took over: the cleared chat's carry-over or recovery, or an ending written in another chat. */
+  carried?: string
   skills?: string[]
   /** The issues this session created before it declared a unit, by write id: the declaration carries them into its unit, as it does the skills. */
   created?: CreatedIssue[]
   violations?: Violation[]
-  /** Set only by the user's `/flow coordinate`: the session never writes in the repository. */
-  role?: 'coordinator'
-  /** The cancels whose tool gate the user's `/flow lift` lifted in this unit, by message id; each is still owed its `done`. */
-  liftedCancels?: string[]
 }
 /**
  * Holds one coordinator's delegation scope, shared with every worktree's sessions: only the coordinator that owns it writes it,
@@ -201,35 +213,47 @@ export interface DelegationScope {
   triage?: number[]
   /** The free text each `/flow delegate` carried after its numbers, verbatim, in the order given; absent while none did. */
   instructions?: string[]
-  /** The herdr pane the coordinator ran `/flow delegate` in; absent outside herdr. */
-  paneId?: string
+  /** The coordinator's own unit host handle, which only the host writes and reads; absent with no unit host. */
+  hostHandle?: string
   /** The coordinator's process, which tells a unit whether the coordinator still runs; absent where the host does not expose it. */
   host?: ProcessHost
   /** The model this coordinator escalates its units to, as last published, or why its read failed; absent until the first publication. */
   target?: EscalationTarget
 }
-/** The escalation target a coordinator publishes: the model it read, the account's default as `default`, or the read's failure. */
-export type EscalationTarget = { model: string } | { unknown: string }
+/** The escalation target a coordinator publishes: the model and effort it read, or the read's failure. */
+export type EscalationTarget = KnownEscalationTarget | { unknown: string }
+/**
+ * A known escalation target: the model the coordinator's `/config` Model row reports, the account's default as `default`, and the effort
+ * of its `working-agreement-delegation.escalationEffort` row when above high; absent, the row's default, high, which an older coordinator published too.
+ */
+export interface KnownEscalationTarget { model: string; effort?: 'xhigh' | 'max' }
 /** Holds a session's process identity: a pid means nothing outside its pid namespace and boot, and its start time tells a reused pid. */
 export interface ProcessHost { pidns: string; pid: number; pidStart: string; bootId: string }
 /** Holds the declaration shared by chats with the same identity. */
 export interface UnitRecord { v: 1; identity: Identity; flow: string; generation?: string }
 /** One child of a queued merge gate: its branch, the tip the call bound, its unit and the merge commit that stacks it. */
 export interface GateChild { branch: string; tip: string; unit: Identity; target: string; tree: string }
-/** The load that owns a gate record: its module load's token and its process, null where the host does not expose it. */
+/** The load that owns a gate run: its module load's token and its process, null where the host does not expose it. */
 export interface GateOwner { load: string; host: ProcessHost | null }
 /** How a gate ended, as its outcome message words it; `orphaned` is a gate no runner finished. */
 export type GateEnd = 'pass' | 'red' | 'not verified' | 'unknown' | 'orphaned'
+/** A piece of a gate's outcome text: plain text, or a request to call merge_child with the branches it asks for. */
+export type GateOutcomePart = string | { request: string; branches: string[] }
 /**
- * Holds one parent's merge gate, which the coordinator's tick runs in the background: `queued` until its owner's tick starts it,
- * `running`, `finished` once its outcome is settled (its message owed), and `delivered` once the message is in the mailbox; the next
- * merge_child on the parent consumes a finished or delivered record. `beat` is the owner load's last heartbeat.
+ * Holds one parent's merge gate, which a coordinator's tick moves a step at a time through the core's gate runs: `queued` while its
+ * steps run, `finished` once its outcome is settled (its message owed), and `delivered` once the message is in the mailbox; the next
+ * merge_child on the parent consumes a finished or delivered record. `step` is the run under way (the top, then the prefixes bottom up),
+ * `runId` its core run (null until enqueued) and `outcomes` each settled step's run, the top's first.
  */
 export interface MergeGateRecord {
   v: 1; gateId: string; parent: string; parentTip: string; root: string; session: string; issue: number; startedAt: number
-  children: GateChild[]; owner: GateOwner; beat: number; mailId: string
-  state: 'queued' | 'running' | 'finished' | 'delivered'
-  outcome?: { end: GateEnd; text: string; to: string }
+  children: GateChild[]; mailId: string
+  step: number; runId: string | null; outcomes: GateRunSettled[]
+  state: 'queued' | 'finished' | 'delivered'
+  /** The outcome: its whole text as the message carries it, and the same text in parts, so an answer leaves out a request it reports as done. */
+  outcome?: { end: GateEnd; text: string; to: string; parts: GateOutcomePart[] }
+  /** Why whether the step's run was enqueued is unknown, kept for plan until a run id is; the file to check is in it where a record is damaged. */
+  enqueueUnknown?: string
   /** Why the outcome's message is still owed, kept for plan. */
   sendError?: string
 }
@@ -267,6 +291,8 @@ export interface VerifyRecord {
   at: number
   /** Where the run verified: a unit's own Verify, or the merge_child gate's. */
   stage: VerifyStage
+  /** The gate commands this pass answered from a green gate record on a tree the top builds on, instead of running them. */
+  reused?: { argv: string[]; tree: string; runId: string }[]
 }
 /** Names where a Verify runs: a unit's own Verify, or the merge_child gate's on the merged tree. */
 export type VerifyStage = 'unit' | 'gate'
@@ -297,8 +323,10 @@ export interface Unit {
   baseBranch?: string
   skips?: StepSkip[]
   skills: string[]
-  /** The user's steps taken while the unit was delegated, as their commands (`/to-spec`, `/flow skip pr`); the user's own steps are never listed. */
-  delegated?: string[]
+  /** The reserved user steps applied on the unit, as their commands with any via note (`/to-spec`, `/flow skip pr`), each once. */
+  steps?: string[]
+  /** The user-step skills the agent may run itself in this unit, granted when it is declared; the others stay the user's to type. */
+  authorized?: string[]
   verifyRuns: VerifyRecord[]
   /** The unit's own Verify calls that failed or timed out since its last pass; absent before the first one. */
   redVerifies?: number
@@ -398,11 +426,14 @@ export interface FlowView {
   mergeCopy?: MergeCopy
   openFailure?: OpenFailure
   hasRunLog?: boolean
-  /** Whether the Flow view offers the Progress view, which only a coordinator's does. */
+  /** Whether the Flow view offers the Progress view, which every view built from records does. */
   hasProgress?: boolean
   selectedRunId?: string
 }
 
+
+/** The delegation layer's host-held state: the turn-end asks this process made, each by its state key, newest last. */
+export interface DelegationHostState { turnEndKeys: string[] }
 
 /**
  * What this process keeps of its session across a reload of the mod, held by the host for the session (`$.state`: "Named values held by
@@ -415,17 +446,14 @@ export interface ProcessState {
   generation: string
   /** The config blob this session's Verify call was last refused for, unapproved: the unit then waits for its approval. */
   verifyAskedBlob: string | null
-  /** The latest states a delegated unit's turn end asked a message for, so each asks once even across a reload. */
-  turnEndKeys: string[]
   /** The handoff a load claimed and has not yet carried past /clear, null when none: a reload in between finds it here; past /clear the cleared session's pending notice holds it. */
   handoffCarry: HandoffCarry | null
+  /** The sessions of this process last reported inert, so each flip of the judgement is shown once, even across a reload. */
+  inertSessions: string[]
 }
 
-/**
- * A claimed handoff's carry-over intent: its key, its document, whether the mod started it by itself, whether its continuation was
- * submitted, and whether a load heard that continuation enter.
- */
-export interface HandoffCarry { key: string; document: string; isAutomatic: boolean; isSubmitted?: true; isEntered?: true }
+/** A claimed handoff's carry-over intent: its key, its document and whether the mod started it by itself. */
+export interface HandoffCarry { key: string; document: string; isAutomatic: boolean }
 
 /** A failed Progress read, labelled by the source that failed: GitHub, git, or the mod's records. */
 export interface ProgressReadError { source: 'gh' | 'git' | 'records'; reason: string }
@@ -448,7 +476,373 @@ export interface ProgressSnapshot {
   checkedAt: number
 }
 
+/** When the core's tick last ran in this session, in epoch ms, or none before its first tick. */
+export type WorkingAgreementBeat = { kind: 'beat'; at: number } | { kind: 'none' }
+
+/**
+ * One field of an op-1 answer: found, absent, or unreadable with why; an unreadable field is never read as empty. `isShared` marks a
+ * failed read every unit's answer depends on (the session mirrors), so no other unit's field can be told either.
+ */
+export type WorkingAgreementRead<T> = { kind: 'found'; value: T } | { kind: 'absent' } | { kind: 'unreadable'; why: string; isShared?: true }
+
+/** Why GitHub closed or reopened an issue, as its GraphQL schema names it; null while it never closed. */
+export type StateReason = 'COMPLETED' | 'NOT_PLANNED' | 'DUPLICATE' | 'REOPENED'
+
+/** An issue of the native hierarchy as one complete read answered it. */
+export interface HierarchyIssue { number: number; state: 'OPEN' | 'CLOSED'; stateReason: StateReason | null; labels: string[] }
+
+/** An issue with its live sub-issues, each with its own, down to the leaves. */
+export interface HierarchyNode { issue: HierarchyIssue; children: HierarchyNode[] }
+
+/** A unit's session record, which always names its unit: the shape the succession reads, whoever found the session. */
+export type UnitSession = SessionRecord & { unit: Identity }
+
+/** A unit workspace's checkout and the branch git reports there. */
+export interface WorkspaceBranch { path: string; branch: string }
+
+/** What a lookup established: the value, its proven absence, or why it is unknown, a failed read or facts that single out nothing, named. */
+export type Lookup<T> = { kind: 'found'; value: T } | { kind: 'absent' } | { kind: 'unknown'; reason: string }
+
+/**
+ * A resolved unit branch: how the core found it, a declaration that holds it or its name, and, when the delegation layer resolved it, the
+ * session its spawn record names and whether a spawn record exists, with the workspace's other branch when it compared them and they
+ * disagree; `isIntegrated` marks one whose unit git shows integrated.
+ */
+export interface FoundBranch { branch: string; session: UnitSession | null; isSpawned: boolean; how?: 'declared' | 'named'; workspace?: WorkspaceBranch; isIntegrated?: true }
+
+/** An issue's unit branch, absent when it has none, or unknown, ambiguous or unreadable with the reason. */
+export type UnitBranch = Lookup<FoundBranch>
+
+/** A unit whose agent runs, as a unit host lists it: the only facts the `delivered` label reads of it. */
+export interface LiveUnit { issue: number; path: string }
+
+/**
+ * Whose flow state op 1 reads. The issue form takes, as `resolved`, the unit branch the caller's own resolver gave, which the core judges
+ * and never resolves again; a call without it is refused. The unit form names one unit by its exact identity, with the spawned session
+ * that speaks for it when the layer knows it (else the head of its succession). The branch form takes, as `unsettledOf`, a forest the
+ * layer read, whose unsettled issues it judges instead of the declarations' descendants, and, as `resolved`, the unit branches the layer
+ * resolved for the issues it meets, as `[issue, branch]` entries since the noun carries only plain data, any other resolved by the core.
+ * The mirror form names another session by its id. The named form asks which branch the declarations or git name for an issue. The start
+ * form asks where a new unit of an issue would start, from its complete ancestor chain, nearest first, its open blockers, the units the
+ * caller's host runs and the unit branches it resolved; the core resolves none itself.
+ */
+export type WorkingAgreementForm =
+  | { form: 'session' }
+  | { form: 'branch-declaration'; branch: string }
+  | { form: 'issue'; issue: number; resolved: UnitBranch }
+  | { form: 'unit'; identity: Identity; session?: UnitSession | null }
+  | { form: 'branch'; branch: string; unsettledOf?: HierarchyNode[]; resolved?: [number, UnitBranch][] }
+  | { form: 'mirror'; session: string }
+  | { form: 'named'; issue: number }
+  | { form: 'start'; chain: HierarchyIssue[]; blockers: HierarchyIssue[]; resolved: [number, UnitBranch][]; live: { kind: 'found'; value: LiveUnit[] } | { kind: 'unknown'; reason: string } }
+
+/** The op-1 fields a caller names in `fields`; the default answers only `boundary`, `route` and `handoff`. */
+export type WorkingAgreementField = 'boundary' | 'route' | 'handoff' | 'handoffEnd' | 'carriedFrom' | 'steps' | 'faults'
+  | 'session' | 'flow' | 'stateOwner' | 'clearedUnit' | 'liveCopy' | 'github' | 'modulesAhead'
+  | 'unit.identity' | 'unit.declaredBase' | 'unit.position' | 'unit.diagnose' | 'unit.sessions' | 'unit.redVerifies' | 'unit.succession' | 'unit.declaration'
+  | 'unsettled' | 'ahead' | 'landing' | 'released' | 'declarers'
+
+/**
+ * One form of an op-1 call: the form, the fields, for `unit.position` a pinned tip and whether the core records its observed end first,
+ * for `unit.diagnose` the diagnosis an approval names with the red it cites (its exact argv, or its argv joined by spaces), and for
+ * `github` whether the connection is probed again rather than answered from the core's cache.
+ */
+export type WorkingAgreementFlowCall = WorkingAgreementForm & { fields?: WorkingAgreementField[]; tip?: string; observe?: true; approve?: { diagnosis: string; cited: string[] | string }; isProbeForced?: true }
+
+/** An op-1 call: one form, or a list of forms answered in one call that reads each record at most once while none of them observes. */
+export type WorkingAgreementFlowArgs = WorkingAgreementFlowCall | { form: 'list'; calls: WorkingAgreementFlowCall[] }
+
+/** The delegation-dependent branch the core's neutral flow line took, with its parameters; `none` when an earlier branch answered. */
+export type WorkingAgreementRoute =
+  | { kind: 'commit'; skill: string | null; isSkillRun: boolean }
+  | { kind: 'integrate'; parent: string }
+  | { kind: 'verify-approval'; approval: string | null }
+  | { kind: 'hold'; hold: string }
+  | { kind: 'ponytail' }
+  | { kind: 'none' }
+
+/** The session's handoff as the layer reads it. */
+export interface WorkingAgreementHandoff {
+  notice: HandoffNotice | null
+  correction: HandoffCorrection | null
+  state: HandoffState | null
+  /** The failed handoff's API error key, null for none. */
+  apiErrorKey: string | null
+  mailFrozen: boolean
+  handoffTurnId: string | null
+  /** Whether this load's end of a /handoff turn, its carry-over included, is still settling; `handoffEnd` waits for it. */
+  isEnding: boolean
+}
+
+/** A unit's identity and state as the core resolves it. */
+export interface WorkingAgreementUnitIdentity {
+  identity: Identity
+  flow: string | null
+  generation: string | null
+  state: 'none' | 'working' | 'finished' | 'integrated'
+}
+
+/**
+ * A unit's position: its finished verdict, whether it stands at its delivery, its current step with whether it waits on an approval and
+ * the user-only command it waits on, its Verify fact and approval, the parent branch its unit was cut from, its first open user step and
+ * its slice with its tree. Every field is answered: a null names a fact that is not there (no command, no approval, no parent, no tree
+ * read), never one that could not be read, which makes the whole position unreadable instead.
+ */
+export interface WorkingAgreementPosition {
+  /** `unknown` while the unit's end on its parent cannot be read. */
+  finished: 'yes' | 'no' | 'unknown'
+  delivery: boolean
+  /** `label` names the step as the flow line does, the PR step by its PR; `factCode` is the core's code for `fact`, null for none. */
+  current: { step: { id: string; label: string; isHuman: boolean; observe: string | null }; label: string; fact: string | null; factCode: string | null; detail: string | null;
+    isWaitingApproval: boolean; command: string | null } | null
+  /** The Verify fact, and the terminal command and config blob of an approval Verify waits on. */
+  verify: { fact: string | null; isWaitingApproval: boolean; approval: string | null; approvalBlob: string | null }
+  /** The branch the unit's base was recorded from, its parent for a child unit; null when the unit records none. */
+  baseBranch: string | null
+  openUserStep: string | null
+  slice: { isRewritten: boolean; end: string | null; commits: number; tree: string | null } | null
+}
+
+/** The red an approval pins before its diagnosis, or why none pins, with the reds that collide or every red before the diagnosis. */
+export type WorkingAgreementRedPin = { kind: 'pinned'; argv: string[] } | { kind: 'none' | 'ambiguous' | 'unmatched'; reds: string[][] }
+
+/**
+ * A unit's Diagnose, judged on comments read fresh from GitHub: what it still needs, the approve command it waits on, the approval a
+ * fresh read lacks and the first comment read that failed; with an approval, the diagnosis when it is a fresh comment and the red it pins.
+ */
+export interface WorkingAgreementDiagnose {
+  need: 'done' | 'red' | 'issue' | 'comments' | 'comment' | 'approval' | 'refresh' | 'reapprove'
+  isWaitingApproval: boolean
+  command?: string
+  miss?: { approval: string; sessionId?: string }
+  unread?: string
+  diagnosisUrl?: string
+  red?: WorkingAgreementRedPin
+}
+
+/**
+ * One declaration of a branch, and, each only when named in `fields`: whether it has commits ahead of its base (null with no base or no
+ * branch), the branch it landed in, and whether it is released.
+ */
+export interface WorkingAgreementDeclaration { identity: Identity; ahead?: boolean | null; landing?: string | null; released?: boolean }
+
+/** The `branch` form: every declaration on the branch, and the descendants of their issues not settled in it, with why. */
+export interface WorkingAgreementBranch { declarations: WorkingAgreementDeclaration[]; unsettled?: { issue: number; state: string }[] }
+
+/** How the live-copy marker reads: live, or not live naming the marker's state, `unreadable` for a marker that cannot be read. */
+export type LiveCopy = { kind: 'live' } | { kind: 'not-live'; state: string }
+
+/** The branch the declarations or git name for an issue, or the branches named for it when nothing singles one out. */
+export type NamedBranch = UnitBranch | { kind: 'ambiguous'; matches: string[] }
+
+/**
+ * Where a new unit would start: the issues whose unit branch the caller must resolve and pass before the core can judge, all in one
+ * answer; held at a branchless integration issue; or the base or what it waits for, with the open blockers kept once the delivered ones
+ * are dropped and each conflicting blocker's text, as `[issue, text]` entries.
+ */
+export type WorkingAgreementStart = { kind: 'unresolved'; issues: number[] } | { kind: 'held'; issue: number }
+  | { kind: 'base'; base: { isReady: true; ref: string; parent: string } | { isReady: false; reason: string }; blockers: number[]; conflicts: [number, string][] }
+
+/** What op 1 answers: each field named, as a Read. */
+export interface WorkingAgreementFlow {
+  /** Why the core's hook failed, when it did: every field named is then unreadable, whatever the records hold, and a second read may answer. */
+  failed?: string
+  /** The `list` form: each call's answer, at its call's position. */
+  list?: WorkingAgreementFlow[]
+  boundary?: WorkingAgreementRead<'inactive' | 'not-live' | 'open'>
+  route?: WorkingAgreementRead<WorkingAgreementRoute>
+  handoff?: WorkingAgreementRead<WorkingAgreementHandoff>
+  /**
+   * Answers once this load's end of a /handoff turn, its carry-over included, settled, or `running` once it waited the core's bound for it
+   * and it still runs; absent when none was settling. Never read it from a hook that end waits for, such as the turn end that ended the
+   * /handoff turn.
+   */
+  handoffEnd?: WorkingAgreementRead<'settled' | 'running'>
+  /**
+   * The session the unit was carried from. In the session form it is read from this chat's own unit entry alone, never the declaration
+   * or the unit record, so it is unreadable only when this chat's engine state cannot be read.
+   */
+  carriedFrom?: WorkingAgreementRead<string>
+  /** The steps the user's side took on the unit, merged over every session that holds it. */
+  steps?: WorkingAgreementRead<string[]>
+  faults?: WorkingAgreementRead<string[]>
+  /** The `session` form: this chat's raw record, whose declaration is never read for it; `isUnseeded` marks the empty one of a chat outside every repository. */
+  session?: WorkingAgreementRead<{ record: SessionRecord; isUnseeded: boolean }>
+  /** The flow the unit's declaration names; absent with no unit or no declaration. */
+  flow?: WorkingAgreementRead<string>
+  /** The session id this chat's engine state names, which is another one's right after a session change; read as held, never seeded. */
+  stateOwner?: WorkingAgreementRead<string>
+  /** The issues of the unit a handoff cleared this session for. */
+  clearedUnit?: WorkingAgreementRead<number[]>
+  liveCopy?: WorkingAgreementRead<LiveCopy>
+  github?: WorkingAgreementRead<GithubStatus>
+  /** The hooks modules the engine nests outside the core, outermost first; unreadable while a plugin refresh left the order unknown. */
+  modulesAhead?: WorkingAgreementRead<string[]>
+  'unit.identity'?: WorkingAgreementRead<WorkingAgreementUnitIdentity>
+  /** The unit's base from its declaration and session records alone, with the branch that gave it, null when none is recorded. */
+  'unit.declaredBase'?: WorkingAgreementRead<{ declaredBase: string; baseBranch: string | null }>
+  'unit.position'?: WorkingAgreementRead<WorkingAgreementPosition>
+  'unit.diagnose'?: WorkingAgreementRead<WorkingAgreementDiagnose>
+  'unit.sessions'?: WorkingAgreementRead<{ id: string; handoff: HandoffState | null }[]>
+  'unit.redVerifies'?: WorkingAgreementRead<number>
+  'unit.succession'?: WorkingAgreementRead<WorkingAgreementSuccession>
+  /** The unit's declaration alone: no state, no position. */
+  'unit.declaration'?: WorkingAgreementRead<{ identity: Identity; flow: string; generation: string | null }>
+  /** The `session` form: every session whose mirror declares a unit, with the branch and the issues it declares; unreadable on a failed listing. */
+  declarers?: WorkingAgreementRead<{ id: string; branch: string; issues: number[] }[]>
+  /** The `issue` form: the issue's unit branch as the caller resolved it, and how; refused, with no other field, when it carries none. */
+  issue?: WorkingAgreementRead<{ branch: string; how: 'declared' | 'named' }> | { kind: 'refused'; why: string }
+  /** The `branch` form: every declaration on the branch, and, when `unsettled` is named, the unsettled issues under it. */
+  branch?: WorkingAgreementRead<WorkingAgreementBranch>
+  /** The `mirror` form: the session's mirror, absent when it has written none. */
+  mirror?: WorkingAgreementRead<SessionRecord>
+  /** The `named` form. */
+  named?: WorkingAgreementRead<NamedBranch>
+  /** The `start` form; unreadable when a read the judgement needs failed, or a branch it met could not be resolved. */
+  start?: WorkingAgreementRead<WorkingAgreementStart>
+}
+
+/** What a gate run is asked to verify: the commit a parent would move to, the parent's tip, the parent's worktree and the child unit, and whether it runs every command whatever an earlier one ended with. */
+export interface GateRunRequest { target: string; base: string; root: string; origin: Identity; isFailSlow: boolean }
+
+/** Op 3's call: the layer's `<gateId>:<step>` key and the run it asks for. */
+export interface GateRunEnqueue extends GateRunRequest { key: string }
+
+/** Op 3's answer: the run; refused, with nothing enqueued; or unknown when the run may have been enqueued, which the same key asks again. */
+export type GateRunEnqueued = { kind: 'enqueued'; runId: string } | { kind: 'refused'; why: string } | { kind: 'unknown'; why: string }
+
+/** How a settled gate run ended: a run that never started is refused; one whose core load ended or reloaded did not finish. */
+export type GateRunKind =
+  | { kind: 'pass' }
+  | { kind: 'red'; redArgv: string[] }
+  | { kind: 'not-verified'; cause: 'exit-75' | 'deadline' | 'other' }
+  | { kind: 'did-not-finish'; reason: string }
+  | { kind: 'refused'; why: string }
+
+/** One command of a gate run: its argv, its outcome as its run ended, whether an earlier gate record answered it, its last lines and its log. */
+export interface GateRunCommand { argv: string[]; outcome: string; reused: boolean; tail: string; log: string }
+
+/**
+ * A settled gate run: its end, what it left changed, the evidence writes that failed, its text, its commands, the CI-wait line and the
+ * slot-load line (null when none applies), and whether a command started.
+ */
+export interface GateRunSettled {
+  end: GateRunKind
+  effect: { kind: 'none' | 'changed' } | { kind: 'unknown'; check: string }
+  evidenceUnwritten: { tree: string; error: string }[]
+  text: string
+  commands: GateRunCommand[]
+  ci: string | null
+  slot: string | null
+  start: 'none' | 'unknown' | 'started'
+}
+
+/** The core's record of one gate run, `gates/<runId>.json`, owned by the load that enqueued it; `beat` is that load's last heartbeat. */
+export interface GateRunRecord {
+  v: 1; runId: string; key: string; request: GateRunRequest; owner: GateOwner; beat: number
+  state: 'pending' | 'running' | 'settled'
+  settled?: GateRunSettled
+  settledAt?: number
+}
+
+/**
+ * Op 2's answer for one run; a pending run whose owner's liveness the core cannot judge is `stuck`, with why and the record only the
+ * user may remove once that process has ended.
+ */
+export type GateRunRead = { kind: 'pending'; stuck?: { why: string; path: string } } | { kind: 'absent' } | { kind: 'unreadable'; why: string } | { kind: 'settled'; run: GateRunSettled }
+
+/** Op 2's form 1: the verdict a gate-stage pass already recorded gives a tree, the refusal its config gives, or none recorded. */
+export type GateTreeVerdict = { kind: 'pass'; text: string } | { kind: 'refused'; why: string } | { kind: 'unverified' }
+
+/**
+ * Op 4's call: the automatic handoff at a turn end; the settle of an owed handoff notice or correction by its key; the authorisation of
+ * delegable skills; who merges this session's unit when the user does not, null once the user does again, which the core only shows and
+ * forgets unless it is renewed; the opening of this session's Flow pane; or a user step, as `/flow` runs it.
+ */
+export type WorkingAgreementStepArgs =
+  | { form: 'automatic'; turnId: string; reason: string }
+  | { form: 'settle'; notice: string } | { form: 'settle'; correction: string }
+  | { form: 'authorize'; skills: string[] }
+  | { form: 'merger'; by: string | null }
+  | { form: 'open' }
+  | { form: 'apply'; step: 'approve'; diagnosis: string; cited: string[] }
+  | { form: 'apply'; step: 'handoff' | 'skip' | 'follow-up'; args: string }
+
+/**
+ * Op 4's answer: an automatic handoff started or held by a gate, with whether the session is watched (long, with a flow), whose held
+ * gate alone is worth logging; a settle that landed or found its key stale; a step applied, refused having changed nothing (an approval
+ * whose red is not pinned carries the pin), or unfinished, which may have run in part, or may still be running.
+ */
+export type WorkingAgreementStep = { kind: 'started' } | { kind: 'held'; gate: string; isWatched: boolean } | { kind: 'settled' } | { kind: 'stale' }
+  | { kind: 'applied'; text: string } | { kind: 'refused'; why: string; red?: WorkingAgreementRedPin } | { kind: 'unfinished'; why: string }
+
+/** Op 5's call: an issue tool and its fields, as the tool takes them, with the triage the issue must still have, null for none. */
+export interface WorkingAgreementIssueArgs { tool: 'issue_create' | 'issue_edit' | 'issue_close' | 'issue_comment'; fields: Record<string, unknown>; expectTriage?: string | null }
+
+/**
+ * Op 5's answer: refused before any gh write; not applied when gh ran and changed nothing; applied; or unknown when part of it may have
+ * landed, or may still be running; with the text the tool would answer and, for a create, the created number.
+ */
+export interface WorkingAgreementIssueWrite { kind: 'refused' | 'not applied' | 'applied' | 'unknown'; text: string; number?: number }
+
+/**
+ * Op 6's call: the unit's issue, its branch and the sessions whose mirrors go; with `probe`, every check, the sessions' host records
+ * included, refusing one that cannot be read or names a process not proven ended, while only a live session, which its caller may still
+ * end, is exempt; it removes nothing, so a caller learns of a refusal before its own irreversible steps. With `max`, it moves at most
+ * that many paths, so a caller that holds a lock checks it before each call; the paths left are re-read on every call.
+ */
+export interface WorkingAgreementReleaseArgs { issue: number; branch: string; sessions: string[]; probe?: true; max?: number }
+
+/**
+ * Op 6's answer: the removed paths, mirrors last, with the paths `max` left, empty once none is; clear, for a probe that found nothing to
+ * refuse; why it removed nothing; or the path it stopped at, with the paths removed and those left, in order. Both carry the set-aside
+ * copies it could not delete; or the error its call failed with, answered so the engine never runs the op again on the noun's base.
+ */
+export type WorkingAgreementRelease = { kind: 'released'; removed: string[]; leftovers: string[]; left: string[] } | { kind: 'clear' }
+  | { kind: 'refused'; why: string }
+  | { kind: 'failed'; error: string }
+  | { kind: 'stopped'; removed: string[]; leftovers: string[]; path: string; left: string[]; stop: 'failed' | 'unknown'; text: string }
+
+/** A session of a unit's succession, with its handoff state and whether its carry-over is still under way (its notice pending). */
+export interface WorkingAgreementMember { id: string; handoff: HandoffState | null; isCarrying: boolean }
+
+/**
+ * A unit's succession: valid with its head, invalid with why (its members unknown when null), or none; with the sessions whose current
+ * unit names the issue outside its known members.
+ */
+export interface WorkingAgreementSuccession {
+  kind: 'valid' | 'invalid' | 'none'; reason?: string; head?: WorkingAgreementMember; members: WorkingAgreementMember[] | null; outside: WorkingAgreementMember[]
+}
+
+/** The core's noun on `$`: the one way the delegation layer reads the core. */
+export interface WorkingAgreement {
+  /** Op 1: reads flow state; every field answered is a Read, and only the fields named are answered. */
+  flow: (args: WorkingAgreementFlowArgs) => Promise<WorkingAgreementFlow>
+  /** Op 2: reads a gate run's record, or the verdict recorded for a tree. */
+  verifyRun: (args: { runId: string }) => Promise<GateRunRead>
+  /** Op 2, form 1: reads the gate-stage verdict already recorded for the commit a parent would move to. */
+  verifyTree: (gate: { target: string; base: string }) => Promise<GateTreeVerdict>
+  /** Op 3: enqueues a gate run, which the core's own tick in this load starts; the same key answers the same run. */
+  enqueueRun: (request: GateRunEnqueue) => Promise<GateRunEnqueued>
+  /** Op 4: applies a user step through the core's own checks, or settles an owed handoff notice or correction. */
+  step: (args: WorkingAgreementStepArgs) => Promise<WorkingAgreementStep>
+  /** Op 5: writes to GitHub through the issue tools' guards and write, refused first when the issue's triage is not the one expected. */
+  writeIssue: (args: WorkingAgreementIssueArgs) => Promise<WorkingAgreementIssueWrite>
+  /** Op 6: drops a unit's core records, its mirrors last; refused while a session of it runs or another unit is declared on its branch. */
+  release: (args: WorkingAgreementReleaseArgs) => Promise<WorkingAgreementRelease>
+  /** Op 7: answers the core's beat, so a reader can tell a core whose tick stopped. */
+  beat: () => Promise<WorkingAgreementBeat>
+  /** Op 8: answers whether the user's human-only `/flow` commands may arrive through Remote Control. */
+  allowRemoteCommands: () => Promise<WorkingAgreementRemoteCommands>
+}
+
+/** Op 8's answer: the setting allows or denies remote human-only commands, or is unknown when its read fails, which a caller treats as denied. */
+export type WorkingAgreementRemoteCommands = { kind: 'allowed' } | { kind: 'denied' } | { kind: 'unknown' }
+
 declare module 'claude-code' {
+  interface EngineInterface {
+    workingAgreement: WorkingAgreement
+  }
   interface PluginState {
     // why: the validator reads this shape in place, so it stays inline.
     'working-agreement': { view: FlowView | null; liveRun: RunView | null; paneView: 'flow' | 'run-log' | 'progress'; progress: ProgressSnapshot | null; session: SessionRecord; process: ProcessState }

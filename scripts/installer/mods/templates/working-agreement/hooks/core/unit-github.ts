@@ -7,7 +7,8 @@ import type { CommitCheck, Comparison, PullRequestCandidate, RequiredChecks } fr
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { describeProbeFailure, readGithubStatus, refuseUncached } from './github-sync'
+import { describeProbeFailure, readGithubStatus } from './github-sync'
+import { refuseUncached } from './github-sync-pure'
 import { sessionMemory } from './session-memory'
 import { githubTtlMs } from './timing'
 import { knownEnd, readChildEnd } from './child-end'
@@ -99,6 +100,14 @@ export function describeBaseMismatch(unit: Unit, pullRequest: PullRequestCandida
  */
 export function forgetCandidates(): void {
   sessionMemory.candidates.clear()
+}
+
+/**
+ * Drops each cached candidate list a minute old or older, for a judgement that takes the held ones at any age.
+ * @param now - The current time in milliseconds.
+ */
+export function forgetOldCandidates(now: number): void {
+  for (const [key, { at }] of sessionMemory.candidates) if (now - at >= githubTtlMs) sessionMemory.candidates.delete(key)
 }
 
 /**

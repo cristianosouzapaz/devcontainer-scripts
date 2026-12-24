@@ -5,6 +5,12 @@ services:
       args:
         PROJECT_NAME: project-name
     container_name: project-name
+    # why: UNKNOWN is the peer name sshd -i gives PAM and the audit library, which look it up on
+    # every SSH session; answered here, it never waits on DNS. Docker refuses extra_hosts with a
+    # network_mode of service: or container:, so move it to the service that owns the network then
+    extra_hosts:
+      - "UNKNOWN:127.0.0.1"
+    init: true
     stdin_open: true
     volumes:
       - project-name-data:/workspace
@@ -13,5 +19,7 @@ services:
 volumes:
   project-name-data:
     name: project-name-data
+    external: true
   devcontainer-shared-data:
     name: devcontainer-shared-data
+    external: true

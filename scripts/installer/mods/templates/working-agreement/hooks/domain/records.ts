@@ -1,6 +1,7 @@
 import type { ApprovedRed, CreatedIssue, GithubStatus, IssueInfo, Identity, ObservedEndRecord, SessionRecord, Unit, UnitEntry, UnitRecord, VerifyEvidence, VerifyRecord, RunRecord, Violation } from '../../types'
 import { hasOnlyKeys, isStringArray, isFiniteNumber, isNonEmptyString, isSafeInteger, isRecord } from '../lib/guards'
 import { flowDefinitions } from './flow-definitions'
+import { parseHost } from './process-host'
 
 export type { CreatedIssue, GithubStatus, Identity, IssueInfo, ObservedEndRecord, ProducingClaim, PullRequest, SessionRecord, Unit, UnitEntry, UnitRecord } from '../../types'
 
@@ -17,6 +18,9 @@ const githubStatuses: GithubStatus[] = ['connected', 'unreachable', 'unauth', 'u
 const runsPerArgv = 10
 const totalRuns = 50
 const listedReds = 5
+
+/** A GitHub issue comment's URL, as a decision, a diagnosis or a review names one. */
+export const commentUrl = /^https:\/\/\S+#issuecomment-\d+$/
 
 /**
  * Identifies issue facts or their read failure.
@@ -56,11 +60,22 @@ function isIdentity(value: unknown): value is Identity {
  * @returns Whether the verification record is valid.
  */
 function isVerifyRecord(value: unknown): value is VerifyRecord {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['tree', 'base', 'configBlob', 'commands', 'outcome', 'runId', 'at', 'stage'])
+  if (!isRecord(value) || !hasOnlyKeys(value, ['tree', 'base', 'configBlob', 'commands', 'outcome', 'runId', 'at', 'stage', 'reused'])
     || !(value.stage === 'unit' || value.stage === 'gate') || !hasRunStamp(value) || !(value.base === null || (typeof value.base === 'string' && !!value.base))
     || typeof value.configBlob !== 'string' || !value.configBlob || !Array.isArray(value.commands)
-    || !value.commands.every(command => isStringArray(command) && command.length > 0 && command.every(arg => !!arg.length)) || !isRecord(value.outcome)) return false
+    || !value.commands.every(command => isStringArray(command) && command.length > 0 && command.every(arg => !!arg.length)) || !isRecord(value.outcome)
+    || !(value.reused === undefined || (Array.isArray(value.reused) && value.reused.every(isReusedCommand)))) return false
   return isOutcome(value.outcome)
+}
+
+/**
+ * Identifies a gate command a recorded pass answered from an earlier gate record.
+ * @param value - The decoded value.
+ * @returns Whether it names the command, its tree and its run id.
+ */
+function isReusedCommand(value: unknown): boolean {
+  return isRecord(value) && hasOnlyKeys(value, ['argv', 'tree', 'runId']) && isStringArray(value.argv) && value.argv.length > 0
+    && typeof value.tree === 'string' && !!value.tree && typeof value.runId === 'string' && !!value.runId
 }
 
 /**
@@ -119,11 +134,13 @@ function hasRunStamp(value: Record<string, unknown>): boolean {
  * @returns Whether the unit entry is valid.
  */
 function isUnit(value: unknown): value is UnitEntry {
-  return isRecord(value) && hasOnlyKeys(value, ['identity', 'skills', 'verifyRuns', 'runs', 'approval', 'approvedRed', 'generation', 'base', 'baseBranch', 'skips', 'delegated', 'verifyApproved', 'redVerifies', 'created', 'claim', 'carriedFrom']) && isIdentity(value.identity) && isStringArray(value.skills)
+  // why: 'delegated', which the steps a delegated unit took were recorded under before every unit's steps were, is a key an entry may carry and nothing reads.
+  return isRecord(value) && hasOnlyKeys(value, ['identity', 'skills', 'verifyRuns', 'runs', 'approval', 'approvedRed', 'generation', 'base', 'baseBranch', 'skips', 'delegated', 'steps', 'authorized', 'verifyApproved', 'redVerifies', 'created', 'claim', 'carriedFrom']) && isIdentity(value.identity) && isStringArray(value.skills)
     && (value.carriedFrom === undefined || isNonEmptyString(value.carriedFrom))
     && (value.created === undefined || (Array.isArray(value.created) && value.created.every(isCreatedIssue)))
     && (value.claim === undefined || isProducingClaim(value.claim))
-    && (value.delegated === undefined || isStringArray(value.delegated))
+    && (value.steps === undefined || isStringArray(value.steps))
+    && (value.authorized === undefined || isStringArray(value.authorized))
     && (value.redVerifies === undefined || (Number.isInteger(value.redVerifies) && Number(value.redVerifies) >= 0))
     && Array.isArray(value.verifyRuns) && value.verifyRuns.every(isVerifyRecord)
     && Array.isArray(value.runs) && value.runs.every(isRunRecord)
@@ -188,7 +205,8 @@ const isTurnId = (id: string): boolean => id.startsWith(turnFactPrefix) && id.le
  * @returns Whether the complete session is valid.
  */
 function isSessionRecord(value: unknown): value is SessionRecord {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['v', 'sessionId', 'unit', 'units', 'info', 'blocked', 'gh', 'isLong', 'handoff', 'handoffNotice', 'handoffCorrection', 'skills', 'created', 'violations', 'role', 'liftedCancels']) || value.v !== 1 || typeof value.sessionId !== 'string' || !value.sessionId
+  // why: 'role', which `/flow coordinate` wrote before the layer kept the role, is the one key a record may carry and nothing reads.
+  if (!isRecord(value) || !hasOnlyKeys(value, ['v', 'sessionId', 'unit', 'units', 'info', 'blocked', 'gh', 'isLong', 'handoff', 'handoffNotice', 'handoffCorrection', 'claim', 'carried', 'skills', 'created', 'violations', 'role']) || value.v !== 1 || typeof value.sessionId !== 'string' || !value.sessionId
     || !(value.unit === null || isIdentity(value.unit)) || !Array.isArray(value.units) || !value.units.every(isUnit)
     || !isRecord(value.info)
     || !isRecord(value.blocked) || !hasOnlyKeys(value.blocked, ['edits']) || !isSafeInteger(value.blocked.edits) || Number(value.blocked.edits) < 0
@@ -196,10 +214,9 @@ function isSessionRecord(value: unknown): value is SessionRecord {
     || (value.violations !== undefined && (!Array.isArray(value.violations) || !value.violations.every(item => isViolation(item) && item.sessionId === value.sessionId)))
     || (value.skills !== undefined && !isStringArray(value.skills))
     || (value.created !== undefined && (!Array.isArray(value.created) || !value.created.every(isCreatedIssue)))
-    || (value.role !== undefined && value.role !== 'coordinator')
-    || (value.liftedCancels !== undefined && !isStringArray(value.liftedCancels))
     || (value.handoff !== undefined && !isHandoffState(value.handoff))
     || (value.handoffNotice !== undefined && !isHandoffNotice(value.handoffNotice))
+    || (value.claim !== undefined && !isHandoffClaim(value.claim)) || (value.carried !== undefined && !isNonEmptyString(value.carried))
     || (value.handoffCorrection !== undefined && !(isRecord(value.handoffCorrection) && hasOnlyKeys(value.handoffCorrection, ['key', 'kind', 'mailId'])
       && isNonEmptyString(value.handoffCorrection.key) && isNonEmptyString(value.handoffCorrection.kind) && isOptionalMailId(value.handoffCorrection.mailId)))) return false
   return true
@@ -208,7 +225,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
 /**
  * Identifies where a session's handoff stands: running, with its key, origin, start, document, bound turn, claim mark, retry mark, prompt id and
  * buffered error kind, or failed, with its
- * reason, retry mark and the API error that ended its turn.
+ * reason, retry mark, origin mark and the API error that ended its turn.
  * @param value - The decoded JSON.
  * @returns Whether it is one.
  */
@@ -222,9 +239,21 @@ function isHandoffState(value: unknown): boolean {
       && (value.promptId === undefined || isNonEmptyString(value.promptId)) && (value.failure === undefined || isNonEmptyString(value.failure))
   }
   const api = value.apiError
-  return value.state === 'failed' && hasOnlyKeys(value, ['state', 'reason', 'isRetry', 'apiError']) && typeof value.reason === 'string'
+  return value.state === 'failed' && hasOnlyKeys(value, ['state', 'key', 'reason', 'isRetry', 'isAutomatic', 'apiError']) && typeof value.reason === 'string'
+    && (value.isAutomatic === undefined || value.isAutomatic === true)
+    && (value.key === undefined || isNonEmptyString(value.key))
     && (api === undefined || (isRecord(api) && hasOnlyKeys(api, ['key', 'promptId', 'kind']) && isNonEmptyString(api.key)
       && (api.promptId === undefined || isNonEmptyString(api.promptId)) && (api.kind === undefined || isNonEmptyString(api.kind))))
+}
+
+/**
+ * Identifies a claimed handoff: its key, document, origin and, when it was read, the claiming process.
+ * @param value - The decoded JSON.
+ * @returns Whether it is one.
+ */
+function isHandoffClaim(value: unknown): boolean {
+  return isRecord(value) && hasOnlyKeys(value, ['key', 'document', 'isAutomatic', 'host', 'root']) && isNonEmptyString(value.key) && isNonEmptyString(value.document)
+    && typeof value.isAutomatic === 'boolean' && (value.host === undefined || parseHost(value.host) !== null) && (value.root === undefined || isNonEmptyString(value.root))
 }
 
 /**
@@ -406,11 +435,42 @@ export function pinDiagnosedRed(runs: RunRecord[], before: number, cited?: strin
 }
 
 /**
+ * Reads a cited red written as its argv in JSON, the form that carries it exactly.
+ * @param text - The text after the diagnosis URL.
+ * @returns The argv, or null when the text is no non-empty JSON array of strings.
+ */
+export function parseArgvJson(text: string): string[] | null {
+  try {
+    const value: unknown = JSON.parse(text)
+    return Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string') ? value as string[] : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Words why an approval pins no red, naming the reds the records hold before the diagnosis and how to cite one.
+ * @param pin - The failed pin.
+ * @param diagnosis - The diagnosis comment's URL.
+ * @param cite - Words how the approval cites a red, given the argv JSON of one the records hold.
+ * @param cited - The red the approval cited, if any.
+ * @returns The reason.
+ */
+export function describeUnpinned(pin: Exclude<RedPin, { kind: 'pinned' }>, diagnosis: string, cite: (example: string) => string, cited?: string[] | string): string {
+  const named = typeof cited === 'string' ? cited : JSON.stringify(cited)
+  const how = cite(JSON.stringify(pin.reds[0] ?? []))
+  if (pin.kind === 'none') return `${diagnosis} precedes the unit's red run, so it diagnoses no red`
+  if (pin.kind === 'unmatched') return `the unit's records hold no red run of \`${named}\` before the diagnosis; the reds they hold before it are: ${describeReds(pin.reds)}`
+  return cited === undefined ? `several red commands precede the diagnosis: ${describeReds(pin.reds)}; ${how}`
+    : `\`${named}\` matches several red commands before the diagnosis: ${describeReds(pin.reds)}; ${how}`
+}
+
+/**
  * Lists red argvs as JSON, the form a citation names exactly, clipped to the newest few.
  * @param reds - The argvs, newest first.
  * @returns The list.
  */
-export function describeReds(reds: string[][]): string {
+function describeReds(reds: string[][]): string {
   const shown = reds.slice(0, listedReds).map(argv => JSON.stringify(argv)).join(', ')
   return reds.length > listedReds ? `${shown} and ${reds.length - listedReds} more` : shown
 }

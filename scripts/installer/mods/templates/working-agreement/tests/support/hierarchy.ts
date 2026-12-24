@@ -1,3 +1,5 @@
+import { answerLabels, issueStartFields } from './issue-labels'
+import type { LabelsFault } from './issue-labels'
 import type { Options } from './world'
 
 /** An issue of a fake native hierarchy: open, live, unlabelled and in this repository unless given otherwise. */
@@ -28,11 +30,11 @@ export interface TreeOptions {
 /** Which hierarchy read a query is. */
 type TreeRead = 'ancestors' | 'children' | 'blockers' | 'roadmaps' | 'pulls'
 
-/** How an issue read's own labels list is broken: left out, truncated, or holding a label with no name. */
-export type LabelsFault = 'missing' | 'truncated' | 'nameless'
-
-/** The fields spawn's issue read asks for, which tell that read apart from the others. */
-export const issueStartFields = '{state title labels(first:100){pageInfo{hasNextPage} nodes{name}}}'
+/** An issue as the spawn's GitHub read returns it, with how its own labels list is broken, if it is. */
+export interface SpawnIssue {
+  state?: string; stateReason?: string; title?: string; labels?: string[]; labelsFault?: LabelsFault; parent?: number
+  blockedBy?: { number: number; state: string; labels?: string[] }[]
+}
 
 /** The start of the command that reads issue 1's sub-issues, which a world's `failing` option fails. */
 export const subIssuesOfOne = 'gh api graphql -F owner={owner} -F name={repo} -f query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner i1:issue(number:1){subIssues'
@@ -42,18 +44,6 @@ const ownRepository = 'o/r'
 
 /** GitHub's documented limit on the possible nodes of one GraphQL query. */
 const githubNodeLimit = 500_000
-
-/**
- * Answers an issue read's own labels list as spawn's strict read asks for it, broken by a fault if one is given.
- * @param labels - The label names.
- * @param fault - How to break the list.
- * @returns The issue's fields holding its labels list, none when the list is missing.
- */
-export function answerLabels(labels: string[], fault?: LabelsFault): Record<string, unknown> {
-  if (fault === 'missing') return {}
-  const nodes: Record<string, unknown>[] = labels.map(name => ({ name }))
-  return { labels: { pageInfo: { hasNextPage: fault === 'truncated' }, nodes: fault === 'nameless' ? [...nodes, { color: 'ff0000' }] : nodes } }
-}
 
 /**
  * Counts a query's possible nodes as GitHub documents it: each connection's `first:` size times the sizes of the connections around it, summed.
@@ -155,4 +145,28 @@ export const answerHierarchy = (issues: Record<number, TreeIssue>, options: Tree
       pageInfo: { hasNextPage, endCursor: hasNextPage ? String(start + size) : null }, nodes: page.map(node) } } })
   }
   return undefined
+}
+
+/**
+ * Answers the spawn's issue read for these issues.
+ * @param issues - The issues by number.
+ * @param options - The open PRs and the hierarchy's faults.
+ * @returns The world's gh answer.
+ */
+export const github = (issues: Record<number, SpawnIssue>, options: TreeOptions = {}): Options['gh'] => {
+  const tree: Record<number, TreeIssue> = {}
+  for (const [number, issue] of Object.entries(issues)) {
+    for (const blocker of issue.blockedBy ?? []) tree[blocker.number] ??= { state: blocker.state === 'CLOSED' ? 'CLOSED' : 'OPEN', labels: blocker.labels }
+    tree[Number(number)] = { ...tree[Number(number)], state: issue.state === 'CLOSED' ? 'CLOSED' : 'OPEN', stateReason: issue.stateReason, labels: issue.labels ?? ['ready-for-agent'],
+      parent: issue.parent ?? null, blockedBy: (issue.blockedBy ?? []).map(blocker => blocker.number) }
+  }
+  const hierarchy = answerHierarchy(tree, options)
+  return args => {
+    const query = args.find(arg => arg.startsWith('query=') && (arg.includes(issueStartFields) || /issue\(number:\d+\)\{title\}/.test(arg)))
+    const number = Number(query?.match(/issue\(number:(\d+)\)/)?.[1])
+    const issue = issues[number]
+    if (!query || !issue) return hierarchy(args)
+    return { stdout: JSON.stringify({ data: { repository: { issue: { state: issue.state ?? 'OPEN', title: issue.title ?? 'feat(mod): spawn a unit',
+      ...answerLabels(issue.labels ?? ['ready-for-agent'], issue.labelsFault) } } } }) }
+  }
 }

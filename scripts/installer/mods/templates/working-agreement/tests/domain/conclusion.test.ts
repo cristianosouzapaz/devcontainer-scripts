@@ -390,9 +390,9 @@ for (const failure of ['throw', 'exit']) {
   })
 }
 
-// why: the delegation scopes and the session mirrors are left listable, since either one that cannot be listed refuses a declaration rather than counting as none.
-test('failed directory listings outside the delegation scopes and session mirrors do not fail startup or declarations or delete files', async ($, on) => {
-  const world = createWorld(on, branch(), { listFails: path => path.startsWith(directory) && path !== `${directory}/delegation` && path !== `${directory}/s` })
+// why: the delegation scopes, the session mirrors and the declaration records are left listable, since any one that cannot be listed refuses a declaration rather than counting as none.
+test('failed directory listings outside the delegation scopes, session mirrors and declaration records do not fail startup or declarations or delete files', async ($, on) => {
+  const world = createWorld(on, branch(), { listFails: path => path.startsWith(directory) && ![`${directory}/delegation`, `${directory}/s`, `${directory}/u`].includes(path) })
   const { files } = world
   const pathsFiles = buildRunFiles('dead', '1-1-dead')
   for (const [path, text] of pathsFiles) files.set(path, text)

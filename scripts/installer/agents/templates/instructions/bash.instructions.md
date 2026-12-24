@@ -3,7 +3,7 @@ name: "Bash Rules"
 description: "Use when writing or reviewing Bash scripts."
 applyTo: "**/*.{sh,bash,bats}"
 metadata:
-  kit-version: "2.3.0"
+  kit-version: "2.4.0"
   kit-tags: language
 ---
 
@@ -49,3 +49,4 @@ metadata:
 - **D1:** Comments MUST describe constraints or reasons not expressed by the code.
 - **D2:** Comments MUST NOT paraphrase adjacent code.
 - **D3:** An own-line comment that explains code MUST be a single `# why: <reason>` line.
+- **D4:** Every Bash function MUST be immediately preceded by a header: a first line `# <name> [<args>]: <purpose>`, then, only when they apply and in this order, `# Stdout: <what it prints>` (C4), `# Returns: <exit statuses>` and `# Notes: <constraints>`; a continuation line starts with `#   `.

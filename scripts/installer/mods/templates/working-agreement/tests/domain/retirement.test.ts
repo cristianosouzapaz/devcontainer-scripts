@@ -7,7 +7,7 @@ import { temporaryExpiryMs } from '../../hooks/core/timing'
 import { test } from '../support/kit'
 import { buildPullRequest, diagnoseRuns, noFlow } from '../support/builders'
 import { conformanceGraph } from '../support/graph-fixture'
-import { declareFlow, failRootRead, readFlowStatus, rootUnreadable } from '../support/helpers'
+import { declareFlow, failRootRead, readFlowStatus, rootUnreadable, startSession } from '../support/helpers'
 import { common, createTestPort, createWorld, hashIdentity, root } from '../support/world'
 import type { Checkout, Options, World } from '../support/world'
 
@@ -185,31 +185,37 @@ test('records shaped like the stuck units retire with no migration', async ($, o
   expect([first, second, ...units.flatMap(unit => [unit.declaration, unit.log])].filter(path => world.files.has(path))).toEqual([])
 })
 
+// contract: a tick prunes nothing: a unit that became retirable after the session start keeps its records over a tick that writes the session's own missing mirror back
 test('a tick never retires a unit', async ($, on) => {
   const world = createWorld(on, checkout(), { issues: { 2: 'CLOSED' } })
   await world.ready
+  await startSession($)
   const [mirror, text] = seedMirror(world, 'dead', [buildEntry('gone', [2])])
   const unit = await seedDeclaration(world, { branch: 'gone', issues: [2] }, 'fix')
+  const own = `${directory}/s/sid.json`
+  world.files.delete(own)
   await world.clock.advance(61000)
+  // why: nothing writes the session's record meanwhile, so only a tick can have written its mirror back.
+  expect(world.files.has(own)).toBe(true)
   expect(await readFlowStatus($)).toBeDefined()
   expect(world.files.get(mirror)).toBe(text)
   expect(world.files.has(unit.declaration)).toBe(true)
 })
 
-test('an unreadable declaration retires nothing, so a Follow-up it holds is never judged without it', async ($, on) => {
+test('a damaged declaration keeps its own branch\'s records, so a Follow-up it holds is never judged without it, and every other unit retires', async ($, on) => {
   const world = createWorld(on, checkout(), { issues: { 2: 'CLOSED', 3: 'CLOSED' } })
   await world.ready
   const [mirror, text] = seedMirror(world, 'dead', [buildEntry('main', [2])])
-  const [other, otherText] = seedMirror(world, 'other', [buildEntry('gone', [3])])
+  const [other] = seedMirror(world, 'other', [buildEntry('gone', [3])])
   const followUp = await seedDeclaration(world, { branch: 'main', issues: [2] }, 'follow-up')
   const declared = JSON.stringify({ v: 1, identity: { branch: 'main', issues: [2] }, flow: 'follow-up', generation: 'dead:main:1', added: true })
   world.files.set(followUp.declaration, declared)
   const unit = await seedDeclaration(world, { branch: 'gone', issues: [3] }, 'fix')
   await prune($, 'startup')
   expect(world.files.get(mirror)).toBe(text)
-  expect(world.files.get(other)).toBe(otherText)
   expect(world.files.get(followUp.declaration)).toBe(declared)
-  for (const path of [followUp.log, unit.declaration, unit.log]) expect(world.files.has(path)).toBe(true)
+  expect(world.files.has(followUp.log)).toBe(true)
+  for (const path of [other, unit.declaration, unit.log]) expect(world.files.has(path)).toBe(false)
 })
 
 for (const [name, text] of [['that is not JSON', '{"sessionId":'], ['that holds no valid record', '{"sessionId":"dead"}']] as const) {
@@ -235,8 +241,8 @@ test('a repository with no declaration yet still prunes concluded units', async 
   expect(world.sessions.get('sid')?.units).toEqual([])
 })
 
-// contract: preservation: with the repository root unreadable, pruning keeps every root-dependent record and still cleans a settled gate claim whose gate is gone; new contract: it logs the read once
-test('pruning with the repository root unreadable keeps every retirable record, still cleans an orphaned gate claim, and logs the read', async (_$, on) => {
+// contract: preservation: with the repository root unreadable, pruning keeps every record it would retire and logs the failed read once
+test('pruning with the repository root unreadable keeps every retirable record and logs the read once', async (_$, on) => {
   const fault = { isOn: false }
   const world = createWorld(on, checkout(), { issues: { 2: 'CLOSED', 3: 'CLOSED' }, failRun: argv => fault.isOn ? failRootRead(argv) : undefined })
   await world.ready
@@ -244,12 +250,8 @@ test('pruning with the repository root unreadable keeps every retirable record, 
   const unit = await seedDeclaration(world, { branch: 'gone', issues: [2, 3] }, 'fix')
   const run = `${directory}/runs/1-1-gone.json`
   world.files.set(run, 'run file')
-  const claim = `${directory}/merge-gates/gone.g-old.settled`
-  world.files.set(claim, 'g-old')
   fault.isOn = true
   await pruneRecords(createTestPort(world))
-  expect(world.files.has(claim)).toBe(false)
   for (const path of [mirror, unit.declaration, unit.log, unit.end, run]) expect(world.files.has(path)).toBe(true)
   expect(world.logs.filter(log => log.to === 'debug' && log.text.startsWith(`working-agreement: record pruning failed: ${rootUnreadable}`))).toHaveLength(1)
 })
-

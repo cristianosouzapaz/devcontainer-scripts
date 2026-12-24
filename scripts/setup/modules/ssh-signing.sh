@@ -10,7 +10,7 @@
 #
 # Opt-in: configures Git SSH commit signing when SSH_SIGNING is true and
 # GIT_SIGNING_KEY names the key. Signing then goes through the SSH agent the editor
-# forwards, so any host agent (1Password, OpenSSH, Keychain) works inside the
+# or `ssh -A` forwards, behind the kit's devcontainer-ssh-sign wrapper, so any host agent (1Password, OpenSSH, Keychain) works inside the
 # container and the private key never leaves it. The agent may not be forwarded yet
 # at setup time (the devcontainer CLI), so it is not required here. Without a key,
 # signing is left off, and settings an earlier run wrote without one are removed:
@@ -29,24 +29,24 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../lib" && pwd)/loader.sh"
 
 # ----- HELPER FUNCTIONS -------------------------------------------------------
 
-# is_signing_configured <ssh_keygen_path>: succeeds when git's global config already signs commits over SSH with this ssh-keygen and GIT_SIGNING_KEY
+# is_signing_configured <program>: succeeds when git's global config already signs commits over SSH through this program and GIT_SIGNING_KEY
 is_signing_configured() {
-	local ssh_keygen_path="$1"
+	local program="$1"
 
 	[[ "$(git config --global gpg.format 2>/dev/null || true)" == "ssh" ]] || return 1
-	[[ "$(git config --global gpg.ssh.program 2>/dev/null || true)" == "${ssh_keygen_path}" ]] || return 1
+	[[ "$(git config --global gpg.ssh.program 2>/dev/null || true)" == "${program}" ]] || return 1
 	[[ "$(git config --global commit.gpgsign 2>/dev/null || true)" == "true" ]] || return 1
 	[[ "$(git config --global user.signingkey 2>/dev/null || true)" == "${GIT_SIGNING_KEY}" ]]
 }
 
-# configure_git_signing <ssh_keygen_path>: writes git's global SSH signing settings for GIT_SIGNING_KEY
+# configure_git_signing <program>: writes git's global SSH signing settings for GIT_SIGNING_KEY
 # Notes: writes exactly the settings is_signing_configured checks, so the two stay in
 #   lockstep.
 configure_git_signing() {
-	local ssh_keygen_path="$1"
+	local program="$1"
 
 	git config --global gpg.format ssh
-	git config --global gpg.ssh.program "${ssh_keygen_path}"
+	git config --global gpg.ssh.program "${program}"
 	git config --global user.signingkey "${GIT_SIGNING_KEY}"
 	git config --global commit.gpgsign true
 }
@@ -67,7 +67,8 @@ remove_keyless_signing() {
 # ssh_signing_setup: module entry; configures SSH commit signing for GIT_SIGNING_KEY unless already in place, skipping when SSH_SIGNING is not true or no key is set, failing without ssh-keygen
 # Notes: the registry injects the key only into this module's subshell.
 ssh_signing_setup() {
-	local ssh_keygen_path
+	# why: the wrapper gates signing on a reachable agent holding a key, with a message naming agent forwarding
+	local program="${DEVCONTAINER_BIN_DIR}/devcontainer-ssh-sign"
 
 	if [[ "${SSH_SIGNING:-}" != "true" ]]; then
 		log_debug "SSH_SIGNING is not true; ssh-signing was not selected during project init"
@@ -88,14 +89,12 @@ ssh_signing_setup() {
 	}
 
 	[[ -S "${SSH_AUTH_SOCK:-}" ]] || log_debug "No SSH agent socket yet; signing works once the agent is forwarded"
-	ssh_keygen_path="$(command -v ssh-keygen)"
-	log_debug "ssh-keygen found at: ${ssh_keygen_path}"
 
-	if is_signing_configured "${ssh_keygen_path}"; then
+	if is_signing_configured "${program}"; then
 		log_item_success "SSH commit signing already on"
 		return 0
 	fi
-	configure_git_signing "${ssh_keygen_path}"
+	configure_git_signing "${program}"
 	log_item_success "SSH commit signing configured"
 }
 

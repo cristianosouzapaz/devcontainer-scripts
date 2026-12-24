@@ -14,3 +14,13 @@ export function parseHost(value: unknown): ProcessHost | null {
   return isRecord(value) && hasOnlyKeys(value, ['pidns', 'pid', 'pidStart', 'bootId']) && isNonEmptyString(value.pidns) && isSafeInteger(value.pid) && value.pid > 0
     && isNonEmptyString(value.pidStart) && isNonEmptyString(value.bootId) ? { pidns: value.pidns, pid: value.pid, pidStart: value.pidStart, bootId: value.bootId } : null
 }
+
+/**
+ * Tells whether two recorded processes are the same one.
+ * @param one - One process.
+ * @param other - The other process.
+ * @returns Whether every field that identifies a process matches.
+ */
+export function isSameHost(one: ProcessHost, other: ProcessHost): boolean {
+  return one.pid === other.pid && one.pidStart === other.pidStart && one.pidns === other.pidns && one.bootId === other.bootId
+}

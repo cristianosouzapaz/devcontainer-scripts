@@ -1,6 +1,7 @@
 import { expect } from 'claude-code/testing'
 
-import { configPath, readConfigBlob, readRepositoryConfig } from '../../hooks/core/verify-config'
+import { configPath, readConfigBlob } from '../../hooks/core/verify-config'
+import { readRepositoryConfig } from '../../hooks/core/config-reader'
 import { readFlowStatus, runFlowCommand } from '../support/helpers'
 import { test } from '../support/kit'
 import { noFlow, verifyFile } from '../support/builders'

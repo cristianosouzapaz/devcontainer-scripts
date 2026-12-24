@@ -36,6 +36,9 @@ export const unreachable = 'GitHub unreachable'
 // why: no GitHub page documents a lag between a write and a read, so the wait is a heuristic; correctness rests on isOutcomeUnknown.
 export const settleSeconds = 2
 
+/** What a failure says in place of gh's own words when the repository gh runs in has no remote. */
+const noRemote = 'this repository has no remote, so GitHub cannot be reached for it: add one with `git remote add origin <url>`, then try again'
+
 // why: three attempts, each cut by its own timeout, bound a call; one client retrying a short blip needs no more.
 const policy: RetryPolicy = { maxAttempts: 3, delaySeconds: 1 }
 const transient = new Set<GhFailure>(['never-sent', 'unknown', 'server'])
@@ -76,10 +79,13 @@ function judge(failure: GhFailure | null, effect: GhEffect): RetryVerdict {
 /**
  * Reads gh's whole error from its stderr, since gh may put the cause after a first line such as `failed to update <url>:`.
  * @param stderr - gh's stderr.
- * @returns Every non-empty line, one per line, so a one-row surface can show the first and a full report all of them.
+ * @returns Every non-empty line, one per line, so a one-row surface can show the first and a full report all of them; for a repository
+ * with no remote, that cause and how to add one instead.
  */
 function readErrorLine(stderr: string): string {
-  return stderr.trim().split('\n').map(line => line.trim()).filter(Boolean).join('\n')
+  const text = stderr.trim().split('\n').map(line => line.trim()).filter(Boolean).join('\n')
+  // why: a repository with no remote is governed, and gh's bare words name neither the cause nor the remedy.
+  return /^no git remotes found$/im.test(text) ? noRemote : text
 }
 
 /**

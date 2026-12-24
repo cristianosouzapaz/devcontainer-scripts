@@ -29,6 +29,24 @@ readonly _INVENTORY_ASSEMBLE_FILTER='
 		end) |
 	.agents |= sort_by(.id) | .categories |= sort_by(.id)
 '
+# why: derived on every read, so a test document's pack gets its stores exactly like a shipped one; only an entry identical to a derived one is replaced, so a document read back derives to itself while a declared category with a derived id stays and fails validation as a duplicate; the stores follow the declared categories, so a declared entry keeps its position
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+readonly _INVENTORY_DERIVE_FILTER='
+	if (.agents | type) == "array" and (.categories | type) == "array" then
+		[.agents[] | select(type == "object") | . as $agent
+			| select((.id | type) == "string" and (.sessionStores | type) == "array" and (.credential | type) == "object"
+				and (.credential.dir | type) == "string")
+			| .sessionStores[] | select(type == "string") | {
+				id: ($agent.id + "-" + (ascii_downcase | gsub("[^a-z0-9]+"; "-"))),
+				scope: "project",
+				relativePath: (".agent-sessions/" + $agent.id + "/" + .),
+				homeLink: ($agent.credential.dir + "/" + .),
+				label: ((if ($agent.label | type) == "string" then $agent.label else $agent.id end) + " sessions (" + . + ")")
+			}] as $stores |
+		.categories = ([.categories[] | select(. as $category | $stores | index([$category]) | not)] + ($stores | sort_by(.id)))
+	else . end
+'
+
 # why: tests .resettable against null, since // true would also replace an explicit false
 # shellcheck disable=SC2016 # jq variables, not shell expansions.
 readonly _INVENTORY_ENTRY_FILTER='
@@ -69,11 +87,14 @@ inventory_assemble() {
 # inventory_document: prints the inventory, from DEVCONTAINER_INVENTORY when set, else assembled from the tree
 # Stdout: the inventory as one JSON document
 inventory_document() {
+	local document
+
 	if [[ -n "$_DEVCONTAINER_INVENTORY" ]]; then
-		jq -c . "$_DEVCONTAINER_INVENTORY"
-		return
+		document=$(jq -c . "$_DEVCONTAINER_INVENTORY") || return 1
+	else
+		document=$(inventory_assemble) || return 1
 	fi
-	inventory_assemble
+	jq -c "$_INVENTORY_DERIVE_FILTER" <<<"$document"
 }
 
 # inventory_selected_agents: prints the coding agent IDs CODING_AGENTS lists, one per line, else those whose pack sets default
@@ -186,7 +207,7 @@ inventory_validate() {
 		.[$section] | to_entries[] | .key as $index | .value |
 		"\($section)[\($index)]" as $position | . as $entry |
 		(if $section == "agents" then
-			["id", "relativePath", "homeLink", "assetsDir", "label", "default", "command", "npmPackage", "loginHint", "herdrIntegration", "assets", "resettable", "skills", "rules", "instructions", "projectInstructions", "skillsCliAgent", "credential"]
+			["id", "relativePath", "homeLink", "assetsDir", "label", "default", "command", "npmPackage", "loginHint", "herdrIntegration", "assets", "resettable", "skills", "rules", "instructions", "projectInstructions", "skillsCliAgent", "credential", "sessionStores"]
 		else ["id", "scope", "relativePath", "homeLink", "label", "identity", "binary", "loginHint", "resettable"] end) as $allowed |
 		(
 			(keys_unsorted[] | select(. as $key | $allowed | index($key) | not) | "unexpected " + .),
@@ -208,7 +229,10 @@ inventory_validate() {
 				(if has("credential") and (.credential | type != "object" or ((keys_unsorted - ["env", "dir", "file"]) | length) != 0
 					or (.env | matches("^[A-Z_][A-Z0-9_]*$") | not) or (.dir | safe_relative_path | not) or (.file | safe_relative_path | not))
 					then "invalid credential" else empty end),
-				(if has("skillsCliAgent") and (.skillsCliAgent | nonempty_string | not) then "invalid skillsCliAgent" else empty end)
+				(if has("skillsCliAgent") and (.skillsCliAgent | nonempty_string | not) then "invalid skillsCliAgent" else empty end),
+				(if has("sessionStores") and ((.sessionStores | type) != "array" or (.sessionStores | all(.[]; safe_relative_path) | not)
+					or ((.sessionStores | unique | length) != (.sessionStores | length)) or (has("credential") | not))
+					then "invalid sessionStores" else empty end)
 			else
 				(if .scope != "shared" and .scope != "project" then "invalid scope" else empty end),
 				(if has("identity") and (.identity | matches("^[a-z][a-z0-9_]*$") | not) then "invalid identity" else empty end),

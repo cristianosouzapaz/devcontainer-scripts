@@ -3,7 +3,8 @@ import type { EnginePort } from './engine-port'
 import type { RunRequest, StartFact } from './run-command'
 import { maxStartFact } from './run-command'
 import type { RecordOutcome, ToolRunResult } from './tool-run'
-import { abortCall, callKey, describeMirrorFailure, findRecordedRun } from './tool-run'
+import { abortCall, describeMirrorFailure, findRecordedRun } from './tool-run'
+import { callKey, describeDropped, dropCause } from './tool-run-pure'
 import { describeUnfinished } from './run-view'
 import { RetainedHoldError, describeRetainedHold } from './host-lock'
 import { describeReadFailure } from '../domain/read-direction'
@@ -82,8 +83,6 @@ interface HookAnswer { result: string; isError: true }
 
 /** How long a stopped call may withdraw before its retry is told that whether any of it still runs is unknown. */
 export const withdrawBoundMs = 30_000
-/** Why a call the engine dropped got no answer from its own hook. */
-const dropCause = "the engine dropped this call after the mod's hooks ran past their time budget"
 
 /** The command-tool calls, by session and call key, from their start until their answer is delivered or the session's next call: module memory, lost on a reload. */
 const ledger = moduleState(() => ({ calls: new Map<string, CallEntry>() }))
@@ -240,17 +239,18 @@ export function answerFailedCommandCall(tool: 'run' | 'verify', sid: string | nu
 }
 
 /**
- * Answers a mod tool's call the engine dropped after the mod's hooks ran past their time budget: a command tool from its ledger
- * entry, any other tool by stopping the dispatch the guard can stop, or by saying it may still complete.
+ * Answers a mod tool's call the guard had passed on when its hooks failed: one that threw names its error and that whether it took effect
+ * is unknown; one the engine dropped after the hooks ran past their time budget is answered, for a command tool, from its ledger entry,
+ * for any other tool by stopping the dispatch the guard can stop, or by saying it may still complete.
  * @param tool - The tool's name, without the mod's prefix.
  * @param sid - The calling session.
  * @param call - The call.
+ * @param error - How the hooks failed.
  * @returns The answer's text.
  */
-export function stopDroppedCall(tool: string, sid: string, call: CallRef): string {
-  if (tool === 'run' || tool === 'verify') return answerFailedCommandCall(tool, sid, call, { kind: 'dropped', cause: dropCause })
-  if (!abortCall(call.key)) return `${tool} may still be running: ${dropCause}, and the mod cannot stop it; wait, check its effect, and only then call it again.`
-  return `${tool} stopped: ${dropCause}; the mod stopped it, and it may have done part of its work, so read the parent branch before anything else; call it again.`
+export function stopDroppedCall(tool: string, sid: string, call: CallRef, error: HookFailure): string {
+  if (tool === 'run' || tool === 'verify') return answerFailedCommandCall(tool, sid, call, { kind: 'dropped', cause: error.kind === 'timeout' ? dropCause : describeHookError(error) })
+  return describeDropped(tool, error, () => abortCall(call.key))
 }
 
 /**

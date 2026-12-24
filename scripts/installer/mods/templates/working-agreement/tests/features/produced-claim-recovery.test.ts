@@ -8,6 +8,7 @@ import { createIssueGithub, values } from '../support/issue-github'
 import type { IssueGithub } from '../support/issue-github'
 import { answerHierarchy } from '../support/hierarchy'
 import { test } from '../support/kit'
+import { raceFlowWrite } from '../support/concurrent-write'
 import { createModuleHarness, reloadModule } from '../support/reload'
 import { createWorld } from '../support/world'
 import type { Options, World } from '../support/world'
@@ -343,4 +344,12 @@ test('a reread never clears the claim of a create still in flight', async ($, on
   const outcome = await pending
   expect(refusal(outcome)).toBeUndefined()
   expect(outcome.text).toContain('Flow declared: Small feature for #101')
+})
+
+// why: a regression guard: it passed on the tree before /flow ran at once, whose record lock already ordered the two writes.
+// contract: /flow claim release run at its refusal boundary beside a concurrent tool write under the record lock releases the claim, and neither write is lost or torn
+test('/flow claim release at the turn end releases the claim and keeps a concurrent tool write', async ($, on) => {
+  const { world } = await startUncertain($, on)
+  expect((await raceFlowWrite($, world, 'claim release none was created', 'turn-end')).text).toContain('none was created')
+  expect([...world.files.values()].some(text => text.includes('none was created'))).toBe(true)
 })

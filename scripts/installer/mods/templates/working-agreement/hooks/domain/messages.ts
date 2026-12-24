@@ -2,12 +2,22 @@ import type { HookFailure } from 'claude-code'
 
 import type { Result } from '../lib/result'
 import { describeOutcome, describeUnknown } from './outcome'
+import { tag, toolPrefix } from './plugin'
 
 /** A mod tool's answer to the agent. */
 interface ToolAnswer { result: string; isError?: true }
 
 /** The prefix the engine gives every tool this mod registers. */
-export const modToolPrefix = 'mcp__working-agreement__'
+export const modToolPrefix = toolPrefix
+
+/** Opens the prompt that continues a handoff in the new session, the mod's only own prompt. */
+export const handoffResumeLead = 'Continue from the handoff document at '
+
+/** How a Verify that the unapproved config refused starts, which a hook around Verify may add its own words to. */
+export const configNotApproved = 'Config not approved'
+
+/** The route through the user that the ponytail refusal names, which a refusal's reader may drop where it never addresses the user. */
+export const ponytailUserRoute = ', or ask the user to type /ponytail'
 
 /**
  * Marks a text as the working agreement's, for text the agent reads (prompt context, denies, tool results).
@@ -15,7 +25,7 @@ export const modToolPrefix = 'mcp__working-agreement__'
  * @param text - The sentence the agent reads.
  * @returns The text, prefixed with `[working-agreement]`.
  */
-export const markForAgent = (text: string): string => `[working-agreement] ${text}`
+export const markForAgent = (text: string): string => `${tag} ${text}`
 
 /**
  * Appends the user's free text to a prompt the mod writes, verbatim, under its own heading.
@@ -94,3 +104,19 @@ export const failedToolAnswer = (label: string, error: HookFailure): ToolAnswer 
  */
 export const unknownToolAnswer = (tool: string, error: HookFailure, check: string): ToolAnswer =>
   ({ result: markForAgent(describeUnknown(tool, describeHookError(error), check, error.kind === 'timeout')), isError: true })
+
+/**
+ * Words the refusal of a write on a copy that is not live, which names the marker's state and where the live machine is named.
+ * @param state - The marker's state.
+ * @param what - The refused tool, command or work.
+ * @returns The refusal.
+ */
+export const describeNotLive = (state: string, what: string): string =>
+  `this copy is not live (its live-copy marker reads ${state}): ${what} is refused here; run devkit-switch status on the PC to see which machine is live.`
+
+/**
+ * Words the answer of a mod tool or a `/flow` subcommand in an inert session.
+ * @param what - The tool or command.
+ * @returns The answer, which says nothing was done.
+ */
+export const describeInactiveAnswer = (what: string): string => `${what}: inactive: not in a git repository, so it did nothing. Outside every repository the user may work with no flow.`

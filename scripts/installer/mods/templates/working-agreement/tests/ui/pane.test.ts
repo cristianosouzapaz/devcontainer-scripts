@@ -3,10 +3,11 @@ import { test } from '../support/kit'
 import type { Engine } from 'claude-code/testing'
 import type { FlowView } from '../../types'
 import { keyWidth, sectionGap } from '../../hooks/ui/theme'
-import { buildWriteCall, buildPullRequest, noFlow, pushedCloseOut, twoIssueCloseOut } from '../support/builders'
-import { declareFlow, endTurn, mountPane, readFlowStatus, readPromptContext, runFlowCommand, serveDisplayed, textOf } from '../support/helpers'
+import { buildWriteCall, buildPullRequest, diagnoseRuns, diagnosisComment, noFlow, pushedCloseOut, twoIssueCloseOut } from '../support/builders'
+import { declareFlow, endTurn, mountPane, readCurrentStep, readFlowStatus, readPromptContext, runFlowCommand, serveDisplayed, textOf } from '../support/helpers'
 import { createWorld } from '../support/world'
 import { toFlowRow } from '../../hooks/domain/rows'
+import { tickMs } from '../../hooks/core/timing'
 
 const oneRow = ['bug', 'ready-for-agent']
 const twoRows = ['ready-for-agent', 'needs-triage']
@@ -154,6 +155,17 @@ for (const [columns, pill] of [[33, ' ready-for-agent '], [32, ' ready-for-ageâ€
     await ui.unmount()
   })
 }
+
+// contract: the Flow pane offers no prompt suggestion: a user's unit at Diagnose waiting for its approval, the one step whose command the pane used to suggest, gets none at its turn end or the tick after it
+test('the Flow pane offers no suggestion at Diagnose waiting for approval', async ($, on) => {
+  const newer = { url: 'https://github.com/o/r/issues/1#issuecomment-2', createdAt: new Date(5).toISOString() }
+  const world = createWorld(on, { branch: 'fix' }, { session: { flow: 'fix', info: { 1: { title: 'bug', labels: ['ready-for-agent'] } } },
+    unit: { runs: [diagnoseRuns[0]!] }, comments: { 1: [newer, diagnosisComment] }, issueLabels: { 1: ['ready-for-agent'] } })
+  await endTurn($)
+  await world.clock.advance(tickMs)
+  expect(await readCurrentStep($)).toBe('Diagnose')
+  expect({ suggested: world.suggestions, shown: world.shownSuggestions }).toEqual({ suggested: [], shown: [] })
+})
 
 test('the mounted pane draws Diagnose as one row, alone in its normal state', async ($, on) => {
   createWorld(on, { branch: 'fix' }, { session: { flow: 'fix', info: { 1: { title: 'bug', labels: ['ready-for-agent'] } } } })

@@ -4,9 +4,8 @@ import { createEmptySession } from '../../hooks/domain/records'
 import { pruneRecords } from '../../hooks/core/pruning'
 import { temporaryExpiryMs } from '../../hooks/core/timing'
 import { diagnosed, diagnosisComment } from '../support/builders'
-import { handOffChat } from '../support/child-merge'
+import { handOffChat, readFlowStatus } from '../support/helpers'
 import { conformanceGraph } from '../support/graph-fixture'
-import { readFlowStatus } from '../support/helpers'
 import { test } from '../support/kit'
 import { seedGeneration } from '../support/parallel-worktrees'
 import { createTestPort, createWorld, records } from '../support/world'
@@ -17,7 +16,7 @@ const identity = { branch: 'feat', issues: [1] }
 
 /** The evidence a source entry holds beyond its lifetime, none of which a handoff carries. */
 const evidence = {
-  skills: ['diagnosing-bugs'], ...diagnosed, skips: [{ step: 'verify', reason: 'covered' }], delegated: ['/flow skip verify'], redVerifies: 2,
+  skills: ['diagnosing-bugs'], ...diagnosed, skips: [{ step: 'verify', reason: 'covered' }], steps: ['/flow skip verify'], redVerifies: 2,
   approvedRed: { argv: ['./check'], tree: 'red', at: 1, runId: 'red' }, verifyApproved: { tree: 'tree', base: 'b0' },
   verifyRuns: [{ tree: 'tree', base: 'b0', configBlob: 'blob', commands: [['./check']], outcome: { kind: 'pass' }, runId: 'verify', at: 5, stage: 'unit' }],
 }

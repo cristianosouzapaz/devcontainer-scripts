@@ -2,20 +2,30 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { reportHerdr } from '../../hooks/core/herdr'
 import { reread, refreshView } from '../../hooks/core/pane-view'
+import { tickMs } from '../../hooks/core/timing'
 import { readVerifyState } from '../../hooks/core/verify'
 import { sessionMemory } from '../../hooks/core/session-memory'
 import { flowDefinitions, resolveUnitFlow } from '../../hooks/domain/flow-definitions'
 import { createEmptySession, createEmptyUnit } from '../../hooks/domain/records'
 import { resolveStepStates } from '../../hooks/domain/step-states'
 import type { Evidence, Position } from '../../hooks/domain/step-states'
-import { buildParentGraph, buildParentPullRequest, diagnoseRuns, diagnosisComment, noFlow, verifyFile } from '../support/builders'
-import { endTurn, inside, readFlowStatus } from '../support/helpers'
+import { buildParentGraph, buildParentPullRequest, diagnoseRuns, diagnosisComment, noFlow, trivialFlow, twoIssueCloseOut, verifyFile } from '../support/builders'
+import { endTurn, inside, readFlowStatus, startSession } from '../support/helpers'
+import { nameAgent } from '../support/herdr'
 import { common, configBlob, createGate, createTestPort, createWorld, records, root } from '../support/world'
-import type { World } from '../support/world'
+import type { Options, World } from '../support/world'
 import { parChild } from '../support/parallel-worktrees'
 
 /** An assertion the world runs just before its next herdr call, once a test sets it. */
 interface HerdrCheck { run?: () => void }
+
+/** How a read of the agent's name can fail, each with the world options that make it. */
+const unreadNames: [string, Options][] = [
+  ['herdr refuses', { herdrReply: args => args[0] === 'agent' ? { exitCode: 1, stderr: '{"error":{"code":"agent_not_found"}}' } : '' }],
+  ['cannot start', { failing: 'herdr agent get' }],
+  ['herdr answers with no JSON', { herdrReply: () => 'herdr' }],
+  ['herdr answers with no agent', { herdrReply: () => '{"result":{}}' }],
+]
 
 /**
  * Lists every shared declaration; deleting them leaves the chat's unit with no flow.
@@ -25,6 +35,20 @@ interface HerdrCheck { run?: () => void }
 function listDeclarations(world: World): string[] {
   return [...world.files.keys()].filter(path => path.startsWith(`${records}/u/`))
 }
+
+/**
+ * Reads the unit's token as the sidebar last received it.
+ * @param world - The test world.
+ * @returns The token's value, empty for a cleared one, or undefined when none was reported.
+ */
+const readUnitToken = (world: World): string | undefined => world.herdrCalls.flatMap(call => call.argv).findLast(arg => arg.startsWith('flow_unit='))?.slice('flow_unit='.length)
+
+/**
+ * Counts the reads of the session's own agent name.
+ * @param world - The test world.
+ * @returns How many herdr answered.
+ */
+const countNameReads = (world: World): number => world.herdrCalls.filter(call => call.argv[1] === 'agent' && call.argv[2] === 'get').length
 
 for (const env of [{}, { HERDR_ENV: '0', HERDR_PANE_ID: 'p' }, { HERDR_ENV: '1' }, { HERDR_ENV: '1', HERDR_PANE_ID: '' }] as Record<string, string>[]) {
   test(`no sidebar command outside herdr: ${JSON.stringify(env)}`, async ($, on) => {
@@ -36,7 +60,7 @@ for (const env of [{}, { HERDR_ENV: '0', HERDR_PANE_ID: 'p' }, { HERDR_ENV: '1' 
 }
 
 test('every reread reports all three tokens, even an unchanged view; no flow clears unit and step', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside })
+  const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside, herdrReply: nameAgent() })
   const calls = world.herdrCalls
   await readFlowStatus($)
   await endTurn($)
@@ -44,7 +68,7 @@ test('every reread reports all three tokens, even an unchanged view; no flow cle
   const current = world.views.at(-1)?.steps.find(step => step.state === 'current')
   expect(current).toBeDefined()
   expect(calls.at(-1)).toEqual({ argv: ['herdr', 'pane', 'report-metadata', 'pane id', '--source', 'working-agreement', '--ttl-ms', '150000',
-    '--token', 'flow_unit=Small feature #1', '--token', `flow_step=▸ ${current!.label}`, '--token', 'flow_alert='] })
+    '--token', 'flow_unit=#1', '--token', `flow_step=▸ ${current!.label}`, '--token', 'flow_alert='] })
   for (const path of listDeclarations(world)) world.files.delete(path)
   await endTurn($)
   expect(calls.at(-1)?.argv).toContain('flow_unit=')
@@ -63,7 +87,7 @@ for (const scenario of ['plain', 'verify-approval', 'verify-fail', 'verify-timeo
     const evidence: Evidence = {
       git: { kind: 'absent' }, slice: { base: 'c0', end: 'c1', tree: 'tree', baseTree: 'base-tree', commits: 1,
         isClean: true, isFrozen: false, isRewritten: scenario === 'rewritten', isShared: false },
-      verify: { fact: 'arbitrary fact', isVerified: scenario === 'ci-fail', isReached: true, isError: scenario === 'verify-fail' || scenario === 'verify-timeout' },
+      verify: { fact: 'arbitrary fact', isVerified: scenario === 'ci-fail', isReached: true, isError: scenario === 'verify-fail' },
       checks: scenario === 'ci-fail' ? 'failing' : 'off', isConcluded: scenario === 'concluded',
       pullRequest: { number: 318, state: scenario === 'concluded' ? 'MERGED' : 'OPEN' },
     }
@@ -82,9 +106,9 @@ for (const scenario of ['plain', 'verify-approval', 'verify-fail', 'verify-timeo
     await reportHerdr(port, declared, position, new Set(), false)
     const expected = scenario === 'concluded' ? '✓ PR #318' : scenario === 'rewritten' ? '? Verify'
       : scenario === 'approval' ? '● Diagnose' : scenario === 'verify-approval' ? '● Verify' : scenario === 'issue-error' ? '▸ Map'
-      : scenario === 'ci-fail' ? '✗ PR #318' : scenario.startsWith('verify-') ? '✗ Verify' : '▸ Verify'
+      : scenario === 'ci-fail' ? '✗ PR #318' : scenario === 'verify-fail' ? '✗ Verify' : '▸ Verify'
     expect(world.runs.at(-1)).toContain(`--token flow_step=${expected} --token`)
-    expect(world.runs.at(-1)).toContain(`flow_unit=${flow.label} #307${scenario === 'approval' ? '' : ' +1'}`)
+    expect(world.runs.at(-1)).toContain(`flow_unit=#307${scenario === 'approval' ? '' : ' +1'} --token`)
     expect(world.runs.at(-1)).not.toContain('arbitrary fact')
   })
 }
@@ -164,7 +188,8 @@ test('reports from direct refresh and queued reread never overlap', async (_$, o
   const second = reread(port, false)
   gate.open()
   await Promise.all([first, second])
-  expect(state.calls).toBe(2)
+  // why: the first report reads the agent's name, which the second one within the same minute reuses.
+  expect(state.calls).toBe(3)
   expect(state.maximum).toBe(1)
 })
 
@@ -182,6 +207,60 @@ test('a unit without issues uses its declared branch and all values are capped a
   const long = 'x'.repeat(100)
   await reportHerdr(port, session, { ...position, flow: { ...flow, label: long }, current: { ...states[0]!, step: { ...states[0]!.step, label: long } } }, new Set(), false)
   expect(world.runs.at(-1)).toContain(`flow_unit=${'x'.repeat(80)} --token flow_step=▸ ${'x'.repeat(78)} --token`)
+})
+
+for (const [name, unit] of [['issue-1', ''], ['1-fix-the-bug', ''], ['issue-12', '#1 +1'], ['issue-21', '#1 +1'], [undefined, '#1 +1']] as const) {
+  // group: The number the agent's name already holds
+  // contract: flow_unit is empty, how many more issues there are included, while the agent's herdr name holds the unit's first issue as a whole number; a name that holds it only inside another number, or no name, leaves `#<n> +<more>`
+  test(`an agent ${name === undefined ? 'with no name' : `named ${name}`} leaves flow_unit ${unit || 'empty'} in a unit of issues 1 and 2`, async ($, on) => {
+    const world = createWorld(on, { branch: 'feat' }, { ...twoIssueCloseOut, herdrEnv: inside, herdrReply: nameAgent(name) })
+    await endTurn($)
+    expect(readUnitToken(world)).toBe(unit)
+  })
+}
+
+// contract: an agent whose herdr name held the issue's number and lost it, as by a rename, shows the number again at the next tick
+test('a name lost at a later tick brings the number back', async ($, on) => {
+  const agent: { name?: string } = { name: 'issue-1' }
+  const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside, herdrReply: args => nameAgent(agent.name)(args) })
+  await startSession($)
+  await world.clock.settle()
+  expect(readUnitToken(world)).toBe('')
+  delete agent.name
+  await world.clock.advance(tickMs)
+  await world.clock.settle()
+  expect(readUnitToken(world)).toBe('#1')
+})
+
+for (const [fault, options] of unreadNames) {
+  // contract: an agent name that cannot be read holds no number, so the sidebar shows it, and the failed read is no error of the report in /flow status
+  test(`a name read that ${fault} shows the number, and /flow status shows no sidebar error`, async ($, on) => {
+    const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside, ...options })
+    expect(await readFlowStatus($)).not.toContain('herdr  ')
+    expect(readUnitToken(world)).toBe('#1')
+  })
+}
+
+// contract: the agent's name is read at most once a minute: every report within one reuses it, and the first report a minute later reads it again
+test('several reports within a minute read the agent\'s name once', async (_$, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { herdrEnv: inside })
+  const port = createTestPort(world)
+  await refreshView(port)
+  await reread(port, false)
+  await world.clock.advance(tickMs - 1)
+  await reread(port, false)
+  expect(countNameReads(world)).toBe(1)
+  await world.clock.advance(1)
+  await reread(port, false)
+  expect(countNameReads(world)).toBe(2)
+})
+
+// contract: preservation: a unit with no issue shows its flow and branch as before, and its agent's name is never read
+test('a unit with no issue keeps its text and never reads its agent\'s name', async ($, on) => {
+  const world = createWorld(on, { branch: 'feat' }, { session: trivialFlow(), herdrEnv: inside })
+  await endTurn($)
+  expect(readUnitToken(world)).toBe('Trivial change · feat')
+  expect(countNameReads(world)).toBe(0)
 })
 
 test('watched refs and the 60 second tick each report a fresh snapshot', async ($, on) => {

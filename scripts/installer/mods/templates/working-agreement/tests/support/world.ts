@@ -1,11 +1,17 @@
-import type { Args, CommandSpec, On, PaneOpenArgs, PromptBox, PromptFilled, PromptFillMode, HookStream, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult, SessionContextUsage, SessionSendResult, ToolSpec, UiLogSink } from 'claude-code'
+import type { ApiMessage, Args, CommandSpec, SessionMessage, On, PaneOpenArgs, PromptBox, PromptFilled, PromptFillMode, HookStream, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult, SessionContextUsage, SessionSendResult, ToolSpec, UiLogSink } from 'claude-code'
 import { mock } from 'claude-code/testing'
 import type { FlowView, ProgressSnapshot, ReadFailure, RunView } from '../../types'
+import { renewModuleState } from '../../hooks/lib/module-state'
 import { outputCapUnits, runSpawned } from '../../hooks/lib/process'
 import type { ProcessPort } from '../../hooks/lib/process'
-import type { EnginePort, PaneView } from '../../hooks/core/engine-port'
+import type { EnginePort } from '../../hooks/core/engine-port'
+import type { CorePort, PaneView } from '../../hooks/core/core-port'
+import { readFlow as answerFlow } from '../../hooks/core/noun-flow'
+import { releaseUnit } from '../../hooks/core/unit-release'
+import { applyUserStep } from '../../hooks/core/noun-step'
+import { writeThroughIssueTool } from '../../hooks/core/noun-issue'
+import { enqueueRun, readRun, readTreeVerdict } from '../../hooks/core/gate-runs'
 import { recordBuckets } from '../../hooks/core/record-paths'
-import type { RecordBucket } from '../../hooks/core/record-paths'
 import { createEmptySession } from '../../hooks/domain/records'
 import type { Identity, SessionRecord } from '../../hooks/domain/records'
 import type { Engine, MockClock } from 'claude-code/testing'
@@ -68,6 +74,8 @@ interface Worktree {
   branch: string; head?: string; dirty?: Record<string, string>; staged?: Record<string, string>; tree?: string; isDirty?: boolean
   /** The commit a merge stopped on conflicts is merging, as `MERGE_HEAD` names it, so the next commit concludes that merge. */
   merging?: string
+  /** The reason `git worktree lock --reason` gave, so the list prints it on a `locked` line. */
+  lockReason?: string
 }
 interface HerdrResult { exitCode: number; stderr: string }
 interface ProtectionError { status?: number; message: string }
@@ -107,7 +115,7 @@ interface Fill { text: string; mode: PromptFillMode }
 /** How the world answers a prompt box write instead of taking it as given. */
 type FillAnswer =
   /** The engine's own refusal, or with no cause a plugin hook's. */
-  | { kind: 'refuse'; refusal?: 'no_composer' | 'dialog' }
+  | { kind: 'refuse'; refusal?: 'no_composer' | 'dialog' | 'unanswered' }
   /** The engine's call throws this message. */
   | { kind: 'throw'; message: string }
   /** A plugin hook rewrites the write on its way down. */
@@ -138,6 +146,8 @@ export interface Options {
   configFails?: () => boolean
   /** The mod's `allowRemoteCommands` row in `/config`; the row is absent when unset, and the read throws on 'unreadable'. */
   allowRemoteCommands?: boolean | 'unreadable'
+  /** The mod's `escalationEffort` row in `/config`; the row is absent when unset. */
+  escalationEffort?: 'high' | 'xhigh' | 'max'
   /** How long, in clock milliseconds, a gh call with these arguments takes before it is answered; none when unset. */
   ghDelayMs?: (args: string[]) => number
   /** Answers a claude CLI call, such as spawn's model check; a valid one-turn reply when unset. */
@@ -166,7 +176,7 @@ export interface Options {
   /** Runs before a submitted prompt is answered; a returned promise holds the submit until it settles, as an engine waiting for idle does. */
   beforePromptSubmit?: (text: string) => void | Promise<void>
   /** Runs before the engine registers a mod tool: a throw fails that registration, and a returned promise holds it until it settles. */
-  beforeToolRegister?: () => void | Promise<void>
+  beforeToolRegister?: (name: string) => void | Promise<void>
   /** A slash command whose run the engine rejects. */
   failedCommand?: string
   /** How the engine answers a plugin's `$.session.send` to this receiver and text; queued when unset. */
@@ -185,6 +195,8 @@ export interface Options {
   parents?: Record<number, number>
   /** Holder units another spawned session runs, issue → unit branch, so an issue's native parent resolves to that branch. */
   holders?: Record<number, string>
+  /** Holder units as `holders` seeds them, each also with its declaration, as a spawned unit has once it declares its flow. */
+  declaredHolders?: Record<number, string>
   /** Each issue's native blockers as GitHub answers them, read at each call; an issue it leaves out has none. */
   blockers?: Record<number, number[]>
   missing?: number[]
@@ -197,6 +209,11 @@ export interface Options {
    * even a retry's wait after a failed gh call wait for the test's clock. Left out, that wait moves the clock itself.
    */
   isSleepInstant?: boolean
+  /**
+   * Keeps the count of failed gh calls when another command runs before the retry's `sleep`, as a retry logged at once through git runs,
+   * and ends a call's failures once that same call succeeds, since another read beside it may succeed while its retry waits.
+   */
+  isGhFailureKept?: boolean
   afterTool?: () => void
   statusGate?: Promise<void>
   failing?: string
@@ -215,6 +232,8 @@ export interface Options {
   readFailurePrefix?: string
   /** Makes reading a present file reject while it returns true for its path, for a fault that comes and goes. */
   failRead?: (path: string) => boolean
+  /** Makes the direct port's read of this chat's engine state reject while it returns true, as a store that cannot be read does; a hook that throws is skipped, so the engine path cannot fail it. */
+  failStateRead?: () => boolean
   /** Refuses a file read under the engine's own process folder, /proc/self/ or /proc/<ownPid>/, with UNHELD, as Claude Code 2.1.334 does. */
   isOwnProcRefused?: boolean
   /** Runs before every file read; the read waits for a returned promise, as one a slow disk holds does. */
@@ -222,7 +241,7 @@ export interface Options {
   /** Fails a stat of this path, as an unreadable ancestor directory does. */
   statFails?: (path: string) => boolean
   /** Fails a file write with the reason returned, asked at each write before it lands, as a write into a directory moved away does; undefined lets it land. */
-  writeFails?: (path: string) => string | undefined
+  writeFails?: (path: string, text: string) => string | undefined
   /** Runs after a file write lands, a lock holder's link included, as another process acting right after it would. */
   afterWrite?: (path: string) => void
   /** Answers an exists of this path: `reject` as an I/O error does, `absent` as a host that cannot see a present file does; undefined leaves it to the files. */
@@ -231,6 +250,8 @@ export interface Options {
   isMissingListFailed?: boolean
   isLoggedOut?: boolean
   isOutsideRepo?: boolean
+  /** Where the discovery walk stops outside a repository, read at each walk: at / (`root`, the default) or at a filesystem boundary (`mount`). */
+  walkStop?: 'root' | 'mount'
   renameFailures?: number
   /** Fails a rename onto this target, asked at each rename, as a full disk does once it fills. */
   renameFails?: (target: string) => boolean
@@ -241,8 +262,12 @@ export interface Options {
   missSessionWrite?: (value: SessionRecord) => boolean
   /** Runs before every session write reaches the store; the write waits for a returned promise, as one held at the record lock's boundary does. */
   beforeSessionWrite?: (value: SessionRecord) => void | Promise<void>
+  /** Runs once a write of the session record landed: one that lost its compare-and-set never reaches it. */
+  afterSessionWrite?: (value: SessionRecord) => void
   watchPaths?: string[]
   isStateAbsent?: boolean
+  /** Keeps a seeded `role: 'coordinator'` on the session record and writes no role record, as a record written before the layer kept the role. */
+  isRoleLegacy?: boolean
   /** Holds the first GitHub issue read until it opens. */
   issueGate?: Promise<void>
   issueLabels?: Record<number, string[]>
@@ -278,7 +303,7 @@ interface Chat { id: string }
 /** A session store value the world holds, at the version the engine would give it. */
 interface HeldSession { value: SessionRecord | undefined; version: number }
 
-interface WorldBoundaries extends Pick<EnginePort, 'files' | 'readCwd' | 'readSessionId' | 'readHerdrEnv' | 'readClaudeDir'> { processes: ProcessPort }
+interface WorldBoundaries extends Pick<EnginePort, 'files' | 'readCwd' | 'readSessionId' | 'readHerdrEnv' | 'readClaudeDir' | 'readAllowRemoteCommands' | 'readEscalationTarget'> { processes: ProcessPort }
 interface LogEntry { text: string; to: UiLogSink }
 interface HerdrCall { argv: string[] }
 
@@ -298,14 +323,22 @@ export interface World {
   directSessionState: Pick<EnginePort, 'readSessionState' | 'writeSessionState'>
   /** The direct-dispatch session store's value now, read with no call, as a dispatch moment takes it. */
   peekSessionState: () => Awaited<ReturnType<EnginePort['readSessionState']>>
-  /** The process state a direct-dispatch port holds as the host holds it: kept across a reload, undefined in a new process. */
-  processState: { value: unknown }
+  /**
+   * The process state a direct-dispatch port holds as the host holds it, per session: kept across a reload, undefined in a new process
+   * and in the session a /clear starts (probed on engine 2.1.341). `value` is the current chat's; `clear` empties every chat's.
+   */
+  processState: { value: unknown; clear: () => void }
+  /** The delegation layer's host-held state, per chat as the process state is. */
+  delegationState: Map<string, unknown>
+  /**
+   * Each loop's context in Messages API form, keyed `<chat id>/<agent id>` (`<chat id>/` for the main loop), placed as the probe recorded it
+   * (https://github.com/cristianosouzapaz/devcontainer-git-starter/issues/923#issuecomment-7614445563): an agent with no entry reads as the engine's deny.
+   */
+  transcripts: Map<string, ApiMessage[]>
   /** The pid of the process the engine runs the mod in now, which /proc/self names: the coordinator's until a test starts another one. */
   ownPid: { value: number }
   /** The Progress view's snapshot a direct-dispatch port holds. */
   progress: { value: ProgressSnapshot | null }
-  /** What `$.session.usage()` answers for when the session began, read live; a set error makes a read with no breakdown, the start's read, throw it. */
-  usage: { startedAt: number; error?: string }
   herdrCalls: HerdrCall[]
   registeredCommands: CommandSpec[]
   registeredTools: Pick<ToolSpec, 'name' | 'isDeferred'>[]
@@ -315,6 +348,8 @@ export interface World {
   commands: string[]
   /** The arguments of each plugin-run command, in order, empty when it took none. */
   commandArgs: string[]
+  /** The context the SessionStart hooks answered after each plugin-run `/clear`, one list per `/clear`, in order, as a harness that runs them records it. */
+  clearStarts: string[][]
   prompts: string[]
   /** Every plugin `$.session.send`, in order: its receiver as the engine spells it, its text, and what the sender's own SendMessage guards answered. */
   sends: Sent[]
@@ -352,7 +387,8 @@ export interface World {
    * @param id - The chat id.
    * @param record - The record.
    */
-  seedChat: (id: string, record: SessionRecord) => void
+  /** Seeds another chat's session; a record with `role: 'coordinator'` makes that chat a coordinator, as `/flow coordinate` does. */
+  seedChat: (id: string, record: SessionRecord & { role?: 'coordinator' }) => void
   views: (FlowView | null)[]
   /** Every live-run display written, in order. */
   liveRuns: (RunView | null)[]
@@ -367,6 +403,13 @@ export interface World {
    * @returns The stream; leaving it aborts a held host lock or a gated command at once.
    */
   spawnDirect: (request: ProcessSpawnRequest) => HookStream<ProcessSpawnChunk, ProcessSpawnResult>
+  /**
+   * Runs work once the world's clock moved on by a delay, for a plugin's own process runner beside the engine.
+   * @param delayMs - The delay.
+   * @param fire - The work.
+   * @returns The timer.
+   */
+  afterDirect: (delayMs: number, fire: () => void) => { cancel: () => void }
   /** The load numbers the session's loads took, as the host's counter holds them, and the number of the load whose view stands. */
 }
 
@@ -465,6 +508,9 @@ const gitAnswers: GitEntry[] = [
     return isLocalBranch(c.graph, branch) ? ok([...isMoved ? [`${tip}\tcommit: work`] : [],
       `${isMoved ? c.graph.cuts?.[branch] ?? '' : tip}\t${created ? `branch: Created from ${created}` : ''}`].join('\n')) : fatal
   } },
+  { name: 'contains', pattern: /^for-each-ref --contains (\S+) --format=%\(refname\) refs\/heads refs\/retired$/, answer: (c, m) => c.graph.commits[m[1] ?? ''] ? ok(listRefs(c.graph)
+    .filter(([name, sha]) => /^refs\/(?:heads|retired)\//.test(name) && listAncestors(c.graph, sha).includes(m[1] ?? '')).map(([name]) => `${name}\n`).join(''))
+    : { exitCode: 129, stdout: '', stderr: `error: malformed object name ${m[1] ?? ''}` } },
   { name: 'show-ref', pattern: /^show-ref --verify --quiet refs\/heads\/(\S+)$/, answer: (c, m) =>
     isLocalBranch(c.graph, m[1] ?? '') ? ok('') : { exitCode: 1, stdout: '' } },
   // why: --ignore-missing skips the revisions after it that git lacks; the ones before it must still resolve.
@@ -472,6 +518,11 @@ const gitAnswers: GitEntry[] = [
     revisionDifference(c, m[1] ?? '', [m[2] ?? '', ...(m[3] ?? '').split(' ').filter(id => id && c.resolve(id))].join(' '), true) },
   { name: 'list', pattern: /^rev-list (--count )?(?:--min-age=(-?\d+) )?(.+) --not (.+)$/, answer: (c, m) =>
     revisionDifference(c, m[3] ?? '', m[4] ?? '', m[1] !== undefined, m[2] === undefined ? undefined : Number(m[2])) },
+  // why: commits come newest first, as the graph adds a commit after its parents, which is a topological order.
+  { name: 'topo-trees', pattern: /^log --topo-order --format=%T (\S+)(?: --not (\S+))?$/, answer: (c, m) => {
+    const listed = revisionDifference(c, m[1] ?? '', m[2] ?? '', false)
+    return listed.exitCode ? listed : ok(listed.stdout.split('\n').filter(Boolean).map(id => c.treeName(c.filesAt(id) ?? {})).join('\n'))
+  } },
   { name: 'count', pattern: /^rev-list --count (\S+)\.\.(\S+)$/, answer: (c, m) => revisionDifference(c, m[2] ?? '', m[1] ?? '', true) },
   { name: 'count-all', pattern: /^rev-list --count (\S+)$/, answer: (c, m) => {
     const id = c.resolve(m[1] ?? '')
@@ -556,6 +607,21 @@ const gitAnswers: GitEntry[] = [
     const patterns = m[3]?.split(' ').map(pattern => pattern.startsWith(':(top,glob)') ? pattern.slice(11) : `${c.prefix}${pattern.replace(/^:\(glob\)/, '')}`) ?? []
     return from && to ? ok(diffFiles(from, to).filter(path => !patterns.length || patterns.some(pattern => matchesGlob(path, pattern)))
       .map(path => `${path}\0`).join('')) : fatal
+  } },
+  // why: the graph stores no modes, so a blob whose text starts `symlink:` or `exec:` is a symlink or an executable entry.
+  { name: 'diff-raw', pattern: /^diff --raw -z --no-renames --no-ext-diff (\S+) (\S+) --$/, answer: (c, m) => {
+    const [from, to] = [c.filesAt(m[1] ?? ''), c.filesAt(m[2] ?? '')]
+    if (!from || !to) return fatal
+    const zero = '0'.repeat(40)
+    const mode = (text: string | undefined) => text === undefined ? '000000' : text.startsWith('symlink:') ? '120000' : text.startsWith('exec:') ? '100755' : '100644'
+    return ok(diffFiles(from, to).sort().map(path => `:${mode(from[path])} ${mode(to[path])} ${from[path] ?? zero} ${to[path] ?? zero} `
+      + `${!from[path] ? 'A' : !to[path] ? 'D' : 'M'}\0${path}\0`).join(''))
+  } },
+  { name: 'merges', pattern: /^rev-list --merges (\S+)\.\.(\S+)$/, answer: (c, m) => {
+    const [from, to] = [c.resolve(m[1] ?? ''), c.resolve(m[2] ?? '')]
+    if (!from || !to) return fatal
+    const reached = new Set(listAncestors(c.graph, from))
+    return ok(listAncestors(c.graph, to).filter(id => !reached.has(id) && (c.graph.commits[id]?.parents.length ?? 0) > 1).map(id => `${id}\n`).join(''))
   } },
   { name: 'index', pattern: /^rev-parse --path-format=absolute --git-path index --show-object-format$/, answer: c => ok(`${c.localRoot === root
     ? `${c.owner[1].common}/index` : `${c.owner[1].common}/worktrees/${c.localRoot.split('/').at(-1)}/index`}\nsha1`) },
@@ -670,6 +736,33 @@ const gitAnswers: GitEntry[] = [
     c.deleteRef(m[1] ?? '')
     return ok('')
   } },
+  // why: Claude Code's worktree creation cuts a new branch from HEAD into a new checkout.
+  { name: 'worktree-add-branch', pattern: /^worktree add -b (\S+) (\S+) HEAD$/, answer: (c, m) => {
+    const [branch = '', path = ''] = [m[1], m[2]]
+    const id = c.resolve('HEAD')
+    if (!id) return fatal
+    // why: git creates the branch in a child process, which exits 255 on a taken name, and checks the path only after, keeping the branch.
+    if (isLocalBranch(c.graph, branch)) return { exitCode: 255, stdout: '' }
+    c.createBranch(branch, id)
+    if (c.worktrees[path] || path === root) return fatal
+    c.setWorktrees({ ...c.worktrees, [path]: { branch } })
+    return ok('')
+  } },
+  { name: 'worktree-lock', pattern: /^worktree lock --reason (\S+) (\S+)$/, answer: (c, m) => {
+    const [reason = '', path = ''] = [m[1], m[2]]
+    const wt = c.worktrees[path]
+    if (!wt || path === root || wt.lockReason !== undefined) return fatal
+    c.setWorktrees({ ...c.worktrees, [path]: { ...wt, lockReason: reason } })
+    return ok('')
+  } },
+  { name: 'worktree-unlock', pattern: /^worktree unlock (\S+)$/, answer: (c, m) => {
+    const wt = c.worktrees[m[1] ?? '']
+    if (!wt || wt.lockReason === undefined) return fatal
+    const unlocked = { ...wt }
+    delete unlocked.lockReason
+    c.setWorktrees({ ...c.worktrees, [m[1] ?? '']: unlocked })
+    return ok('')
+  } },
   { name: 'worktree-add', pattern: /^worktree add --detach (.+) (\S+)$/, answer: (c, m) => {
     const id = c.resolve(m[2] ?? '')
     if (!id || c.worktrees[m[1] ?? ''] || m[1] === root) return fatal
@@ -702,11 +795,20 @@ const gitAnswers: GitEntry[] = [
   { name: 'worktrees', pattern: /^worktree list --porcelain$/, answer: c => ok(Object.entries(c.worktrees)
     .sort(([a], [b]) => { const first = c.main ?? root; return a === first ? -1 : b === first ? 1 : a.localeCompare(b) })
     .map(([path, wt]) => `worktree ${path}\nHEAD ${wt.head ?? c.graph.refs[wt.branch]}\n`
-      + `${wt.branch === 'HEAD' ? 'detached' : `branch refs/heads/${wt.branch}`}\n`).join('\n')) },
+      + `${wt.branch === 'HEAD' ? 'detached' : `branch refs/heads/${wt.branch}`}\n`
+      // why: the line real git prints for a locked worktree, after its branch line, as git 2.39.5 prints it.
+      + (wt.lockReason === undefined ? '' : `locked ${wt.lockReason}\n`)).join('\n')) },
 ]
 
 /** Names every answer that fixture rows must exercise. */
 export const gitAnswerNames = gitAnswers.map(entry => entry.name)
+
+/** The Claude Code configuration directory a world's environment names when a test names none. */
+const claudeDir = '/claude'
+
+/** The ponytail skill a world installs in the user's skills, its opening as the installed SKILL.md opens today. */
+export const ponytailSkillFile = { path: `${claudeDir}/skills/ponytail/SKILL.md`,
+  text: '---\nname: ponytail\ndescription: Forces the laziest solution that actually works.\n---\n\n# Ponytail\n\nYou are a lazy senior developer. Lazy means efficient, not careless. You have\nseen every over-engineered codebase and been paged at 3am for one. The best\ncode is the code never written.\n\n## Persistence\n\nACTIVE EVERY RESPONSE.\n' }
 
 /** The repository root every world runs in. */
 export const root = '/repo'
@@ -751,14 +853,39 @@ export function createGate(): Gate {
 export const scopeFile = (sessionId: string): string => `${records}/delegation/${sessionId}.json`
 
 /**
+ * Names the delegation layer's role record of a coordinator session.
+ * @param sessionId - The coordinator session.
+ * @returns The path.
+ */
+export const coordinatorFile = (sessionId: string): string => `${records}/delegation/${sessionId}.coordinator.json`
+
+/**
+ * Turns a seeded session's `role: 'coordinator'`, the fixtures' spelling of a session the user ran `/flow coordinate` in, into the
+ * layer's role record, and drops the key from the session record.
+ * @param files - The world's files.
+ * @param sessionId - The seeded chat.
+ * @param seeded - The seeded session record.
+ * @param isLegacy - Whether the record keeps the key and gets no role record, as a record written before the layer kept the role.
+ * @returns The session record to seed.
+ */
+function seedRole(files: Pick<Map<string, string>, 'set'>, sessionId: string, seeded: SessionRecord & { role?: 'coordinator' }, isLegacy = false): SessionRecord {
+  if (seeded.role !== 'coordinator' || isLegacy) return seeded
+  files.set(coordinatorFile(sessionId), JSON.stringify({ v: 1, sessionId }))
+  const { role, ...record } = seeded
+  return record
+}
+
+/**
  * Records the world's session as the unit spawn started for issues, as spawn's record leaves it.
  * @param world - The world.
  * @param issues - The issues.
  * @param sessionId - The session spawn started.
+ * @param pathOf - The checkout spawn recorded for each issue, which the host lists the unit by; none records no checkout.
  */
-export function markSpawned(world: Pick<World, 'files' | 'directories'>, issues: number[], sessionId = 'sid'): void {
+export function markSpawned(world: Pick<World, 'files' | 'directories'>, issues: number[], sessionId = 'sid', pathOf?: (issue: number) => string): void {
   for (const issue of issues) {
-    world.files.set(`${records}/spawn/${issue}.json`, JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId, mailEpoch: testEpoch(issue) }))
+    world.files.set(`${records}/spawn/${issue}.json`, JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId, mailEpoch: testEpoch(issue),
+      ...pathOf ? { path: pathOf(issue) } : {} }))
     makeUnitBoxes(world, issue)
   }
 }
@@ -768,7 +895,7 @@ export function markSpawned(world: Pick<World, 'files' | 'directories'>, issues:
  * @param world - The world.
  * @param issue - The issue.
  */
-export function makeUnitBoxes(world: Pick<World, 'directories'>, issue: number): void {
+function makeUnitBoxes(world: Pick<World, 'directories'>, issue: number): void {
   for (const box of ['tmp', 'new', 'cur', 'bad']) world.directories.add(`${records}/mail/${issue}_${testEpoch(issue)}/${box}`)
 }
 
@@ -814,10 +941,29 @@ export const buildStat = (pid: number, start: string): string => `${pid} (claude
 
 /**
  * Names a delegated-commit record.
- * @param key - The commit's change key.
+ * @param key - The record's key.
  * @returns The record's path.
  */
 export const delegatedFile = (key: string): string => `${records}/delegated/${key}.json`
+
+/**
+ * Seeds a session's host record in both buckets a session of the mod stamps: the core's `host/` and the delegation layer's `dhost/`.
+ * @param world - The world.
+ * @param session - The session.
+ * @param text - The record's text.
+ */
+export function seedHostRecord(world: Pick<World, 'files'>, session: string, text: string): void {
+  for (const bucket of ['host', 'dhost']) world.files.set(`${records}/${bucket}/${session}.json`, text)
+}
+
+/**
+ * Removes a session's host record from both buckets.
+ * @param world - The world.
+ * @param session - The session.
+ */
+export function deleteHostRecord(world: Pick<World, 'files'>, session: string): void {
+  for (const bucket of ['host', 'dhost']) world.files.delete(`${records}/${bucket}/${session}.json`)
+}
 
 
 /**
@@ -840,15 +986,16 @@ export function handoffEnvelope(args: string): string {
   return `<command-message>handoff</command-message>\n<command-name>/handoff</command-name>\n<command-args>${args}</command-args>`
 }
 /**
- * Lists the record files written outside the mod's record buckets, so a test proves on disk that no retired bucket is written.
+ * Lists the record files written outside the record buckets in use, so a test proves on disk that no retired bucket is written.
  * @param world - The world.
+ * @param others - The buckets another plugin writes beside the core's.
  * @returns The paths of the files in a bucket the mod does not name.
  */
-export const listStrayRecords = (world: World): string[] => [...world.files.keys()].filter(path => {
+export const listStrayRecords = (world: World, others: readonly string[] = []): string[] => [...world.files.keys()].filter(path => {
   const parts = path.startsWith(`${records}/`) ? path.slice(records.length + 1).split('/') : []
   // why: the record type names these buckets too, but pruning does not sweep them, so they are not in the swept list.
-  const unswept: RecordBucket[] = ['sign', 'log', 'end', 'verify', 'mail']
-  return parts.length > 1 && ![...recordBuckets, ...unswept].includes(parts[0] as RecordBucket)
+  const unswept = ['log', 'end', 'verify']
+  return parts.length > 1 && ![...recordBuckets, ...unswept, ...others].includes(parts[0]!)
 })
 
 /**
@@ -909,11 +1056,13 @@ function ok(stdout: string): GitAnswer { return { exitCode: 0, stdout } }
  * @returns The walk or a failed revision lookup.
  */
 function revisionDifference(context: GitContext, included: string, excluded: string, count: boolean, minAge = Infinity): GitAnswer {
-  const revisions = [...included.split(' '), ...excluded.split(' ')]
+  // why: an empty exclusion is a log with no --not bound, which lists every ancestor, so a planner that drops the bound sees commits below the base.
+  const excludedRefs = excluded ? excluded.split(' ') : []
+  const revisions = [...included.split(' '), ...excludedRefs]
   if (revisions.some(ref => !context.resolve(ref))) return fatal
-  const ancestors = (refs: string) => refs.split(' ').flatMap(ref => listAncestors(context.graph, context.resolve(ref) ?? ''))
-  const omitted = new Set(ancestors(excluded))
-  const ids = [...new Set(ancestors(included))].filter(id => !omitted.has(id) && (context.commitDates.get(id) ?? 0) <= minAge)
+  const ancestors = (refs: string[]) => refs.flatMap(ref => listAncestors(context.graph, context.resolve(ref) ?? ''))
+  const omitted = new Set(ancestors(excludedRefs))
+  const ids = [...new Set(ancestors(included.split(' ')))].filter(id => !omitted.has(id) && (context.commitDates.get(id) ?? 0) <= minAge)
   const order = Object.keys(context.graph.commits)
   return ok(count ? String(ids.length) : ids.sort((a, b) => order.indexOf(b) - order.indexOf(a)).join('\n'))
 }
@@ -1184,18 +1333,29 @@ class WatchedFiles extends Map<string, string> {
  */
 export function createWorld(on: On, checkout: Checkout, options: Options = {}): World {
   const { envFails } = options
+  // why: each world is a fresh load, so no memo keyed by the fake SHAs another test's graph reused answers this one; it renews only the modules the test file imports, since the hooks the engine runs hold their own module instance, which no test state reaches.
+  renewModuleState()
   // why: a test registers each event once, so a failing environment read answers in place of the mock rather than beside it.
   if (envFails) {
     on('env.get', (_$, e) => {
       if (envFails(e.name)) throw new Error(`environment read failed: ${e.name}`)
-      return { value: options.herdrEnv?.[e.name] }
+      return { value: { ...defaultEnv(options), ...options.herdrEnv }[e.name] }
     })
-  } else mock.env(on, options.herdrEnv ?? {})
+  } else mock.env(on, { ...defaultEnv(options), ...options.herdrEnv })
   // why: a getter, so a test moves the session by setting options.cwd.
   const session = { get cwd() { return options.cwd ?? root } }
   const chat = { id: 'sid' }
+  const heldProcess = new Map<string, unknown>()
+  // why: the host holds the process state per session, so the chat a /clear moves to reads it empty.
+  const processState: World['processState'] = {
+    get value() { return heldProcess.get(chat.id) },
+    set value(value: unknown) { heldProcess.set(chat.id, value) },
+    clear: () => { heldProcess.clear() },
+  }
+  const delegationState = new Map<string, unknown>()
   const commands: string[] = []
   const commandArgs: string[] = []
+  const clearStarts: string[][] = []
   const runs: string[] = []
   const herdrCalls: World['herdrCalls'] = []
   const registeredCommands: World['registeredCommands'] = []
@@ -1240,6 +1400,9 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   // why: a Linux host always serves a process its own stat line, so a world shows no Host fault unless a test takes it away.
   files.set('/proc/self/stat', buildStat(coordinatorHost.pid, coordinatorHost.pidStart))
   files.set('/proc/sys/kernel/random/boot_id', `${coordinatorHost.bootId}\n`)
+  // why: the global sync installs ponytail in every user's skills, so a world has it unless a test takes it away.
+  if (!options.herdrEnv?.CLAUDE_CONFIG_DIR && !options.herdrEnv?.HOME) files.set(ponytailSkillFile.path, ponytailSkillFile.text)
+  const transcripts = new Map<string, ApiMessage[]>()
   const engineChat = chat.id
   const sessions = new Map<string, SessionRecord>()
   const held = new Map<string, HeldSession>()
@@ -1251,19 +1414,21 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     info: { 1: { title: 'feat', labels: ['ready-for-agent'] } }, gh: 'connected', ...options.session }
   const { flow: seededFlow, issues, ...record } = seeded
   const initial: SessionRecord = { ...record, unit: options.session?.flow === null ? null : identity } as SessionRecord
-  const seed = options.isStateAbsent ? undefined : initial
+  const seed = options.isStateAbsent ? undefined : seedRole(files, chat.id, initial, options.isRoleLegacy)
   if (seed) sessions.set(chat.id, seed)
-  // why: a holder's unit branch resolves only through its spawn record and the session it names, as spawn writes them.
-  for (const [number, branch] of Object.entries(options.holders ?? {})) {
+  // why: an undeclared holder's unit branch resolves for the core only by its name, and for the layer through its spawn record and the session it names.
+  const holders = [...Object.entries(options.holders ?? {}).map(([number, branch]) => ({ number, branch, isDeclared: false })),
+    ...Object.entries(options.declaredHolders ?? {}).map(([number, branch]) => ({ number, branch, isDeclared: true }))]
+  for (const { number, branch } of holders) {
     const holder = { branch, issues: [Number(number)] }
     files.set(`${records}/s/holder-${number}.json`, JSON.stringify({ ...initial, role: undefined, sessionId: `holder-${number}`,
       info: { [number]: { title: branch, labels: [] } }, unit: holder, units: [{ identity: holder, skills: [], verifyRuns: [], runs: [] }] }))
     markSpawned({ files, directories: created }, [Number(number)], `holder-${number}`)
   }
   const flow = options.session?.flow ?? (options.session?.flow === null ? null : 'small-feature')
-  const ready = flow ? declarationFile(identity).then(path => {
-    files.set(path, JSON.stringify({ v: 1, identity, flow }))
-  }) : Promise.resolve()
+  const declared = holders.filter(each => each.isDeclared).map(({ number, branch }) => ({ branch, issues: [Number(number)] }))
+  const ready = Promise.all([...flow ? [{ identity, flow }] : [], ...declared.map(holder => ({ identity: holder, flow: 'small-feature' }))]
+    .map(async each => { files.set(await declarationFile(each.identity), JSON.stringify({ v: 1, ...each })) })).then(() => undefined)
   const views: (FlowView | null)[] = []
   const liveRuns: (RunView | null)[] = []
   const paneViews: PaneView[] = []
@@ -1299,20 +1464,25 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (expected !== version) return false
     held.set(id, { value, version: version + 1 })
     sessions.set(id, value)
+    options.afterSessionWrite?.(value)
     return true
   }
   const refuseMixed = (): void => {
     if (chat.id === engineChat && held.has(engineChat)) throw new Error('a direct-dispatch port wrote this chat\'s record, which the engine store does not hold')
   }
   const directSessionState: World['directSessionState'] = {
-    readSessionState: async () => readHeld(chat.id),
+    readSessionState: async () => {
+      if (options.failStateRead?.()) throw new Error('EIO: i/o error, session state read')
+      return readHeld(chat.id)
+    },
     writeSessionState: async (value, expected) => {
       if (chat.id === engineChat && engineStore.isWritten) throw new Error('the engine store holds this chat\'s record, which a direct-dispatch port cannot write')
       return writeHeld(chat.id, value, expected)
     },
   }
-  const seedChat: World['seedChat'] = (id, record) => {
+  const seedChat: World['seedChat'] = (id, seededRecord) => {
     if (id === engineChat) throw new Error('the first chat starts from the world options')
+    const record = seedRole(files, id, seededRecord)
     held.set(id, { value: record, version: 1 })
     sessions.set(id, record)
   }
@@ -1330,7 +1500,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (failures.compares > 0) { failures.compares -= 1; return { value: { isSet: false, version: e.ifVersion ?? 0 } } }
     if (options.missSessionWrite?.(e.value)) return { value: { isSet: false, version: e.ifVersion ?? 0 } }
     const written = await next(e)
-    if (written.value?.isSet) { engineStore.isWritten = true; sessions.set(engineChat, e.value) }
+    if (written.value?.isSet) { engineStore.isWritten = true; sessions.set(engineChat, e.value); options.afterSessionWrite?.(e.value) }
     return written
   })
   const clock = mock.clock(on)
@@ -1375,41 +1545,40 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     if (options.allowRemoteCommands === 'unreadable' || options.configFails?.()) throw new Error('config unreadable')
     const remote = options.allowRemoteCommands === undefined ? []
       : [{ key: 'working-agreement.allowRemoteCommands', label: 'Allow remote commands', kind: 'boolean' as const, value: options.allowRemoteCommands, provider: { plugin: 'working-agreement', tier: 'user' as const }, isLocked: false }]
-    return { value: [{ key: 'model', label: 'Model', kind: 'choice', value: (typeof options.configModel === 'function' ? options.configModel() : options.configModel) ?? 'Default (recommended)', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }, ...remote] }
+    const effort = options.escalationEffort === undefined ? []
+      : [{ key: 'working-agreement-delegation.escalationEffort', label: 'Escalation effort', kind: 'choice' as const, value: options.escalationEffort, options: ['high', 'xhigh', 'max'], provider: { plugin: 'working-agreement-delegation', tier: 'user' as const }, isLocked: false }]
+    return { value: [{ key: 'model', label: 'Model', kind: 'choice', value: (typeof options.configModel === 'function' ? options.configModel() : options.configModel) ?? 'Default (recommended)', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }, ...remote, ...effort] }
   })
-  const usage: World['usage'] = { startedAt: 0 }
-  on('session.usage', (_$, e) => {
-    if (usage.error && !e.breakdown) throw new Error(usage.error)
-    // why: only a read with a breakdown is a context read; the plain one reads the start, and its figures are the status line's.
-    return { value: { startedAt: usage.startedAt, context: (e.breakdown ? options.contextUsage?.(e) : undefined) ?? { tokens: 0, window: 200000 }, rateLimits: [] } }
-  })
+  on('session.usage', (_$, e) => ({ value: { startedAt: 0, context: options.contextUsage?.(e) ?? { tokens: 0, window: 200000 }, rateLimits: [] } }))
   on('command.register', (_$, e) => {
     registeredCommands.push(e)
     return { value: { command: e.name } }
   })
-  on('tool.register', async (_$, e) => {
-    await options.beforeToolRegister?.()
+  on('tool.register', async (_$, e, next) => {
+    await options.beforeToolRegister?.(e.name)
     registeredTools.push({ name: e.name, isDeferred: e.isDeferred })
     toolDescriptions.set(e.name, e.description)
-    return { value: { tool: `mcp__working-agreement__${e.name}` } }
+    return { value: { tool: `mcp__${next.origin.plugin}__${e.name}` } }
   })
   // why: a host `sleep` after failed gh calls, with only gh calls between, is a retry's or a read-back's wait: it moves the clock by its length itself, so even a loop mistaken for one ends; any other `sleep` waits for the test's clock, as a poll does.
-  const ghFailures = { pending: 0 }
+  const ghFailures: string[] = []
   const run = async (e: RunCall): Promise<RunAnswer> => {
-    if (e.argv[0] === 'sleep' && ghFailures.pending > 0 && options.isSleepInstant === undefined) {
-      ghFailures.pending -= 1
+    const call = e.argv.join('\0')
+    if (e.argv[0] === 'sleep' && ghFailures.length > 0 && options.isSleepInstant === undefined) {
+      ghFailures.shift()
       await clock.advance(Number(e.argv[1]) * 1000)
       return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    if (e.argv[0] !== 'gh' && e.argv[0] !== 'sleep') ghFailures.pending = 0
+    if (e.argv[0] !== 'gh' && e.argv[0] !== 'sleep' && !options.isGhFailureKept) ghFailures.length = 0
     try {
       const answered = await answerRun(e)
       // why: an answer past the output cap fails at the mod's boundary even when gh exits 0, so its retry or readback wait follows too.
       const isCut = answered.value.stdout.length > outputCapUnits || answered.value.stderr.length > outputCapUnits
-      if (e.argv[0] === 'gh' && (answered.signal !== undefined || answered.value.exitCode !== 0 || isCut)) ghFailures.pending += 1
+      if (e.argv[0] === 'gh' && (answered.signal !== undefined || answered.value.exitCode !== 0 || isCut)) ghFailures.push(call)
+      else if (e.argv[0] === 'gh' && options.isGhFailureKept) ghFailures.splice(0, ghFailures.length, ...ghFailures.filter(failed => failed !== call))
       return answered
     } catch (error) {
-      if (e.argv[0] === 'gh') ghFailures.pending += 1
+      if (e.argv[0] === 'gh') ghFailures.push(call)
       throw error
     }
   }
@@ -1453,7 +1622,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     }
     if (isHostLockArgv(e.argv)) return buildResult(e.argv[2] === 'list' ? hostLocks.list(e.argv) : '', e.argv[2] === 'list' ? 0 : 2)
     // why: the walk runs in the session's directory, the checkout's root, which holds a .git unless the world is outside a repository.
-    if (e.argv[0] === 'perl' && e.argv[1]?.endsWith('/scripts/git-discovery.pl')) return buildResult(options.isOutsideRepo ? 'absent root\n' : `unreadable ${root}/.git\n`)
+    if (e.argv[0] === 'perl' && e.argv[1]?.endsWith('/scripts/git-discovery.pl')) return buildResult(options.isOutsideRepo ? `absent ${options.walkStop ?? 'root'}\n` : `unreadable ${root}/.git\n`)
     if (e.argv[0] === 'tail') return buildResult((options.spawnOutput ?? '').replace(/\n$/, '').split('\n').slice(-4).join('\n'))
     if (e.argv[0] === 'sh') return buildResult(options.spawnOutput ?? '')
     if (e.argv[0] === 'claude') {
@@ -1765,7 +1934,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     await Promise.race([gate, new Promise<void>(resolve => { if (signal.aborted) resolve(); else signal.addEventListener('abort', () => { resolve() }, { once: true }) })])
   }
   const spawnCommand = async (argv: readonly string[], signal: AbortSignal): Promise<ProcessSpawnResult> => {
-    runs.push(JSON.stringify(argv.slice(6)))
+    runs.push(JSON.stringify(argv.slice(7)))
     if (options.spawnGate) {
       const stopped: { resolve?: () => void } = {}
       const abort = () => stopped.resolve?.()
@@ -1820,8 +1989,21 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
    * Lists the directories the world holds whether or not a file lives under them.
    * @returns The paths.
    */
-  const listKnownDirectories = (): string[] => ['/', '/tmp', root, common, session.cwd, ...Object.keys(checkout.worktrees ?? {}),
+  // why: a container always holds its project root, where the live-copy marker is read, as the image creates it.
+  const listKnownDirectories = (): string[] => ['/', '/tmp', '/workspace', root, common, session.cwd, ...Object.keys(checkout.worktrees ?? {}),
     ...Object.keys(options.repositories ?? {}), ...Object.values(options.repositories ?? {}).map(repo => repo.common)]
+  /**
+   * Tells whether a path lies under a file, which the host answers with ENOTDIR rather than as missing.
+   * @param path - The path.
+   * @returns Whether an ancestor is a file.
+   */
+  const isUnderFile = (path: string): boolean => path.split('/').slice(1, -1).some((_, index, parts) => files.has(`/${parts.slice(0, index + 1).join('/')}`))
+  /**
+   * Words the error of a path the world does not hold, as the host words it.
+   * @param path - The path.
+   * @returns The error.
+   */
+  const missing = (path: string): Error => new Error(isUnderFile(path) ? `ENOTDIR: not a directory, '${path}'` : `no such file: ${path}`)
   const boundaries = {
     // why: a direct port runs commands through the production collector over the world's spawn, as the entry file's port does.
     processes: { run: (argv, init) => runSpawned({ spawn: request => spawnDirect(request), after: afterOnClock }, argv, init) },
@@ -1834,7 +2016,7 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
         if (link && link[1] === null) return { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true }
         const realPath = link ? `${link[1]}${path.slice(link[0].length)}` : path
         const isDirectory = listKnownDirectories().includes(realPath) || created.has(realPath) || [...files.keys()].some(file => file.startsWith(`${realPath}/`))
-        if (!isDirectory && !files.has(realPath)) throw new Error(`no such file: ${path}`)
+        if (!isDirectory && !files.has(realPath)) throw missing(path)
         return { kind: isDirectory ? 'dir' as const : 'file' as const, realPath, size: 0, mtimeMs: modified.get(realPath) ?? clock.now(), isLink: !!link }
       },
       exists: async path => {
@@ -1845,13 +2027,13 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       read: async path => {
         await options.beforeRead?.(path)
         const text = files.get(path)
-        if (text === undefined) throw new Error(`no such file: ${path}`)
+        if (text === undefined) throw missing(path)
         if ((options.readFailurePrefix && path.startsWith(options.readFailurePrefix)) || options.failRead?.(path)) throw new Error(`EIO: i/o error, read '${path}'`)
         if (isOwnProc(path)) throw new Error(`UNHELD: ${path}`)
         return text
       },
       write: async (path, text) => {
-        const refused = options.writeFails?.(path)
+        const refused = options.writeFails?.(path, text)
         if (refused !== undefined) throw new Error(refused)
         files.set(path, text)
         options.afterWrite?.(path)
@@ -1860,22 +2042,40 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
       list: async directory => {
         await options.beforeList?.(directory)
         if ((options.listFailurePrefix && directory.startsWith(options.listFailurePrefix)) || options.listFails?.(directory)) throw new Error('listing failed')
-        // why: a directory the world knows exists, or that holds a file or a made directory, lists as the engine's listing of an existing directory does.
+        // why: a path that is a file lists as no directory, as the host's listing fails with ENOTDIR.
+        if (files.has(directory)) throw new Error(`ENOTDIR: not a directory, scandir '${directory}'`)
+        const links = Object.keys(options.symlinks ?? {})
+        // why: a directory the world knows exists, or that holds a file, a link or a made directory, lists as the engine's listing of an existing directory does.
         if (options.isMissingListFailed && !listKnownDirectories().includes(directory) && !created.has(directory)
-          && ![...files.keys(), ...created].some(path => path.startsWith(`${directory}/`))) throw new Error(`no such directory: ${directory}`)
-        const names = [...new Set([...files.keys(), ...created].filter(path => path.startsWith(`${directory}/`)).map(path => path.slice(directory.length + 1).split('/')[0]!))]
-        const entries = names.map(name => files.has(`${directory}/${name}`)
-          ? { name, kind: 'file' as const, isLink: false, size: files.get(`${directory}/${name}`)?.length ?? 0,
-            mtimeMs: modified.get(`${directory}/${name}`) ?? clock.now() }
-          // why: the engine's listing gives no time for a directory; only a stat does.
-          : { name, kind: 'dir' as const, isLink: false, size: 0, mtimeMs: 0 })
+          && ![...files.keys(), ...created, ...links].some(path => path.startsWith(`${directory}/`))) throw new Error(`no such directory: ${directory}`)
+        // why: the root's own path already ends in the slash that parts every other directory from its entries.
+        const prefix = directory === '/' ? directory : `${directory}/`
+        const names = [...new Set([...files.keys(), ...created, ...links].filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length).split('/')[0]!))]
+        const entries = names.map(name => links.includes(`${prefix}${name}`)
+          // why: the engine lists a symbolic link as other with isLink, whatever it leads to.
+          ? { name, kind: 'other' as const, isLink: true, size: 0, mtimeMs: 0 }
+          : files.has(`${prefix}${name}`)
+            ? { name, kind: 'file' as const, isLink: false, size: files.get(`${prefix}${name}`)?.length ?? 0,
+              mtimeMs: modified.get(`${prefix}${name}`) ?? clock.now() }
+            // why: the engine's listing gives no time for a directory; only a stat does.
+            : { name, kind: 'dir' as const, isLink: false, size: 0, mtimeMs: 0 })
         options.afterList?.(directory)
         return entries
       },
     },
     readHerdrEnv: async () => ({ environment: options.herdrEnv?.HERDR_ENV, paneId: options.herdrEnv?.HERDR_PANE_ID, socketPath: options.herdrEnv?.HERDR_SOCKET_PATH }),
     readCwd: async () => session.cwd,
-    readClaudeDir: async () => options.herdrEnv?.CLAUDE_CONFIG_DIR,
+    // why: the setting as the world's /config row serves it, read as the real port reads it: unset or off is false, a failed read null.
+    readAllowRemoteCommands: async () => options.allowRemoteCommands === 'unreadable' || options.configFails?.() ? null : options.allowRemoteCommands === true,
+    // why: the rows as the world's /config serves them, read as the real port reads them: a failed listing or an unknown effort rejects.
+    readEscalationTarget: async () => {
+      if (options.configFails?.()) throw new Error('no implementation for config.list')
+      const effort: unknown = options.escalationEffort
+      if (effort !== undefined && effort !== 'high' && effort !== 'xhigh' && effort !== 'max') throw new Error(`the escalation effort row holds ${JSON.stringify(effort)}`)
+      const model = typeof options.configModel === 'function' ? options.configModel() : options.configModel
+      return { model: model ?? 'default', ...effort === 'xhigh' || effort === 'max' ? { effort } : {} }
+    },
+    readClaudeDir: async () => options.herdrEnv?.CLAUDE_CONFIG_DIR || (options.herdrEnv?.HOME ? `${options.herdrEnv.HOME}/.claude` : defaultEnv(options).CLAUDE_CONFIG_DIR),
     readSessionId: async () => { options.beforeSessionId?.(); return chat.id },
   } satisfies World['boundaries']
   on('fs.stat', async (_$, e) => ({ value: await boundaries.files.stat(e.path) }))
@@ -1890,24 +2090,54 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
   on('classic.Stop', () => ({}))
   on('classic.StopFailure', () => ({}))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.run', (_$, e) => {
+  on('session.messages', (_$, e) => ({ value: readTranscript(transcripts, chat.id, e.agentId, e.as === 'api') }))
+  // why: a manual /compact leaves only its summary, with no skill text re-attached (A1, issuecomment-7615336442).
+  on('session.compact', (_$, e) => {
+    const text = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.'
+    transcripts.set(`${chat.id}/${e.agentId ?? ''}`, [{ role: 'user', content: [{ type: 'text', text }] }])
+    return { messages: [{ role: 'user', text, toolUses: [] }] }
+  })
+  on('command.run', async (_$, e) => {
     if (e.command === options.failedCommand) throw new Error(`${e.command} failed`)
     commands.push(e.command)
     commandArgs.push(e.args ?? '')
+    // why: a typed skill command puts the skill's text in the main context as user text (probe 2026-12-11, issuecomment-7614445563); a hook's $ raises no skill.prompt, so a test that needs it starts the skill too.
+    const body = await readSkillBody(boundaries.files, await boundaries.readClaudeDir(), e.command)
+    if (body !== undefined) appendMessage(transcripts, `${chat.id}/`, { role: 'user', content: [{ type: 'text', text: `Base directory for this skill: ${body.directory}\n\n${body.text}` }] })
     return {}
   })
   on('ui.log', (_$, e, next) => { logs.push({ text: e.text, to: e.to }); return next(e) })
   on('ui.notify', (_$, e) => { notifications.push(e.text); return { value: { isSent: true, channel: 'terminal_bell' } } })
   on('ui.toast', (_$, e) => { toasts.push(e.text); return { value: undefined } })
   on('ui.open', (_$, e) => { opened.push({ id: e.id, title: e.title, closeOnEscape: e.closeOnEscape }); return { value: { isPlaced: true } } })
-  on('tool.call', (_$, e) => {
+  on('tool.call', async (_$, e) => {
     // why: the mod judges a handoff document on disk, so a write tool leaves its file as the real one does.
-    const call = e as unknown as { tool: string; file_path?: unknown; content?: unknown }
+    const call = e as unknown as { tool: string; file_path?: unknown; content?: unknown; skill?: unknown; subagent_type?: unknown; prompt?: unknown }
+    // why: a fork's api read opens on the parent's Agent tool_use with no inherited prefix (probe 2026-12-11, issuecomment-7614445563, and A1, issuecomment-7615336442).
+    if (call.tool === 'Agent' && call.subagent_type === 'fork') {
+      const agentId = `fork-${e.tool_use_id}`
+      transcripts.set(`${chat.id}/${agentId}`, [
+        { role: 'assistant', content: [{ type: 'tool_use', id: e.tool_use_id, name: 'Agent', input: { subagent_type: 'fork', prompt: call.prompt } }] },
+        { role: 'user', content: [{ type: 'text', text: `<fork-boilerplate>You are a worker fork.</fork-boilerplate>\n\n${String(call.prompt)}` }] },
+      ])
+      appendResult(transcripts, `${chat.id}/`, { type: 'tool_result', tool_use_id: e.tool_use_id, content: 'forked' })
+      return { result: { status: 'started', agentId } }
+    }
     if (['Write', 'Edit', 'MultiEdit'].includes(call.tool) && typeof call.file_path === 'string') {
       files.set(call.file_path, typeof call.content === 'string' ? call.content : files.get(call.file_path) ?? '')
       modified.set(call.file_path, clock.now())
     }
     options.afterTool?.()
+    const loop = `${chat.id}/${e.agentId ?? ''}`
+    const name = call.tool === 'Skill' ? String(call.skill).split(':').pop() ?? '' : ''
+    const body = name ? await readSkillBody(boundaries.files, await boundaries.readClaudeDir(), name) : undefined
+    if (!body) {
+      appendResult(transcripts, loop, { type: 'tool_result', tool_use_id: e.tool_use_id, content: 'written' })
+      return { result: 'written' }
+    }
+    // why: a Skill call's text follows the call's result as user text in the same message, never inside the result (probe 2026-12-11, issuecomment-7614445563); callModel raises its skill.prompt, which a hook's $ cannot.
+    appendResult(transcripts, loop, { type: 'tool_result', tool_use_id: e.tool_use_id, content: `Launching skill: ${name}` })
+    appendResult(transcripts, loop, { type: 'text', text: `Base directory for this skill: ${body.directory}\n\n${body.text}` })
     return { result: 'written' }
   })
   on('skill.prompt', (_$, e) => ({ text: e.text }))
@@ -1958,8 +2188,8 @@ export function createWorld(on: On, checkout: Checkout, options: Options = {}): 
     return { turnId: e.turnId }
   })
   on('classic.UserPromptSubmit', () => ({}))
-  return { ready, answeredEntries, herdrActivity, nativeParents, approveConfig, boundaries, directSessionState, processState: { value: undefined }, ownPid, progress: { value: null }, usage, herdrCalls, registeredCommands, registeredTools, toolDescriptions,
-    commands, commandArgs, prompts, sends, guards, suggestions, shownSuggestions, box, fills, fillBox, busy, clock, files, directories: created, modified, runs, chat, sessions, seedChat, views, liveRuns, paneViews, opened, logs, notifications, toasts, hostLocks, spawnDirect, peekSessionState: () => readHeld(chat.id) }
+  return { ready, answeredEntries, herdrActivity, nativeParents, approveConfig, boundaries, directSessionState, processState, delegationState, ownPid, progress: { value: null }, herdrCalls, registeredCommands, registeredTools, toolDescriptions,
+    transcripts, commands, commandArgs, clearStarts, prompts, sends, guards, suggestions, shownSuggestions, box, fills, fillBox, busy, clock, files, directories: created, modified, runs, chat, sessions, seedChat, views, liveRuns, paneViews, opened, logs, notifications, toasts, hostLocks, spawnDirect, afterDirect: afterOnClock, peekSessionState: () => readHeld(chat.id) }
 }
 
 /**
@@ -1983,7 +2213,7 @@ export async function dispatchCommand<T>(run: () => Promise<T>): Promise<T> {
  * @param world - The test boundaries and observed state.
  * @returns A port whose spawns the world answers.
  */
-export function createTestPort(world: World): EnginePort {
+export function createTestPort(world: World): CorePort {
   const stale: { value: unknown } = { value: undefined }
   return {
     ...world.boundaries, ...world.directSessionState, cause: 'test',
@@ -1995,17 +2225,30 @@ export function createTestPort(world: World): EnginePort {
       world.processState.value = JSON.parse(JSON.stringify(change(world.processState.value))) as unknown
       return world.processState.value as ReturnType<typeof change>
     },
+    readDelegationState: async () => world.delegationState.get(world.chat.id),
+    updateDelegationState: async change => {
+      const next = JSON.parse(JSON.stringify(change(world.delegationState.get(world.chat.id)))) as unknown
+      world.delegationState.set(world.chat.id, next)
+      return next as ReturnType<typeof change>
+    },
     logDebug: text => { world.logs.push({ text, to: 'debug' }) },
     // why: a direct port waits for a host lock and runs a command as the engine's would, through the world's answers.
     processes: { ...world.boundaries.processes, spawn: request => world.spawnDirect(request) },
-    clock: { sleep: delayMs => world.clock.sleep(delayMs) },
+    // why: the engine's sleep rejects once its signal aborts, and a run view waits for its painter to end that way.
+    clock: { sleep: (delayMs, signal) => new Promise((resolve, reject) => {
+      const abort = (): void => { reject(new Error('the sleep was aborted')) }
+      if (signal.aborted) abort()
+      signal.addEventListener('abort', abort, { once: true })
+      void world.clock.sleep(delayMs).then(resolve, reject)
+    }) },
     now: async () => world.clock.now(), repeat: () => {}, defer: (work, delayMs = 0) => { if (delayMs > 0) void world.clock.sleep(delayMs).then(work); else work() },
     readPluginRoot: async () => '/plugin', readContext: async () => ({ window: 200000 }),
-    readSessionStart: async () => {
-      if (world.usage.error) throw new Error(world.usage.error)
-      return world.usage.startedAt
-    },
-    readModel: async () => null, readAllowRemoteCommands: async () => false, readView: async () => world.views.at(-1) ?? null,
+    readLoopMessages: async agentId => readTranscript(world.transcripts, world.chat.id, agentId, true) as ApiMessage[] | { deny: string },
+    readModel: async () => null,
+    // why: the world has no engine, so op 1 runs the core's own answer on a port of the same world, as the core's hook does.
+    readFlow: args => answerFlow(createTestPort(world), args),
+    readGateRun: runId => readRun(createTestPort(world), runId), readGateVerdict: gate => readTreeVerdict(createTestPort(world), gate),
+    enqueueGateRun: request => enqueueRun(createTestPort(world), request), releaseUnit: args => releaseUnit(createTestPort(world), args), applyUserStep: args => applyUserStep(createTestPort(world), args), writeIssue: args => writeThroughIssueTool(createTestPort(world), args), readView: async () => world.views.at(-1) ?? null,
     writeView: async view => {
       checkRows(view)
       world.views.push(view)
@@ -2021,12 +2264,80 @@ export function createTestPort(world: World): EnginePort {
     writeLiveRun: async run => { world.liveRuns.push(run) }, readPaneView: async () => world.paneViews.at(-1) ?? 'flow',
     writePaneView: async view => { world.paneViews.push(view) },
     readProgress: async () => world.progress.value, updateProgress: async change => { world.progress.value = change(world.progress.value) }, openPane: async closeOnEscape => { world.opened.push({ id: 'working-agreement', title: 'Flow', closeOnEscape }) }, copy: async () => ({ isCopied: true }),
-    runSlashCommand: async () => {}, submitPrompt: async text => { checkOwnPrompt(text) }, suggestPrompt: async () => false,
+    runSlashCommand: async () => {}, submitPrompt: async text => { checkOwnPrompt(text) },
     readPrompt: async () => world.box.text,
     fillPrompt: async text => { try { return world.fillBox({ text, mode: 'append' }) } catch (error) { return { thrown: error instanceof Error ? error.message : String(error) } } },
-    registerSurface: async () => {},
+    registerSurface: async () => {}, registerTool: async () => {},
     notify: async text => { world.notifications.push(text) }, toast: text => { world.toasts.push(text) },
     // why: a direct port runs beside the engine, which raises no guard for it.
     sendToSession: async (sessionId, text) => { world.sends.push({ to: sessionId, text, deny: undefined, decision: undefined }); return { isDelivered: true } },
   }
+}
+
+/**
+ * Names the environment a world's engine reads when a test names no configuration directory: the one the world installs the skills in.
+ * @param options - The world's options: its session and the test's environment.
+ * @returns The default variables, none when the test names a directory or a home, or the session is a coordinator.
+ */
+function defaultEnv(options: Options): Record<string, string> {
+  // why: a coordinator writes no code, so it needs no ponytail; a directory there would turn its unit transcript reads from unknown to absent.
+  return options.herdrEnv?.CLAUDE_CONFIG_DIR || options.herdrEnv?.HOME || options.session?.role === 'coordinator' ? {} : { CLAUDE_CONFIG_DIR: claudeDir }
+}
+
+/**
+ * Reads an installed skill as the engine renders it: its body without the frontmatter, and its directory.
+ * @param files - The world's files.
+ * @param directory - The configuration directory.
+ * @param skill - The skill's name.
+ * @returns The body and the directory, or undefined when the user's skills hold no such skill.
+ */
+async function readSkillBody(files: WorldBoundaries['files'], directory: string | undefined, skill: string): Promise<{ text: string; directory: string } | undefined> {
+  const folder = `${directory}/skills/${skill}`
+  const text = await files.read(`${folder}/SKILL.md`).catch(() => undefined)
+  return text === undefined ? undefined : { text: text.replace(/^---\n[\s\S]*?\n---\n/, '').trimStart(), directory: folder }
+}
+
+/**
+ * Appends a message to a loop's context, opening the loop when it has none.
+ * @param transcripts - The world's contexts.
+ * @param loop - The loop's key.
+ * @param message - The message.
+ */
+export function appendMessage(transcripts: Map<string, ApiMessage[]>, loop: string, message: ApiMessage): void {
+  transcripts.set(loop, [...transcripts.get(loop) ?? [], message])
+}
+
+/**
+ * Appends a block to the user message that answers the loop's newest assistant message, as the engine pairs results with their calls.
+ * @param transcripts - The world's contexts.
+ * @param loop - The loop's key.
+ * @param block - The tool result or text.
+ */
+function appendResult(transcripts: Map<string, ApiMessage[]>, loop: string, block: ApiMessage['content'][number]): void {
+  const messages = transcripts.get(loop) ?? []
+  const last = messages.at(-1)
+  if (last?.role === 'user' && messages.at(-2)?.role === 'assistant') transcripts.set(loop, [...messages.slice(0, -1), { ...last, content: [...last.content, block] }])
+  else appendMessage(transcripts, loop, { role: 'user', content: [block] })
+}
+
+/**
+ * Answers a session.messages read from a world's contexts: the newest 4096 messages, in Messages API form or as rows; the engine's deny for
+ * an agent the world holds no context for.
+ * @param transcripts - The world's contexts.
+ * @param chatId - The session whose loops are read.
+ * @param agentId - The agent, absent for the main loop.
+ * @param isApi - Whether the Messages API form is read.
+ * @returns The messages, the rows, or the deny.
+ */
+function readTranscript(transcripts: Map<string, ApiMessage[]>, chatId: string, agentId: string | undefined, isApi: boolean): ApiMessage[] | SessionMessage[] | { deny: string } {
+  const messages = transcripts.get(`${chatId}/${agentId ?? ''}`) ?? (agentId === undefined ? [] : undefined)
+  if (!messages) return { deny: `agent ${agentId} has no conversation this session can read` }
+  const newest = structuredClone(messages.slice(-4096))
+  return isApi ? newest : newest.map(message => ({
+    role: message.role,
+    text: message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n'),
+    toolUses: message.content.flatMap(block => block.type === 'tool_use' ? [{ tool_use_id: block.id, tool: block.name, input: block.input as Record<string, unknown> }] : []),
+    toolResults: message.content.flatMap(block => block.type === 'tool_result'
+      ? [{ tool_use_id: block.tool_use_id, text: typeof block.content === 'string' ? block.content : '', isError: block.is_error === true }] : []),
+  })) as SessionMessage[]
 }

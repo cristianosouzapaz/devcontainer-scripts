@@ -1,5 +1,8 @@
-/** A read that failed: the record or fact it read, whether that names more than one, why it failed, and the command or path that verifies it. */
-export interface ReadFailure { what: string; isPlural?: boolean; error: string; check: string }
+/**
+ * A read that failed: the record or fact it read, whether that names more than one, why it failed, and the command or path that verifies
+ * it; or a refusal whose error says all, worded as it is, since what it read was read.
+ */
+export interface ReadFailure { what: string; isPlural?: boolean; error: string; check: string; isVerbatim?: boolean }
 
 /** A judgement that holds. */
 interface Yes { kind: 'yes' }

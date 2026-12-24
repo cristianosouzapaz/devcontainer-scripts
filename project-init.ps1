@@ -28,6 +28,11 @@
     interactive answer. Omitted entirely, the prompt is shown.
     Only honoured with the VS Code Container Tools extension installed.
 
+.PARAMETER Start
+    How to start the generated project: vscode (bring it up and open it in VS Code attached
+    to it), headless (bring it up and name its ssh command) or none (print the devkit
+    commands). Omitted, it is asked, and none when the input is redirected.
+
 .EXAMPLE
     .\project-init.ps1
     .\project-init.ps1 -DestinationPath "X:\workspaces\docker\project-app" -ProjectName "project-app"
@@ -52,7 +57,11 @@ param(
     # No ValidateNotNullOrEmpty: an empty string is the meaningful "no pin"
     # answer, and passing it is how a non-interactive caller skips the prompt.
     [Parameter(Mandatory = $false)]
-    [string]$DockerContext
+    [string]$DockerContext,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('vscode', 'headless', 'none')]
+    [string]$Start
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,6 +83,7 @@ $CodingAgentPacksPath    = Join-Path -Path $PSScriptRoot -ChildPath "scripts/set
 . "$PSScriptRoot/init/vscode.ps1"
 . "$PSScriptRoot/init/repos.ps1"
 . "$PSScriptRoot/init/extra-folders.ps1"
+. "$PSScriptRoot/init/start.ps1"
 
 if ($MyInvocation.InvocationName -ne '.') {
 
@@ -132,13 +142,18 @@ Write-Section "DevContainer Configuration"
 try {
     Copy-ConfigurationFiles -Source $SourceDevContainerPath -Destination $DestinationPath `
         -ProjectName $ProjectName -UseCompose $useCompose -SelectedEntries $selectedEntries -Entries $entryManifest `
-        -CodingAgents $codingAgents -RepoList $repoList -ExtraFolders $extraFolders -SecretsPath $SecretsPath `
+        -CodingAgents $codingAgents -RepoList $repoList -ExtraFolders $extraFolders `
         -GitUser $gitIdentity.User -GitEmail $gitIdentity.Email
 
     # Not part of copying the devcontainer templates: this writes the editor's
     # own settings, outside .devcontainer, and must not inherit that step's
     # "only if the template exists" condition.
     Set-DockerContextInSettings -Destination $DestinationPath -DockerContext $DockerContext
+
+    # The secrets path is a machine binding: it goes to this PC's machine config, keyed by
+    # context, and the definition carries only its ${localEnv:DEVKIT_SECRETS_PATH} placeholder.
+    Set-MachineConfig -DockerContext $DockerContext -SecretsPath $SecretsPath -ProjectName $ProjectName -ExtraFolders $extraFolders
+    Set-ProjectFolder -ProjectName $ProjectName -Destination $DestinationPath
 
     Write-Section "Setup Completed"
     Write-Message "Destination : $DestinationPath" -Level "Info"
@@ -156,9 +171,9 @@ try {
     # before the generation output would be scrolled off the screen by it.
     [void](Test-PathCoherence -SecretsPath $SecretsPath -ExtraFolders $extraFolders)
 
+    $startCode = Start-InitializedProject -ProjectName $ProjectName -DockerContext $DockerContext -Start $Start
     Write-Host ""
-    Write-Message "Open the folder in VS Code to start the devcontainer." -Level "Success"
-    Write-Host ""
+    exit $startCode
 } catch {
     Write-Section "Error"
     Write-Message $_.Exception.Message -Level "Error"

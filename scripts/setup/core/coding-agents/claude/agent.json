@@ -6,6 +6,7 @@
   "herdrIntegration": true,
   "loginHint": "claude auth login",
   "credential": { "env": "CLAUDE_CONFIG_DIR", "dir": ".claude", "file": ".credentials.json" },
+  "sessionStores": ["projects", "file-history"],
   "skillsCliAgent": "claude-code",
   "skills": { "path": ".claude/skills", "mode": "symlink" },
   "rules": { "path": ".claude/rules", "mode": "symlink" },

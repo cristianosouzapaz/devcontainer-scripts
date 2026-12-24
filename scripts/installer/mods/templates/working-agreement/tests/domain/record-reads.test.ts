@@ -4,7 +4,7 @@ import { test } from '../support/kit'
 import { tickMs } from '../../hooks/core/timing'
 import { listRecordNames } from '../../hooks/core/record-store'
 import { readJson } from '../../hooks/lib/json'
-import { buildChangedCheckout, buildSavedSession, buildVerifyRun, modToolNames, noFlow, verifyFile } from '../support/builders'
+import { buildChangedCheckout, buildSavedSession, buildVerifyRun, coreToolNames, noFlow, verifyFile } from '../support/builders'
 import { readCurrentStep, readPromptContext } from '../support/helpers'
 import { createTestPort, createWorld, records, root } from '../support/world'
 import type { Options } from '../support/world'
@@ -86,7 +86,7 @@ for (const [failure, text, options] of [
     world.files.set(`${records}/s/sid.json`, text === 'mirror' ? mirror : text)
     await $.session.start({ cwd: root, surface: null, isInteractive: false })
     expect(world.registeredCommands.map(command => command.name)).toContain('flow')
-    expect(world.registeredTools.map(tool => tool.name).sort()).toEqual([...modToolNames].sort())
+    expect(world.registeredTools.map(tool => tool.name).sort()).toEqual([...coreToolNames].sort())
     expect(world.sessions.get('sid')).toBeUndefined()
     world.files.set(`${records}/s/sid.json`, mirror)
     delete start.readFailurePrefix

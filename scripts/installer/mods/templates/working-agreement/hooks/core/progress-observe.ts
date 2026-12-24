@@ -6,22 +6,23 @@ import { describeReadFailure } from '../domain/read-direction'
 import { isIntegratedChild } from '../domain/requirements'
 import type { ChildUnit } from '../domain/step-states'
 import { hasMovedSinceCut, judgeAncestry, readGitText, readLocalBranchTips } from '../lib/git'
-import { isLiveIssue, readAncestors, readBlockersOf, readChildren, readDescendants, readDescendantsOf, readIssueTitles, readOpenRoadmaps } from '../lib/hierarchy'
+import { isLiveIssue, readAncestors, readBlockersOf, readChildren, readDescendants, readDescendantsOf, readOpenRoadmaps } from '../lib/hierarchy'
 import type { HierarchyIssue, HierarchyNode } from '../lib/hierarchy'
 import { fail, settle, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { listUnsettled, readSettleContext, walkToHolder } from './hierarchy'
-import type { Holder, Resolver, SettleContext } from './hierarchy'
+import { listUnsettled, readSettleContext } from './hierarchy'
+import { walkToHolder } from './hierarchy-pure'
+import type { SettleContext } from './hierarchy'
+import type { Holder, Resolver } from './hierarchy-pure'
 import { readBranchChildren } from './integration'
 import { createDeliveredContext, describeConflict, judgeDeliveredLabel } from './delivered-label'
 import type { DeliveredContext } from './delivered-label'
-import { judgeStartBase } from './issue-start'
-import type { StartReads } from './issue-start'
-import { readLiveUnits } from './live-units'
-import { readUnitHost } from './unit-host'
+import { judgeStartBase } from './start-base'
+import type { StartReads } from './start-base'
 import { readUnitFact, resolveUnitBranch } from './unit-state'
-import type { ResolveOptions, UnitBranch, UnitFactRead } from './unit-state'
+import type { UnitFactRead } from './unit-state'
+import type { ResolveOptions, UnitBranch } from './unit-state-pure'
 
 /** One commit of a first-parent chain: its id, its parents and its subject. */
 interface ChainEntry { sha: string; parents: string[]; subject: string }
@@ -67,7 +68,7 @@ interface BlockerReads {
 /** What an observation asks its caller: to count its node steps, and whether the tree it read is unchanged since the last full model. */
 export interface ObserveHooks {
   onProgress: (done: number, total: number) => Promise<void>
-  /** Answers true to skip the git phase, given the tree's key: the roadmaps, the branch tips, the tree, its blockers, and the running units and open PRs when the tree carries delivered. */
+  /** Answers true to skip the git phase, given the tree's key: the roadmaps, the branch tips, the tree, its blockers, and the open PRs when the tree carries delivered. */
   isUnchanged: (treeKey: string) => Promise<boolean>
 }
 
@@ -111,30 +112,20 @@ async function observeRoot(port: EnginePort, rootIssue: HierarchyIssue, base: Pr
   const root = rootIssue.number
   const tips = await readLocalBranchTips(port.processes)
   if (!tips) return fail('the local branches are unreadable (`git for-each-ref refs/heads`): git cannot list the refs')
-  // why: one batched host read per observation, not one per node and blocker; a failed batch answers each with its failure.
-  const host = await readUnitHost(port)
-  const listed = host ? await settle(host.list(port)) : null
-  const known: ResolveOptions = { tips, ...listed ? { listed } : {} }
-  const titles = new Map<number, string>()
-  const titleRead: { failure?: string } = {}
-  const optionsOf = (issue: number): ResolveOptions => {
-    const title = titles.get(issue)
-    if (title !== undefined) return { ...known, title }
-    return titleRead.failure === undefined ? known : { ...known, titleFailure: titleRead.failure }
-  }
+  const known: ResolveOptions = { tips }
   const branches = new Map<number, Promise<UnitBranch>>()
-  const resolve: Resolver = issue => branches.get(issue) ?? (branches.set(issue, resolveUnitBranch(port, issue, optionsOf(issue))), branches.get(issue) as Promise<UnitBranch>)
+  const resolve: Resolver = issue => branches.get(issue) ?? (branches.set(issue, resolveUnitBranch(port, issue, known)), branches.get(issue) as Promise<UnitBranch>)
   const trunkRead = await resolve(root)
   if (trunkRead.kind === 'unknown') return fail(trunkRead.reason)
   const trunk = trunkRead.kind === 'found' ? trunkRead.value.branch : null
   const forest = await readDescendants(port.processes, root)
   if (!forest.isOk) return forest
-  const context = await readSettleContext(port)
+  const context = await readSettleContext(port, resolve)
   if (!context.isOk) return context
-  const settleContext: SettleContext = { ...context.value, resolve }
+  const settleContext: SettleContext = context.value
   const nodes = new Map<number, HierarchyNode>()
   const around: { reads?: BlockerReads } = {}
-  const start: StartReads = { resolve, settle: () => Promise.resolve(succeed(settleContext)),
+  const start: StartReads = { resolve,
     children: issues => answerFrom(issues, around.reads?.children, () => readChildren(port.processes, issues)),
     ancestors: issues => answerFrom(issues, around.reads?.ancestors, () => readAncestors(port.processes, issues)),
     descendants: number => readDescendantsFrom(number, nodes, around.reads, port) }
@@ -145,12 +136,12 @@ async function observeRoot(port: EnginePort, rootIssue: HierarchyIssue, base: Pr
   const open = drawn.filter(number => shared.nodes.get(number)?.issue.state === 'OPEN')
   const blockers = await readBlockersOf(port.processes, open)
   if (!blockers.isOk) return blockers
-  // why: the running units and the open PRs are read once, only when a drawn node or a blocker carries the label, and enter the key since the delivered judgement reads them.
+  // why: the open PRs are read once, only when a drawn node or a blocker carries the label, and enter the key since the delivered judgement reads them.
   const isLabelled = [...drawn.map(number => shared.nodes.get(number)?.issue), ...[...blockers.value.values()].flat()].some(issue => issue?.labels.includes('delivered'))
-  const live = isLabelled ? await readLiveUnits(port) : succeed([])
-  const delivered = createDeliveredContext(port, live, undefined, resolve)
+  // why: the core lists no unit host, so the view judges the label by the unit branch and the open PRs alone.
+  const delivered = createDeliveredContext(port, succeed([]), resolve)
   const pulls = isLabelled ? await delivered.pulls() : succeed([])
-  const treeKey = JSON.stringify([rootIssue, [...tips], trunk, forest.value, [...blockers.value], live, pulls])
+  const treeKey = JSON.stringify([rootIssue, [...tips], trunk, forest.value, [...blockers.value], pulls])
   if (await hooks.isUnchanged(treeKey)) return succeed({ kind: 'unchanged' })
   const step = { done: 0, total: 3 * drawn.length }
   const count = (): Promise<void> => hooks.onProgress(++step.done, step.total)
@@ -161,11 +152,8 @@ async function observeRoot(port: EnginePort, rootIssue: HierarchyIssue, base: Pr
   }
   const reads = await readAroundBlockers(shared, blockers.value)
   around.reads = reads
-  const read = await readIssueTitles(port.processes, [...drawn, ...listAround(reads)])
-  if (read.isOk) for (const [number, title] of read.value) titles.set(number, title)
-  else titleRead.failure = read.error
   for (const number of drawn) {
-    shared.units.set(number, await readUnitFact(port, number, context.value.base, context.value.mirrors, { ...optionsOf(number), resolved: await resolve(number) }))
+    shared.units.set(number, await readUnitFact(port, number, context.value.base, context.value.mirrors, await resolve(number)))
     await count()
   }
   const facts = await gatherFacts(shared, drawn, rootIssue, { blockers: blockers.value, delivered }, count)
@@ -190,18 +178,6 @@ async function readAroundBlockers(shared: Shared, blockers: Map<number, Hierarch
   const containers = children.isOk ? outside.filter(number => (children.value.get(number) ?? []).some(isLiveIssue)) : []
   const descendants = !children.isOk ? children : containers.length ? await readDescendantsOf(processes, containers) : succeed(new Map<number, HierarchyNode[]>())
   return { blockers, children, ancestors, descendants, outside: new Set(outside) }
-}
-
-/**
- * Lists the issues the blocker reads met besides the drawn nodes, whose titles the observation reads in the same batch: the blockers, the
- * outside ones' ancestors and their containers' descendants.
- * @param reads - The blocker reads.
- * @returns The issues.
- */
-function listAround(reads: BlockerReads): number[] {
-  const ancestors = reads.ancestors.isOk ? [...reads.ancestors.value.values()].flat().map(issue => issue.number) : []
-  const descendants = reads.descendants.isOk ? [...reads.descendants.value.values()].flatMap(forest => flattenAll(forest).map(node => node.issue.number)) : []
-  return [...[...reads.blockers.values()].flat().map(blocker => blocker.number), ...ancestors, ...descendants]
 }
 
 /**

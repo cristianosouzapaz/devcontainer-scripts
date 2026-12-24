@@ -1,6 +1,6 @@
 import { readJson } from '../lib/json'
 import { formatIssueReferences } from '../domain/messages'
-import { fail, formatErrorLine, succeed } from '../lib/result'
+import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { Identity, VerifyEvidence, VerifyRecord, VerifyStage } from '../../types'
 import { parseVerifyEvidence, sameIdentity } from '../domain/records'
@@ -11,25 +11,25 @@ import { atomicReplace } from './record-store'
 import { readUnit } from './branch-units'
 import { readSession } from './session-records'
 import { readCommonDir, recordsPath } from './record-paths'
-import { readGit, readRepositoryRoot } from './repository'
+import { readGit, readRepositoryRoot } from './repository-pure'
 import { hashObject, runGit } from '../lib/git'
 import type { FinishedCommand } from './run-command'
-import type { ConfigResult } from './verify-config'
+import type { ConfigResult } from './config-reader'
 import { formatExit } from '../domain/process-exit'
 import { readProcessState } from './process-state'
-import { isTurnRunning } from './turn-evidence'
+import { isTurnRunning } from './turn-state'
 import { sessionMemory } from './session-memory'
 import { readUnitSlice } from './unit-slice'
-import { configPath, coversSelection, isVerifyApproved, readRepositoryConfig, readSliceConfig, selectVerify } from './verify-config'
+import { configPath, coversSelection, isVerifyApproved, readSliceConfig, selectVerify } from './verify-config'
+import { readRepositoryConfig } from './config-reader'
 import { approvalScript } from '../domain/bash-guards-flow'
 import { quoteIfNeeded } from '../lib/shell'
 import { facts } from '../domain/facts'
 import { isTicketListed } from './verify-queue'
+import { isUnjudged } from './verify-slots'
 import type { VerifyLock } from './verify-queue'
 import { describeReadFailure } from '../domain/read-direction'
-import type { Judgement, Read } from '../lib/read'
-import { isDelegatedChange } from './delegated-commits'
-import { readDelegation, recordedParents } from './delegation-coverage'
+import type { Judgement } from '../lib/read'
 
 /** Binds shared evidence to content and to the stage it ran at, so a pass at one stage never stands for the other. */
 interface EvidenceKey extends Pick<VerifyRecord, 'tree' | 'configBlob' | 'commands'> { stage: VerifyStage }
@@ -191,43 +191,23 @@ export async function readVerifyState(port: EnginePort, slice: UnitSlice | null,
   const onSlice = unit.verifyRuns.filter(run => run.tree === slice.tree
     && (run.base === slice.base || (run.configBlob === loaded.blob && coversSelection(run.commands, selection.commands))))
   const isReached = onSlice.length > 0 || !!foreign
-  const outside: Judgement = isReached ? { kind: 'no' } : await isCommittedOutsideVerify(port, slice, unit, identity)
-  if (outside.kind === 'yes') return { isVerified: false, isReached: true, isSetAside: true }
-  // why: an unread delegation or record sets nothing aside, and the failed read is carried so the reader learns why Verify was not set aside.
-  const unread = outside.kind === 'unreadable' ? { unread: outside.failure } : {}
   const records = [...onSlice.filter(run => run.configBlob === loaded.blob), ...(foreign ? [foreign.run] : [])].sort((a, b) => b.at - a.at)
   const matching = records.filter(run => coversSelection(run.commands, selection.commands))
   const decider = matching[0]
   const run = decider ? { run: `${decider.runId} in ${decider === foreign?.run ? nameUnit(foreign.origin) : 'this unit'}` } : {}
   if (decider?.outcome.kind === 'pass') {
-    return { ...unread, isVerified: true, isReached, fact: selection.isLeftToCi ? facts.leftToCi : decider !== foreign?.run ? facts.verifyPassed
+    return { isVerified: true, isReached, fact: selection.isLeftToCi ? facts.leftToCi : decider !== foreign?.run ? facts.verifyPassed
       : foreign.origin.issues[0] ? facts.verifyPassedIn(foreign.origin.issues[0]) : facts.verifyPassedElsewhere, ...run }
   }
   const outcome = records[0]?.outcome
-  return { ...unread, isVerified: false, isReached, isError: outcome?.kind === 'fail' || outcome?.kind === 'timeout', fact: outcome?.kind === 'timeout' ? facts.verifyTimedOut(outcome.minutes)
+  // why: an exit of 75 or the deadline judges no tree, so it reads as not verified, never as a failure.
+  if (outcome && isUnjudged(outcome)) {
+    return { isVerified: false, isReached, isError: false,
+      fact: `${facts.verifyNotVerified}, ${outcome.kind === 'timeout' ? facts.verifyTimedOut(outcome.minutes) : 'exit 75'}`, ...run }
+  }
+  return { isVerified: false, isReached, isError: outcome?.kind === 'fail' || outcome?.kind === 'timeout', fact: outcome?.kind === 'timeout' ? facts.verifyTimedOut(outcome.minutes)
     : outcome?.kind === 'fail' ? (outcome.signal ? facts.verifyFailedSignal : outcome.code === null ? facts.verifyFailed : facts.verifyFailedExit(outcome.code)) : undefined,
     ...(outcome?.kind === 'fail' && outcome.signal ? { detail: `failed, ${formatExit(outcome.code, outcome.signal)}` } : {}), ...run }
-}
-
-/**
- * Tells whether a delegated unit's slice ends on a commit made outside its tools after a Verify of the unit on another tree, so Verify is set
- * aside rather than shown as the step the unit is stuck at. Only a delegated unit commits through the commit tool, so elsewhere a commit after
- * Verify is the user's normal path and reopens Code; work committed before any Verify of the unit is still verified first.
- * @param port - Engine calls.
- * @param slice - Current unit boundaries and content, with no Verify record on its tree.
- * @param unit - The unit's Verify records.
- * @param identity - The declared unit, whose issues tell whether it is delegated.
- * @returns Yes when the clean end carries a change no delegated record holds, re-signed or not; unreadable, naming the read, when the
- * delegation, the change or the records cannot be read, which never sets Verify aside.
- */
-async function isCommittedOutsideVerify(port: EnginePort, slice: UnitSlice, unit: Unit, identity: Identity | null | undefined): Promise<Judgement> {
-  if (!identity || !slice.isClean || slice.commits === 0 || !unit.verifyRuns.some(run => run.tree !== slice.tree)) return { kind: 'no' }
-  // read site: verify.isCommittedOutsideVerify
-  const delegation = await readDelegation(port, identity.issues, recordedParents('read')).catch((error: unknown): Read<unknown> =>
-    ({ kind: 'unreadable', failure: { what: 'the delegation records', isPlural: true, error: formatErrorLine(error), check: '/flow status' } }))
-  if (delegation.kind !== 'found') return delegation.kind === 'absent' ? { kind: 'no' } : delegation
-  const held = await isDelegatedChange(port, slice.end)
-  return held.kind === 'unreadable' ? held : { kind: held.kind === 'no' ? 'yes' : 'no' }
 }
 
 /**

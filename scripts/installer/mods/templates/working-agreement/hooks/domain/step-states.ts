@@ -5,7 +5,6 @@ import { hasDiagnoseStep, isDeliveryStep } from './flow-definitions'
 import type { FlowDefinition, Step } from './flow-definitions'
 import { findEarliestRed } from './records'
 import type { Identity, IssueInfo, PullRequest, Session, Unit } from './records'
-import { readRecordKind } from './delegated-decision'
 import { facts } from './facts'
 import { formatIssueReferences } from './messages'
 import { describeReadFailure } from './read-direction'
@@ -27,7 +26,7 @@ interface StepStateFields {
   need?: DiagnoseNeed
   /** The approved comment Diagnose's comments lack, and the session whose cache lacks it, for the need's sentence. */
   miss?: DiagnoseMiss
-  /** The user-only `/flow` command the current step waits on, offered as the prompt suggestion. */
+  /** The user-only `/flow` command the current step waits on, which the idle report names as the approval it waits for. */
   command?: string
   isError: boolean
   isWaitingApproval: boolean
@@ -65,10 +64,6 @@ interface VerifyState {
   queued?: QueueLine
   /** The run that decides Verify, as `<run id> in <unit>`, named by /flow status. */
   run?: string
-  /** Whether the mod sets Verify aside: the clean slice end is a commit the commit tool did not record, made after a Verify of the unit on another tree. */
-  isSetAside?: boolean
-  /** The read that left a commit after Verify unjudged, so Verify was not set aside, named to the reader whatever Verify's state. */
-  unread?: ReadFailure
 }
 
 /** Holds whether a GitHub-judged step is done and the first fact that prevents it. */
@@ -131,7 +126,7 @@ export interface UnitSlice {
 interface CodeSlice extends UnitSlice { tree: string }
 
 /** The git reads a unit's slice is built from, each named when it fails. */
-export type SliceReadName = 'tip' | 'worktrees' | 'merge-base' | 'fork-point' | 'count' | 'status' | 'tree' | 'baseTree' | 'ancestry' | 'remap'
+export type SliceReadName = 'tip' | 'worktrees' | 'merge-base' | 'fork-point' | 'count' | 'status' | 'tree' | 'baseTree' | 'ancestry' | 'follow'
 
 /** A slice that was read: null on the default branch or for a branch that does not exist. */
 interface SliceFound { isOk: true; value: UnitSlice | null }
@@ -277,8 +272,30 @@ interface StepMark {
   isRewritten: boolean
 }
 
+/** A comment's record kind, read from its first line. */
+export type RecordKind = 'decision' | 'review' | 'closed' | undefined
+
+/** The first line that marks an issue comment as a delegated decision. */
+export const decisionMarker = '## Delegated decision'
+
+/** The first line that marks an issue comment as the review of one delegated decision. */
+export const reviewMarker = '## Delegated review'
+
+/** The first line that marks an issue comment as the mod's closing of a decision no review is needed for. */
+export const closedMarker = '## Delegated decision closed'
+
 /** The fact a user step shows once its skill started and before it is done. */
 const startedFacts: Record<string, string> = { spec: facts.specStarted, tickets: facts.ticketsStarted, triage: facts.triageStarted, map: facts.mapStarted }
+
+/**
+ * Names the record a comment's first line marks it as.
+ * @param body - The comment's markdown.
+ * @returns decision, review, closed, or undefined for any other comment.
+ */
+export function readRecordKind(body: string): RecordKind {
+  const first = body.trim().split('\n')[0]?.trim()
+  return first === decisionMarker ? 'decision' : first === reviewMarker ? 'review' : first === closedMarker ? 'closed' : undefined
+}
 
 /**
  * Words a failed GitHub read on the PR step: GitHub unreachable, for a retry, only when its error says so; any other failure keeps
@@ -411,14 +428,14 @@ export const isUnitFinished = (position: Position | null): boolean =>
   !!position && (position.isConcluded || (!position.current && (position.pullRequest?.state === 'OPEN' || isIntegrateDone(position.integration))))
 
 /**
- * Tells whether a unit stands at its delivery: its current step is the PR step or Integrate, its slice not rewritten and its Verify not
- * set aside, so the work it delivers is finished and waits on its PR, its CI or its merge; the rule that calls a unit finished, the
+ * Tells whether a unit stands at its delivery: its current step is the PR step or Integrate and its slice not rewritten, so the work it
+ * delivers is finished and waits on its PR, its CI or its merge; the rule that calls a unit finished, the
  * coordinator's idle exemption, and a ready child's merge share it.
  * @param position - The unit's position, or null with no flow declared.
  * @returns Whether it does.
  */
 export const isDeliveryPosition = (position: Position | null): boolean =>
-  !!position?.current && isDeliveryStep(position.current.step) && !position.slice?.isRewritten && !position.verify.isSetAside
+  !!position?.current && isDeliveryStep(position.current.step) && !position.slice?.isRewritten
 
 /**
  * Tells whether a step's error is a failure: only a Verify run or a delivery fails, while any other step's error is
@@ -646,7 +663,6 @@ export function resolveStepStates(flow: FlowDefinition, session: Session, unit: 
   const settled = steps.map((step): FlowStepState | null => {
     if (isDone(step)) return 'done'
     if (unit.skips?.some(skip => skip.step === step.id) || (step.isOptional && !isStarted(step)) || (isEndUnknown && step.observe !== 'integrated')) return 'skipped'
-    if (step.observe === 'verify.passed' && verify.isSetAside) return 'skipped'
     return null
   })
   const currentIndex = settled.indexOf(null)
@@ -680,7 +696,7 @@ export function resolveStepStates(flow: FlowDefinition, session: Session, unit: 
     if (state === 'skipped') {
       const unread = step.isOptional && judgement?.isError ? judgement : undefined
       const chosen = unit.skips?.find(skip => skip.step === step.id)?.reason ?? (isEndUnknown && step.observe !== 'integrated' ? facts.branchDeleted
-        : step.observe === 'verify.passed' && verify.isSetAside ? facts.committedOutsideVerify : undefined)
+        : undefined)
       // why: a skipped step's detail must word its skip reason, never the step's own fact, so the shared detail is dropped.
       const { detail, ...rest } = shared
       return { ...rest, state, reason: chosen ?? unread?.fact, ...(!chosen && unread?.detail ? { detail: unread.detail } : {}) }

@@ -2,7 +2,7 @@ import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-c
 import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
-import { readGit, readRepositoryRoot } from '../../hooks/core/repository'
+import { readGit, readRepositoryRoot } from '../../hooks/core/repository-pure'
 import { readRoot } from '../../hooks/lib/git'
 import { runSpawned } from '../../hooks/lib/process'
 import type { ProcessPort } from '../../hooks/lib/process'

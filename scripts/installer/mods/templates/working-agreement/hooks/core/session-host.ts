@@ -2,17 +2,18 @@ import type { ProcessHost } from '../../types'
 import type { SessionLiveness } from '../domain/process-host'
 import { parseHost } from '../domain/process-host'
 import { removeFile } from '../lib/files'
-import { isRecord } from '../lib/guards'
-import { readJson, readRecordFile } from '../lib/json'
+import { readRecordFile } from '../lib/json'
 import type { Read } from '../lib/read'
 import { fail, settle, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import { hasExitedZero } from '../lib/process'
 import { logFailure } from './best-effort'
 import type { EnginePort } from './engine-port'
-import { judgeSession, stampHost } from './host'
+import { stampHost } from './host'
+import { judgeSession } from './host-judge'
 import { atomicReplace, sweepBucket } from './record-store'
 import { readCommonDir, readRecordsCommonDir, recordsPath } from './record-paths'
+import { readMirrors } from './session-records'
 
 // why: A session's mirror is written only on its first record change and names no process, so whether another session still runs is read from this bucket, which every session refreshes on its tick, a resume changing its process.
 const bucket = 'host'
@@ -79,61 +80,28 @@ export function recordedHost(read: Read<ProcessHost>): ProcessHost | undefined {
 }
 
 /**
- * Tells whether two sessions last recorded the same process, as a session a handoff cleared and the one that went on in its process do.
- * @param port - The engine calls.
- * @param first - One session.
- * @param second - The other session.
- * @returns Whether both records are readable and name the same process.
- */
-export async function isSameProcess(port: EnginePort, first: string, second: string): Promise<boolean> {
-  const [one, other] = (await Promise.all([readHostRecord(port, first), readHostRecord(port, second)])).map(recordedHost)
-  return !!one && !!other && isSameHost(one, other)
-}
-
-/**
- * Tells whether two recorded processes are the same one.
- * @param one - One process.
- * @param other - The other process.
- * @returns Whether every field that identifies a process matches.
- */
-export function isSameHost(one: ProcessHost, other: ProcessHost): boolean {
-  return one.pid === other.pid && one.pidStart === other.pidStart && one.pidns === other.pidns && one.bootId === other.bootId
-}
-
-/**
- * Removes the process record and the Stop record of every session whose recorded process ended, but for a session a spawn record still
- * names; the Stop records go first, since a session's liveness is judged from its process record.
+ * Removes the process record of every session whose recorded process ended, but for a session whose own mirror still declares a unit.
  * @param port - The engine calls.
  * @param common - The git common directory.
  * @returns Once every record was judged.
  */
 export async function pruneSessionHosts(port: EnginePort, common: string): Promise<void> {
-  // why: a coordinator's tick tells a dead unit from one it cannot judge by this record, so a spawned session's outlives its process.
-  const spawned = await readSpawnedSessions(port, common)
-  // why: a coordinator's idle judgement anchors on a spawned unit's Stop record, so it outlives the unit's process as its process record does.
-  await sweepBucket(port, common, 'turn-end', async name => {
-    const session = name.match(/^([^.][^/\\]*)\.json$/)?.[1]
-    if (session && !spawned.has(session) && await readSessionLiveness(port, session) === 'gone') {
-      logFailure(port, 'Stop record delete', hasExitedZero(await removeFile(port.processes, recordsPath(common, 'turn-end', name))))
-    }
-  })
+  const declaring = await readDeclaringSessions(port)
   await sweepBucket(port, common, bucket, async name => {
     const session = name.match(/^([^.][^/\\]*)\.json$/)?.[1]
-    if (session && !spawned.has(session) && await readSessionLiveness(port, session) === 'gone') {
+    if (session && !declaring.has(session) && await readSessionLiveness(port, session) === 'gone') {
       logFailure(port, 'session host delete', hasExitedZero(await removeFile(port.processes, recordsPath(common, bucket, name))))
     }
   })
 }
 
 /**
- * Lists the sessions the spawn records name.
+ * Lists the sessions whose mirror declares a unit.
  * @param port - The engine calls.
- * @param common - The git common directory.
- * @returns The session ids; an unreadable record names none.
+ * @returns The session ids; with the mirrors unreadable, none.
  */
-async function readSpawnedSessions(port: EnginePort, common: string): Promise<Set<string>> {
-  const names = (await port.files.list(recordsPath(common, 'spawn')).catch(() => [])).map(entry => entry.name).filter(name => /^\d+\.json$/.test(name))
-  // why: a spawn record that cannot be read names no session, which is then judged by its process alone, as any other session is.
-  const records = await Promise.all(names.map(name => readJson(port.files, recordsPath(common, 'spawn', name)).catch(() => undefined)))
-  return new Set(records.flatMap(record => isRecord(record) && typeof record.sessionId === 'string' ? [record.sessionId] : []))
+async function readDeclaringSessions(port: EnginePort): Promise<Set<string>> {
+  // why: a retirement proves a unit's declaring sessions ended from their records, so a session whose mirror still declares a unit keeps its record.
+  const mirrors = await readMirrors(port)
+  return new Set(mirrors.kind === 'found' ? mirrors.value.flatMap(({ session }) => session.unit ? [session.sessionId] : []) : [])
 }

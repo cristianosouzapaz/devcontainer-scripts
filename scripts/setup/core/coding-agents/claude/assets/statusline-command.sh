@@ -68,7 +68,15 @@ if [[ -z "${used_pct}" ]]; then
     exit 0
 fi
 
-pct_int=$(printf '%.0f' "${used_pct}")
+tokens_used=$(printf '%s' "${input}" | jq -r '.context_window.total_input_tokens // empty')
+tokens_max=$(printf '%s' "${input}"  | jq -r '.context_window.context_window_size  // empty')
+
+# why: since Claude Code v2.1.336 used_percentage is measured against the auto-compact window, so the percentage of the full context window is computed here from the token counts
+if [[ -n "${tokens_used}" ]] && [[ "${tokens_max:-0}" -gt 0 ]]; then
+    pct_int=$(awk "BEGIN{printf \"%.0f\", ${tokens_used}*100/${tokens_max}}")
+else
+    pct_int=$(printf '%.0f' "${used_pct}")
+fi
 
 if [[ "${pct_int}" -lt 50 ]]; then
     bar_color="${_COLOR_GREEN}"
@@ -87,8 +95,6 @@ bar_str=""
 for _ in $(seq 1 "${filled}"); do bar_str="${bar_str}█"; done
 for _ in $(seq 1 "${empty}");  do bar_str="${bar_str}░"; done
 
-tokens_used=$(printf '%s' "${input}" | jq -r '.context_window.total_input_tokens // empty')
-tokens_max=$(printf '%s' "${input}"  | jq -r '.context_window.context_window_size  // empty')
 token_label=""
 if [[ -n "${tokens_used}" ]] && [[ -n "${tokens_max}" ]]; then
     used_k=$(awk "BEGIN{printf \"%.0fk\", ${tokens_used}/1000}")

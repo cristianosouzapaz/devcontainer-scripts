@@ -1,12 +1,12 @@
+import type { LiveUnit } from '../../types'
 import { readGraphql } from '../lib/github'
 import { isRecord } from '../lib/guards'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import type { Resolver } from './hierarchy'
-import type { UnitWorkspace } from './unit-host'
-import { isNamedFor, resolveUnitBranch } from './unit-state'
-import type { UnitBranch } from './unit-state'
+import type { Resolver } from './hierarchy-pure'
+import { isNamedFor } from './unit-state-pure'
+import type { UnitBranch } from './unit-state-pure'
 
 /** An open PR, by number and head branch. */
 interface OpenPull { number: number; head: string }
@@ -15,10 +15,10 @@ interface OpenPull { number: number; head: string }
 export type DeliveredLabel = { kind: 'not-delivered' } | { kind: 'delivered' } | { kind: 'conflict'; parts: string[] } | { kind: 'unreadable'; reason: string }
 
 /** The issue's own work the judgement weighs: the workspaces whose agent runs, its unit branch and the open PRs. */
-export interface DeliveredFacts { live: Result<UnitWorkspace[]>; branch: UnitBranch; pulls: Result<OpenPull[]> }
+export interface DeliveredFacts { live: Result<LiveUnit[]>; branch: UnitBranch; pulls: Result<OpenPull[]> }
 
 /** What a caller judges many issues against: the workspaces it read once, one PR read shared by all, and its unit branch resolver. */
-export interface DeliveredContext { live: Result<UnitWorkspace[]>; pulls: () => Promise<Result<OpenPull[]>>; resolve: Resolver }
+export interface DeliveredContext { live: Result<LiveUnit[]>; pulls: () => Promise<Result<OpenPull[]>>; resolve: Resolver }
 
 /** The label a user puts by hand on an issue delivered through another one's PR. */
 const deliveredLabel = 'delivered'
@@ -50,13 +50,21 @@ export function judgeDeliveredLabel(issue: number, isOpen: boolean, labels: stri
  * Builds the context a caller judges against, from the workspaces it already read: the PRs are read once, on the first labelled issue.
  * @param port - The engine calls.
  * @param live - The workspaces whose agent runs, or why the host could not tell.
- * @param workspaces - The spawned workspaces, which the branch resolver reuses.
- * @param resolve - The caller's own resolver, if it caches one.
+ * @param resolve - The caller's own resolver.
  * @returns The context.
  */
-export function createDeliveredContext(port: EnginePort, live: Result<UnitWorkspace[]>, workspaces?: UnitWorkspace[], resolve?: Resolver): DeliveredContext {
+export function createDeliveredContext(port: EnginePort, live: Result<LiveUnit[]>, resolve: Resolver): DeliveredContext {
+  return { live, pulls: sharePulls(port), resolve }
+}
+
+/**
+ * Shares one read of the open PRs, made at its first call, a failed one too, so every judgement made from it agrees.
+ * @param port - The engine calls.
+ * @returns The read.
+ */
+export function sharePulls(port: EnginePort): DeliveredContext['pulls'] {
   const read: { pulls?: Promise<Result<OpenPull[]>> } = {}
-  return { live, pulls: () => read.pulls ??= readOpenPulls(port), resolve: resolve ?? (issue => resolveUnitBranch(port, issue, workspaces ? { workspaces } : {})) }
+  return () => read.pulls ??= readOpenPulls(port)
 }
 
 /**

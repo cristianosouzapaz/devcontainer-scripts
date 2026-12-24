@@ -114,7 +114,8 @@ test('strict parsers reject a malformed field anywhere without filling defaults'
   expect(parseSession(session)).toEqual(session)
   for (const broken of [{ v: 2 }, { isLong: undefined }, { gh: 'bad' }, { info: [] },
     { unit: { branch: 'feat', issues: [2, 1] } }, { units: [{ identity: { branch: 'feat', issues: [] }, skills: [], verify: 3 }] },
-    { handoff: { state: 'failed' } }, { blocked: { edits: '1' } }]) expect(parseSession({ ...session, ...broken })).toBeNull()
+    { handoff: { state: 'failed' } }, { blocked: { edits: '1' } }, { claim: { key: 'k', document: '/d', isAutomatic: 'yes' } },
+    { claim: { key: 'k', document: '/d', isAutomatic: true, host: { pid: 'x' } } }, { carried: 3 }, { carried: '' }]) expect(parseSession({ ...session, ...broken })).toBeNull()
   expect(parseUnitRecord({ v: 1, identity: { branch: 'feat', issues: [1, 1] }, flow: 'fix' })).toBeNull()
   for (const flow of ['follow-up-open', 'follow-up-merged']) expect(parseUnitRecord({ v: 1, identity: { branch: 'feat', issues: [1] }, flow })).toBeNull()
 })
@@ -312,9 +313,12 @@ test('evidence prefers this chat then other session filenames, with a union of s
   expect(entry?.approval).toBe('a')
 })
 
-test('declaring outside a repository refuses the declaration', async ($, on) => {
-  createWorld(on, { branch: 'feature' }, { session: noFlow, isOutsideRepo: true })
-  expect((await declareFlow($, 'small-feature')).deny).toContain('check out a branch first')
+// contract: declaring in an inert session, outside every repository with no unit, answers inactive and declares nothing
+test('declaring outside a repository answers inactive and declares nothing', async ($, on) => {
+  const world = createWorld(on, { branch: 'feature' }, { session: noFlow, isOutsideRepo: true })
+  const answer = await declareFlow($, 'small-feature')
+  expect(answer.deny ?? String(answer.result ?? '')).toContain('inactive: not in a git repository')
+  expect(world.sessions.get('sid')?.unit).toBeNull()
 })
 
 for (const [name, text, defect] of [
@@ -394,22 +398,29 @@ test('the seed from a mirror confirmed missing starts an empty record', async (_
   expect(world.peekSessionState().value).toMatchObject({ sessionId: 'sid', unit: null })
 })
 
+// contract: a declaration whose first state compare misses and whose first rename fails is written all the same, the rename asked again onto the same record, and leaves no temporary file
 test('declaration retries a missed state compare and one failed rename without temporary leftovers', async ($, on) => {
-  const { files, sessions } = createWorld(on, { branch: 'feature' }, { session: noFlow, casMisses: 1, renameFailures: 1 })
+  const { files, sessions, runs } = createWorld(on, { branch: 'feature' }, { session: noFlow, casMisses: 1, renameFailures: 1 })
   expect((await declareFlow($, 'small-feature')).deny).toBeUndefined()
   expect(sessions.get('sid')?.unit).toEqual({ branch: 'feature', issues: [] })
   expect([...files.keys()].some(path => path.includes('/.tmp-'))).toBe(false)
+  // why: a failed rename is retried onto the same record, so a record moved twice proves the failure reached the declaration.
+  const moved = runs.filter(run => run.startsWith('mv ')).map(run => run.split(' ').at(-1))
+  expect(moved.length).toBeGreaterThan(new Set(moved).size)
 })
 
-test('a second failed rename refuses declaration with its error', async ($, on) => {
+// contract: a declaration whose write fails twice with a rename error makes no refusal claim, since a write may have landed: it answers that declare_flow did not finish, naming the error, and that it may have done part of its work
+test('a second failed rename answers that declaration did not finish, with its error', async ($, on) => {
   createWorld(on, { branch: 'feature' }, { session: noFlow, renameFailures: 2 })
-  expect((await declareFlow($, 'small-feature')).deny).toContain('rename failed')
+  const answer = await declareFlow($, 'small-feature')
+  expect(answer.deny).toBeUndefined()
+  for (const part of ['declare_flow did not finish (', 'rename failed', 'it may have done part of its work']) expect(String(answer.result ?? '')).toContain(part)
 })
 
-test('classic startup merges the four git watch paths and the user\'s mailbox with the existing chain result', async ($, on) => {
+test('classic startup merges the four git watch paths with the existing chain result', async ($, on) => {
   createWorld(on, { branch: 'feature' }, { watchPaths: ['/other'] })
   const result = await $.classic.SessionStart({ source: 'startup' })
-  expect(result.watchPaths).toEqual(['/other', `${common}/HEAD`, `${common}/packed-refs`, `${common}/refs`, `${common}/worktrees`, `${common}/working-agreement/mail/user/new`])
+  expect(result.watchPaths).toEqual(['/other', `${common}/HEAD`, `${common}/packed-refs`, `${common}/refs`, `${common}/worktrees`])
 })
 
 test('strict run records reject malformed boundary facts and retired diagnosis state, and a malformed cached comment row is dropped', () => {

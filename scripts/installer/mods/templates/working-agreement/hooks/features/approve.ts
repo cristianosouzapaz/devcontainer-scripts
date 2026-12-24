@@ -1,9 +1,7 @@
 import type { IssueComment } from '../../types'
-import { commentUrl } from '../domain/delegated-decision'
 import { findFlow, hasDiagnoseStep } from '../domain/flow-definitions'
-import { findEarliestRed, pinDiagnosedRed } from '../domain/records'
+import { commentUrl, describeUnpinned, findEarliestRed, parseArgvJson, pinDiagnosedRed } from '../domain/records'
 import type { Identity, Session, Unit } from '../domain/records'
-import { describeUnpinned, parseArgvJson } from '../domain/user-step'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 
@@ -69,7 +67,7 @@ async function storeApproval(port: ApprovePort, url: string, cited?: string[] | 
   if (!comment) return fail('That URL is not a comment of the declared issue.')
   const pin = pinDiagnosedRed(runs, Date.parse(comment.createdAt), cited)
   if (pin.kind === 'none') return fail('That comment was created before the red run; post a diagnosis comment after it.')
-  if (pin.kind !== 'pinned') return fail(`${describeUnpinned(pin, url, cited, true)}. Nothing changed.`)
+  if (pin.kind !== 'pinned') return fail(`${describeUnpinned(pin, url, example => `cite the one the diagnosis was written on by its argv JSON: /flow approve ${url} ${example}`, cited)}. Nothing changed.`)
   const red = pin.red
   const approvedRed = { argv: red.argv, tree: red.tree, at: red.at, runId: red.runId }
   await port.updateUnits(session, unit => ({ ...unit, approval: url, approvedRed }))

@@ -11,8 +11,8 @@ interface WriteCall { tool: 'Write'; file_path: string; content: string }
 /** The session record of a session with no flow declared. */
 export const noFlow = { flow: null, issues: [], info: {} }
 
-/** Every tool the mod registers, in registration order. */
-export const modToolNames = ['run', 'verify', 'declare_flow', 'suggest_coordinate', 'suggest_delegate', 'merge_child', 'commit', 'merge_parent', 'issue_create', 'issue_edit', 'issue_close', 'issue_comment', 'milestone', 'spawn', 'escalate_unit', 'dismiss_dialog', 'plan', 'unit_prompt', 'send', 'unit_read', 'approve_unit', 'skip_unit', 'follow_up_unit', 'retire_unit'] as const
+/** Every tool the core registers, in registration order. */
+export const coreToolNames = ['run', 'verify', 'declare_flow', 'issue_create', 'issue_edit', 'issue_close', 'issue_comment', 'milestone'] as const
 
 /** A coordinator session with no flow. */
 export const coordinator = { ...noFlow, role: 'coordinator' }
@@ -147,17 +147,25 @@ export function buildSavedSession(sessionId = 'sid'): Omit<Session, 'flow' | 'is
 }
 
 /**
- * Builds the options of a repository with a ruleset requiring signed commits, which keeps `no signed-commit ruleset` out of a delegation scope.
- * @returns The world options, fresh for each test.
- */
-export function guarded(): Options {
-  return { rules: [{ ruleset_id: 7, type: 'required_signatures' }], rulesets: [{ id: 7, current_user_can_bypass: 'never' }] }
-}
-
-/**
  * Builds the session record of a session in the Trivial change flow, which declares no issue.
  * @returns The session record, fresh for each test.
  */
 export function trivialFlow(): Options['session'] {
   return { flow: 'trivial', issues: [], info: {} }
 }
+
+/**
+ * Builds the unit entry a run of red Verifies leaves: the count the escalation check reads, and the session's own latest run, red on `t1`.
+ * @param count - How many consecutive red Verifies the count holds.
+ * @returns The entry fields, fresh for each call.
+ */
+export function buildRedEntry(count: number): Options['unit'] {
+  return { verifyRuns: [buildVerifyRun({ tree: 't1', runId: 't1', at: 2, outcome: { kind: 'fail', code: 1, signal: null } })], redVerifies: count }
+}
+
+/**
+ * Builds a session in Small feature on issue 1, whose issue carries the given labels.
+ * @param labels - The labels of issue 1.
+ * @returns The world options.
+ */
+export const smallFeatureOn1 = (labels: string[]): Options => ({ session: { flow: 'small-feature', issues: [1], info: { 1: { title: 'a', labels } } } })

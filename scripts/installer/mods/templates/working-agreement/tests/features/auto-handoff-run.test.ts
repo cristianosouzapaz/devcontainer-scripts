@@ -3,62 +3,29 @@ import type { Engine } from 'claude-code/testing'
 
 import type { Next } from 'claude-code'
 import { createFeaturePort } from '../../hooks/core/feature-port'
-import { humanOnlyFlowCommands } from '../../hooks/domain/coordinator'
+import { coreFlowSubcommands } from '../../hooks/domain/flow-subcommands'
 import { handoffResumeLead, startHandoff } from '../../hooks/features/handoff'
 import { handleTurnComplete, handleTurnStart } from '../../hooks/handlers/turn'
 import { createModuleHarness, newProcess, reloadModule } from '../support/reload'
 import type { ModuleHarness } from '../support/reload'
 import { test } from '../support/kit'
-import { mailBox, mailNudge, readBox } from '../support/mail'
-import { advanceTicks, enterOwnPrompt, runFlowCommand, startSession, startSkill } from '../support/helpers'
-import { createTestPort, createWorld, records } from '../support/world'
+import { callNoun, nounCaller } from '../support/noun-caller'
+import { advanceTicks, runFlowCommand, startSession, startSkill } from '../support/helpers'
+import { buildChangedCheckout, buildVerifyRun, verifyFile } from '../support/builders'
+import { createTestPort, createWorld, handoffTurnText } from '../support/world'
 import type { Options, World } from '../support/world'
-import { arrangeUnit, continuation, deliver, handoffRuns, handoffTurn, quiet, spawnFile, stop, turn, unitBox } from '../support/auto-handoff'
-import type { Unit } from '../support/auto-handoff'
-import { buildOwedFailure, compactDirect, completeTurnDirect, enterDirect, judgeAnswerDirect, runHandoffTurnDirect, startDirectHandoff, startTurnDirect, stopDirect, writeHandoffDocument } from '../support/auto-handoff-run'
-import { judgeQuietAnswer } from '../support/transient-handoff'
-import { handoffTurnText } from '../support/world'
+import { arrangeUnit, continuation, handoffRuns, handoffTurn, quiet, stop, turn } from '../support/auto-handoff'
+import { completeTurnDirect, enterDirect, judgeAnswerDirect, runHandoffTurnDirect, startDirectHandoff, startTurnDirect, writeHandoffDocument } from '../support/auto-handoff-run'
+import { askAutomatic, expectHeld, judgeQuietAnswer, queueHandoff } from '../support/transient-handoff'
 
-/** A failure path: how it is arranged, how it fails, and the chat that shows it. */
-interface FailurePath { name: string; changes?: (unit: { world?: World }) => Options; fail: (unit: Unit, $: Engine) => Promise<void>; chat: string; reason: RegExp }
-
-/** The tail of every failure notice, which holds later automatic handoffs. */
-const held = 'automatic handoffs stop in this session until /flow handoff'
+/** A failure path: the world it needs, whether its /handoff turn runs, the chat that shows the failure, and its reason. */
+interface FailurePath { name: string; changes: () => Options; hasTurn: boolean; chat: string; reason: RegExp }
 
 const failures: FailurePath[] = [
-  { name: 'the run rejected', changes: () => ({ failedCommand: 'handoff' }), fail: ({ world }, $) => turn($, world, 'w'), chat: 'sid', reason: /\S/ },
-  {
-    name: 'the continuation refused', changes: () => ({ promptAnswer: text => text.startsWith(handoffResumeLead) ? { drop: 'refused by the engine' } : undefined }),
-    fail: async ({ world }, $) => { await turn($, world, 'w'); await handoffTurn($, world) }, chat: 'next', reason: /refused by the engine/,
-  },
-  {
-    name: 'an incomplete rebind', changes: holder => ({ renameFails: target => target === spawnFile && holder.world?.chat.id === 'next' }),
-    fail: async ({ world }, $) => { await turn($, world, 'w'); await handoffTurn($, world) }, chat: 'next', reason: /^cleared and carried #1; .*was not changed/,
-  },
+  { name: 'the run rejected', changes: () => ({ failedCommand: 'handoff' }), hasTurn: false, chat: 'sid', reason: /\S/ },
+  { name: 'the continuation refused', changes: () => ({ promptAnswer: text => text.startsWith(handoffResumeLead) ? { drop: 'refused by the engine' } : undefined }),
+    hasTurn: true, chat: 'next', reason: /refused by the engine/ },
 ]
-
-/**
- * Tells whether a command publishes into the coordinator's mailbox, which a fault fails as a full disk.
- * @param argv - The command.
- * @returns Whether it is that publication.
- */
-const isNoticeSend = (argv: string[]): boolean => argv[0] === 'ln' && !!argv[3]?.startsWith(`${records}/mail/coordinator-coord/new/`)
-
-/**
- * Tells whether a message still waits unread in the unit's mailbox.
- * @param world - The world.
- * @param id - The message's id.
- * @returns Whether it is in new/.
- */
-const isUnread = (world: World, id: string): boolean => world.files.has(`${unitBox}/new/${id}.1.json`)
-
-/**
- * Reads the coordinator mail whose body carries a text.
- * @param world - The world.
- * @param text - The text.
- * @returns The bodies.
- */
-const noticesWith = (world: World, text: string): string[] => readBox(world, mailBox('coordinator-coord'), 'new').map(mail => mail.body).filter(body => body.includes(text))
 
 /**
  * Reads the failed handoff a chat shows.
@@ -82,6 +49,26 @@ const expectTrailedFailure = (world: World, bare: string): void => {
   expect(reason.length).toBeGreaterThan(`${bare}; trail: `.length)
 }
 
+/**
+ * Asserts that the current chat owes the notice of the failed handoff it shows, under that handoff's key and in its words.
+ * @param world - The world.
+ */
+const expectOwedFailure = (world: World): void => {
+  const saved = world.sessions.get(world.chat.id)
+  expect(saved?.handoff?.key).toBeDefined()
+  expect(saved?.handoffNotice).toEqual({ kind: 'failed', key: saved?.handoff?.key, reason: readFailure(world) })
+}
+
+/**
+ * Runs a person's `/flow handoff` and lets its /handoff run queue.
+ * @param $ - The engine.
+ * @param world - The world.
+ */
+async function startPersonHandoff($: Engine, world: World): Promise<void> {
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+}
+
 // contract: no second automatic handoff starts while a handoff carries on past /clear, before its continuation enters
 test('a turn end in the carry window starts no second handoff', async (_$, on) => {
   const { world } = arrangeUnit(on)
@@ -103,34 +90,21 @@ test('a turn end in the carry window starts no second handoff', async (_$, on) =
   await world.clock.settle()
   await handleTurnStart(harness.port, { text: handoffTurnText(harness.world), turnId: 'h' } as never, (async () => ({ turnId: 'h' })) as unknown as Next<'turn.start'>)
   await writeHandoffDocument(harness)
-  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'h' } as never,
-    (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
+  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'h' } as never, (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
   await world.clock.settle()
   expect(judged).toEqual(['held: handoff under way'])
   expect(handoffRuns(world)).toBe(1)
   expect(world.prompts).toEqual([continuation])
 })
 
-// contract: a wake that starts a turn while a handoff holds the mail is told the mail is held until the continuation, never that no mail waits
-test('a wake during a handoff is told its mail is held until the continuation', async (_$, on) => {
-  // why: direct dispatch, so the test pays no engine start; 'the cancel gate takes no mail…' drives the held mail through the engine.
-  const { world } = arrangeUnit(on)
-  const { harness } = await startDirectHandoff(world)
-  deliver(world, 'm1', 'Held until the continuation.')
-  const context = await enterDirect(harness, mailNudge)
-  expect(context).toContain('A handoff is under way, so the mod holds any mail for this session until the handoff\'s continuation enters: '
-    + 'do not resume work, call no tool and send nothing; end the turn with one short line.')
-  expect(context).not.toContain('No mail is waiting')
-})
-
-// contract: a handoff notice owed by a session with no unit branch is dropped, never kept for a later unit; the failure shows its reason followed by the run's trail
-test('a failed handoff in a session with no unit drops its notice', async ($, on) => {
+// contract: a handoff an interrupted /handoff turn failed shows its reason followed by the run's trail, and the chat owes one notice of it, under the handoff's own key
+test('an interrupted /handoff turn fails the handoff with its trail, and its notice is owed', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' })
-  await runFlowCommand($, 'handoff')
-  await world.clock.settle()
+  await startPersonHandoff($, world)
+  const key = world.sessions.get('sid')?.handoff?.key
   await handoffTurn($, world, { reason: 'aborted' })
   expectTrailedFailure(world, 'turn interrupted')
-  expect(world.sessions.get('sid')?.handoffNotice).toBeUndefined()
+  expect(world.sessions.get('sid')?.handoffNotice).toEqual({ kind: 'failed', key, reason: readFailure(world) })
 })
 
 // contract: the continuation's own turn starts no handoff, though the context it reads is still long; the turn after it does
@@ -151,49 +125,19 @@ test('the continuation\'s own turn starts no handoff, and the next safe turn end
 // contract: handoff stays one of the user's /flow commands, so an agent cannot type it
 test('handoff stays human-only: an agent typing /flow handoff is refused', async ($, on) => {
   arrangeUnit(on)
-  expect(humanOnlyFlowCommands).toContain('handoff')
+  expect(coreFlowSubcommands.humanOnly).toContain('handoff')
   expect((await $.tool.call({ tool: 'Bash', command: 'herdr pane send-text w1:p2 \'/flow handoff\'' })).deny).toContain('/flow handoff is the user\'s alone')
 })
 
-// contract: from the trigger until the continuation enters, no prompt, Stop, cancel gate or compaction takes mail, nor a nudge between /clear and the continuation; the mail enters with the continuation
-test('mail waits from the trigger until the continuation, which delivers it', async (_$, on) => {
-  // why: direct dispatch, so the test pays no engine start; 'the cancel gate takes no mail…' drives the held mail through the engine, and 'a completed automatic handoff notifies…' its delivery with the continuation.
-  const { world } = arrangeUnit(on)
-  const nudges: string[] = []
-  // why: a nudge that enters while /clear runs, before the rebind and the continuation.
-  const direct = await startDirectHandoff(world, async () => { nudges.push(await enterDirect(direct.harness, mailNudge)) })
-  deliver(world, 'm1', 'Held until the continuation.')
-  expect(await enterDirect(direct.harness, mailNudge)).not.toContain('Held until the continuation.')
-  await startTurnDirect(direct.harness, 'd')
-  expect(await stopDirect(direct.harness)).not.toContain('Held until the continuation.')
-  await completeTurnDirect(direct.harness, 'd')
-  expect(await compactDirect(direct.harness)).not.toContain('Held until the continuation.')
-  expect(isUnread(world, 'm1')).toBe(true)
-  await runHandoffTurnDirect(direct)
-  expect(nudges).toHaveLength(1)
-  expect(nudges[0]).not.toContain('Held until the continuation.')
-  expect(isUnread(world, 'm1')).toBe(true)
-  expect(await enterDirect(direct.harness, continuation)).toContain('Held until the continuation.')
-  expect(isUnread(world, 'm1')).toBe(false)
-})
-
-// contract: the cancel gate's deny takes no mail while a handoff runs
-test('the cancel gate takes no mail while a handoff runs', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  deliver(world, 'c1', 'Stop.', 'cancel', 'cur')
-  deliver(world, 'm1', 'Held until the continuation.')
-  const denied = await $.tool.call({ tool: 'Bash', command: 'true' })
-  expect(denied.deny ?? '').toContain('cancelled its work')
-  expect(denied.deny ?? '').not.toContain('Held until the continuation.')
-  expect(isUnread(world, 'm1')).toBe(true)
-})
-
-// contract: the /handoff turn's Stop adds no block: no mail, no stale Verify, no request for a message
-test('the /handoff turn\'s Stop adds no block', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  deliver(world, 'm1', 'Held until the continuation.')
+// contract: the /handoff turn's Stop is not blocked for a stale Verify, which blocks an ordinary turn's, and the handoff clears after it
+test('the /handoff turn\'s Stop is not blocked for a stale Verify', async ($, on) => {
+  const world = createWorld(on, buildChangedCheckout(), { verifyFile, approvedConfig: verifyFile, unit: { verifyRuns: [buildVerifyRun({ tree: 'zero' })] } })
+  await $.turn.start({ text: 'work', turnId: 'w' })
+  // why: a stale Verify blocks only the Stop of a turn that called a tool, as the /handoff turn does to write its document.
+  await $.tool.call({ tool: 'Write', file_path: '/tmp/notes.md', content: 'Notes.' })
+  expect(await stop($, quiet)).toContain('Verify is stale')
+  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'w' })
+  await startPersonHandoff($, world)
   expect(await handoffTurn($, world)).toBeUndefined()
   expect(world.commands).toEqual(['handoff', 'clear'])
 })
@@ -201,7 +145,7 @@ test('the /handoff turn\'s Stop adds no block', async ($, on) => {
 // contract: a delivery turn that starts before the queued /handoff run, whose skill expands before that turn ends, neither fails nor completes the handoff; the handoff completes after its own turn
 test('a delivery turn ahead of the queued /handoff is not taken for its turn', async ($, on) => {
   const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
+  await startPersonHandoff($, world)
   await $.turn.start({ text: 'delivery', turnId: 'd' })
   await $.tool.call({ tool: 'Write', file_path: '/tmp/notes.md', content: 'Not the handoff.' })
   await stop($, quiet)
@@ -219,46 +163,40 @@ test('a delivery turn ahead of the queued /handoff is not taken for its turn', a
   expect(world.prompts).toEqual([continuation])
 })
 
-// contract: a /handoff that never starts fails the handoff after three ticks counted only while no main-agent turn runs, naming why and the document it looked for, followed by the run's trail, sends the coordinator exactly one failure notice when persisted, and mail flows again
-test('a /handoff that never starts fails after three idle ticks, and mail flows again', async ($, on) => {
+// contract: a /handoff that never starts fails the handoff after three ticks counted only while no main-agent turn runs, naming why and the document it looked for, followed by the run's trail; its notice is owed, and op 1, which answered the mail frozen while it was queued, answers it free
+test('a /handoff that never starts fails after three idle ticks, its notice is owed and op 1 answers its mail free', { plugins: [nounCaller] }, async ($, on) => {
   const { world } = arrangeUnit(on)
+  const askHandoff = (): Promise<unknown> => callNoun($, 'flow', { form: 'session', fields: ['handoff'] })
   await startSession($)
-  await turn($, world, 'w')
-  deliver(world, 'm1', 'Held until the handoff fails.')
+  await startPersonHandoff($, world)
   await $.turn.start({ text: 'long work', turnId: 'x' })
   await advanceTicks(world, 3)
   expect(world.sessions.get('sid')?.handoff).toMatchObject({ state: 'running' })
+  expect(await askHandoff()).toMatchObject({ handoff: { kind: 'found', value: { mailFrozen: true } } })
   await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'x' })
   await world.clock.settle()
   await advanceTicks(world, 3)
   expect(readFailure(world)).toMatch(/^\/handoff did not start within 3 ticks of the session being idle, and no handoff document was taken: looked for (\/tmp\/handoff-\S+\.md), where the \/handoff turn was asked to write it \(no file at \1\); start the handoff again: \/flow handoff; trail: \S/)
-  const failed = noticesWith(world, 'handoff failed: ')
-  expect(failed).toHaveLength(1)
-  expect(failed[0]).toContain(held)
-  expect(world.files.get(`${records}/notices/feature.json`)).toContain('handoff failed: ')
-  expect(await enterOwnPrompt($, mailNudge)).toContain('Held until the handoff fails.')
+  expectOwedFailure(world)
+  expect(await askHandoff()).toMatchObject({ handoff: { kind: 'found', value: { mailFrozen: false } } })
 })
 
 for (const path of failures) {
-  // contract: a failed handoff shows its reason, clears nothing before /clear, and sends the coordinator exactly one failure notice when persisted
-  test(`a handoff failed by ${path.name} shows its reason and notifies once`, async ($, on) => {
-    const holder: { world?: World } = {}
-    const unit = arrangeUnit(on, ['next'], path.changes?.(holder) ?? {})
-    holder.world = unit.world
-    await path.fail(unit, $)
-    expect(unit.world.chat.id).toBe(path.chat)
-    if (path.chat === 'sid') expect(unit.world.commands).not.toContain('clear')
-    expect(readFailure(unit.world)).toMatch(path.reason)
-    const failed = noticesWith(unit.world, 'handoff failed: ')
-    expect(failed).toHaveLength(1)
-    expect(failed[0]).toContain(held)
-    expect(unit.world.files.get(`${records}/notices/feature.json`)).toContain('handoff failed: ')
+  // contract: a failed handoff shows its reason, clears nothing before /clear, and owes one notice of its failure in the chat that shows it
+  test(`a handoff failed by ${path.name} shows its reason, and its notice is owed`, async ($, on) => {
+    const { world } = arrangeUnit(on, ['next'], path.changes())
+    await startPersonHandoff($, world)
+    if (path.hasTurn) await handoffTurn($, world)
+    expect(world.chat.id).toBe(path.chat)
+    if (path.chat === 'sid') expect(world.commands).not.toContain('clear')
+    expect(readFailure(world)).toMatch(path.reason)
+    expectOwedFailure(world)
   })
 }
 
-// contract: a /handoff turn that writes no document fails the handoff with that reason, followed by the run's trail, once its grace period ends, clears nothing, and sends the coordinator exactly one failure notice when persisted
-test('a handoff failed by no single document shows its reason and notifies once', async (_$, on) => {
-  // why: direct dispatch, so the test pays no engine start; the failure paths above drive the failure and its notice through the engine.
+// contract: a /handoff turn that writes no document fails the handoff with that reason, followed by the run's trail, once its grace period ends, clears nothing, and owes one notice of its failure
+test('a handoff failed by no single document shows its reason, and its notice is owed', async (_$, on) => {
+  // why: direct dispatch, so the test pays no engine start; the failure paths above drive the failure and its owed notice through the engine.
   const { world } = arrangeUnit(on)
   const { harness } = await startDirectHandoff(world)
   await startTurnDirect(harness, 'h', handoffTurnText(world))
@@ -269,39 +207,36 @@ test('a handoff failed by no single document shows its reason and notifies once'
   await harness.tick()
   expect(world.commands).not.toContain('clear')
   expect(readFailure(world)).toMatch(/^no handoff document was taken: looked for (\/tmp\/handoff-\S+\.md), where the \/handoff turn was asked to write it \(no file at \1\); start the handoff again: \/flow handoff; trail: \S/)
-  const failed = noticesWith(world, 'handoff failed: ')
-  expect(failed).toHaveLength(1)
-  expect(failed[0]).toContain(held)
-  expect(world.files.get(`${records}/notices/feature.json`)).toContain('handoff failed: ')
+  expectOwedFailure(world)
 })
 
-// contract: a handoff an interrupted turn failed clears nothing and shows its reason followed by the run's trail, and its failure notice, whose send fails, is sent exactly once by the next tick; no automatic handoff starts later in that session, and a person's /flow handoff starts one with no second notice
-test('a handoff failed by the turn interrupted notifies once by the tick, starts nothing by itself, and /flow handoff starts one', async ($, on) => {
-  const fault = { isArmed: true }
-  const { world } = arrangeUnit(on, ['next'], { failRun: argv => fault.isArmed && isNoticeSend(argv) ? { exitCode: 1, stderr: 'disk full' } : undefined })
-  await startSession($)
-  await turn($, world, 'w')
+// contract: an automatic handoff an interrupted turn failed clears nothing and shows its reason followed by the run's trail; op 4 starts none later in that session, and a person's /flow handoff starts one
+test('a handoff failed by the turn interrupted is started again by /flow handoff, never by op 4', { plugins: [nounCaller] }, async ($, on) => {
+  const world = await queueHandoff($, on)
   await handoffTurn($, world, { reason: 'aborted' })
   expect(world.commands).not.toContain('clear')
   expectTrailedFailure(world, 'turn interrupted')
-  expect(noticesWith(world, 'handoff failed: ')).toHaveLength(0)
-  fault.isArmed = false
-  await advanceTicks(world, 1)
-  const failed = noticesWith(world, 'handoff failed: ')
-  expect(failed).toHaveLength(1)
-  expect(failed[0]).toContain(held)
-  expect(world.files.get(`${records}/notices/feature.json`)).toContain('handoff failed: ')
+  await expectHeld($, world)
   const runs = handoffRuns(world)
-  await turn($, world, 'later')
-  expect(handoffRuns(world)).toBe(runs)
-  await runFlowCommand($, 'handoff')
-  await world.clock.settle()
+  await startPersonHandoff($, world)
   expect(handoffRuns(world)).toBe(runs + 1)
-  expect(noticesWith(world, 'handoff failed: ')).toHaveLength(1)
 })
 
-// contract: a reload after /clear and the carried unit's rebind, before the continuation is marked submitted, leaves the carried session failed, the new load's session start sends the failure notice with no later turn, and the replaced load submits no continuation
-test('a reload between /clear and the continuation fails the handoff and notifies at once', async (_$, on) => {
+// contract: a handoff failure whose notice was settled blocks no later carry-over: a person's /flow handoff after it clears the chat once and submits the continuation, and neither chat owes a notice again
+test('a settled handoff failure blocks no later carry-over', { plugins: [nounCaller] }, async ($, on) => {
+  const world = await queueHandoff($, on)
+  await handoffTurn($, world, { reason: 'aborted' })
+  expectOwedFailure(world)
+  expect(await callNoun($, 'step', { form: 'settle', notice: world.sessions.get('sid')?.handoffNotice?.key })).toEqual({ kind: 'settled' })
+  await startPersonHandoff($, world)
+  await handoffTurn($, world, { turnId: 'h2' })
+  expect(world.commands.filter(command => command === 'clear')).toHaveLength(1)
+  expect(world.prompts).toEqual([continuation])
+  expect({ sid: world.sessions.get('sid')?.handoffNotice, next: world.sessions.get('next')?.handoffNotice }).toEqual({ sid: undefined, next: undefined })
+})
+
+// contract: a reload after /clear and the carried unit's rebind, before the continuation is marked submitted, leaves the carried session failed by the new load's session start, which owes one notice of it, and the replaced load submits no continuation
+test('a reload between /clear and the continuation fails the handoff at the new load\'s start, and its notice is owed', async (_$, on) => {
   const { world } = arrangeUnit(on)
   const base = createTestPort(world)
   const armed = { isOn: true }
@@ -325,62 +260,44 @@ test('a reload between /clear and the continuation fails the handoff and notifie
   await startTurnDirect(harness, 'h', handoffTurnText(world))
   await writeHandoffDocument(harness)
   await completeTurnDirect(harness, 'h')
-  expect({ isArmed: armed.isOn, reason: readFailure(world, 'next'), notices: noticesWith(world, 'handoff failed: ').length, prompts: world.prompts }).toEqual({
-    isArmed: false, notices: 1, prompts: [],
-    reason: 'the load that cleared the session ended before its carry-over finished (mod reload), so its continuation may have been submitted: check the pane; its document is /tmp/handoff.md; start the handoff again: /flow handoff',
+  const reason = 'the load that cleared the session ended before its carry-over finished (mod reload), so its continuation may have been submitted: check the pane; its document is /tmp/handoff.md; start the handoff again: /flow handoff'
+  expect({ isArmed: armed.isOn, reason: readFailure(world, 'next'), notice: world.sessions.get('next')?.handoffNotice, prompts: world.prompts })
+    .toEqual({ isArmed: false, reason, notice: { kind: 'failed', key: world.sessions.get('sid')?.claim?.key, reason }, prompts: [] })
+})
+
+// contract: an automatic handoff whose settle misses once is settled by the next tick, never only at the next session start, and the cleared chat then owes one notice that it continued from its document
+test('an automatic handoff whose settle misses once is settled by the tick, which leaves its continuation notice owed', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: false }
+  // why: armed by the continuation's submit, so only the settle that turns the pending notice into the continued one misses.
+  const world = await queueHandoff($, on, {
+    missSessionWrite: value => fault.isArmed && value.sessionId === 'next' && value.handoffNotice?.kind === 'continued',
+    beforePromptSubmit: text => {
+      if (text.startsWith(handoffResumeLead)) fault.isArmed = true
+    },
   })
-})
-
-// contract: a completed automatic handoff sends the coordinator exactly one notice naming its document, kept in the notice record /flow report reads, even with another notice in between and further ticks; the mail it held enters with the continuation
-test('a completed automatic handoff notifies the coordinator once with its document', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await startSession($)
-  await turn($, world, 'w')
-  deliver(world, 'm1', 'Held until the continuation.')
   await handoffTurn($, world)
-  expect(noticesWith(world, 'continued in a new session from /tmp/handoff.md')).toHaveLength(1)
-  expect(await enterOwnPrompt($, continuation)).toContain('Held until the continuation.')
-  await turn($, world, 'r', quiet, 'error')
-  await advanceTicks(world, 2)
-  expect(noticesWith(world, 'continued in a new session from /tmp/handoff.md')).toHaveLength(1)
-  expect(noticesWith(world, 'is blocked')).toHaveLength(1)
-  expect(world.files.get(`${records}/notices/feature.json`)).toContain('continued in a new session from /tmp/handoff.md')
-})
-
-// contract: a person's completed handoff sends no continuation notice
-test('a person\'s completed handoff sends no continuation notice', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await runFlowCommand($, 'handoff')
-  await world.clock.settle()
-  await handoffTurn($, world)
-  expect(world.commands).toEqual(['handoff', 'clear'])
-  expect(noticesWith(world, 'continued in a new session')).toHaveLength(0)
-})
-
-// contract: a handoff notice whose send fails stays owed and the session tick sends it, once
-test('a handoff notice whose send fails is sent by the tick', async ($, on) => {
-  const fault = { isArmed: true }
-  const { world } = arrangeUnit(on, ['next'], {
-    session: { flow: 'fix', ...buildOwedFailure('turn interrupted') },
-    failRun: argv => fault.isArmed && isNoticeSend(argv) ? { exitCode: 1, stderr: 'disk full' } : undefined,
-  })
-  await startSession($)
-  expect(noticesWith(world, 'handoff failed: turn interrupted')).toHaveLength(0)
+  expect(world.sessions.get('next')?.handoffNotice?.kind).toBe('pending')
   fault.isArmed = false
   await advanceTicks(world, 1)
-  expect(noticesWith(world, 'handoff failed: turn interrupted')).toHaveLength(1)
-  await advanceTicks(world, 1)
-  expect(noticesWith(world, 'handoff failed: turn interrupted')).toHaveLength(1)
+  expect(world.sessions.get('next')?.handoffNotice).toEqual({ kind: 'continued', key: world.sessions.get('sid')?.claim?.key, document: '/tmp/handoff.md' })
 })
 
-// contract: with autoHandoff false nothing starts by itself, and /flow handoff still hands off
-test('autoHandoff off starts nothing by itself, and /flow handoff still hands off', { options: { autoHandoff: false } }, async ($, on) => {
+// contract: a person's completed handoff leaves the cleared chat with the unit and no notice owed, neither that it continued nor any other
+test('a person\'s completed handoff owes no continuation notice', async ($, on) => {
   const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  expect(handoffRuns(world)).toBe(0)
-  await runFlowCommand($, 'handoff')
-  await world.clock.settle()
+  await startPersonHandoff($, world)
   await handoffTurn($, world)
   expect(world.commands).toEqual(['handoff', 'clear'])
-  expect(world.prompts).toEqual([continuation])
+  const cleared = world.sessions.get('next')
+  expect({ unit: cleared?.unit, notice: cleared?.handoffNotice }).toEqual({ unit: { branch: 'feature', issues: [1] }, notice: undefined })
+})
+
+// contract: the core by itself never starts a handoff: a long unit's quiet answered turn end and the tick after it run no command, though op 4, asked for that same turn end, starts one
+test('with the core alone, there is no automatic handoff', { plugins: [nounCaller] }, async ($, on) => {
+  const { world } = arrangeUnit(on)
+  await startSession($)
+  await turn($, world, 'w')
+  await advanceTicks(world, 1)
+  expect(world.commands).toEqual([])
+  expect(await askAutomatic($, 'w')).toEqual({ kind: 'started' })
 })

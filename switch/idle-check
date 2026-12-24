@@ -1,0 +1,130 @@
+#!/bin/bash
+set -euo pipefail
+
+# devkit-switch idle check: runs inside the source's running project container (docker exec). It
+# prints "idle" and exits 0 when no agent session is working there, else prints one
+# "busy: <reason>" line per finding and exits 1; when it cannot judge, it prints one
+# "error: <reason>" line and exits 2. The controller (DevkitSwitch.psm1) is its only caller, and
+# takes anything but a lone "idle" with exit 0 as not idle.
+#
+#   - When herdr's server runs, `herdr agent list` must report every agent idle or done: any
+#     other status, a new one included, counts as busy. A list that fails, or prints no agent
+#     list, cannot be judged: an error.
+#   - Every process whose command matches an agent pack's `command` must carry HERDR_PANE_ID, and
+#     herdr's server must run, since herdr was consulted only then. The command is the basename
+#     of argv[0], or, when that basename is node, of its first non-option argument; in both cases
+#     .exe, .js, .mjs or .cjs stripped.
+#
+# _DEVKIT_PROC, _DEVKIT_AGENTS_DIR and _DEVKIT_HERDR are test seams, not settings.
+
+PROC="${_DEVKIT_PROC:-/proc}"
+HERDR="${_DEVKIT_HERDR:-herdr}"
+AGENTS_DIR="${_DEVKIT_AGENTS_DIR:-}"
+busy=0
+
+# why: the script arrives through docker exec with no path of its own, so the image's devkit-keeper link locates the script tree
+if [[ -z "$AGENTS_DIR" ]]; then
+	if ! keeper="$(command -v devkit-keeper)" || ! keeper="$(readlink -f "$keeper")"; then
+		echo "error: devkit-keeper is not on PATH, so the script tree cannot be found"
+		exit 2
+	fi
+	loader="${keeper%/bin/devkit-keeper}/setup/lib/loader.sh"
+	# why: a missing loader must fail closed with exit 2, whatever the shell does on a failed source
+	[[ -r "$loader" ]] || { echo "error: could not load the script tree through $keeper"; exit 2; }
+	trap 'echo "error: could not load the script tree through $keeper"; exit 2' ERR
+	# shellcheck source=public/scripts/setup/lib/loader.sh
+	source "$loader"
+	trap - ERR
+	AGENTS_DIR="$DEVCONTAINER_AGENTS_DIR"
+fi
+if [[ ! -d "$AGENTS_DIR" ]]; then
+	echo "error: the agent packs directory $AGENTS_DIR is missing"
+	exit 2
+fi
+
+# command_of <cmdline file>: the process's command by the pack rule, empty when none
+# Stdout: the command, one line
+command_of() {
+	local -a argv
+	local name arg
+	mapfile -d '' -t argv 2>/dev/null < "$1" || return 0
+	((${#argv[@]})) || return 0
+	name="${argv[0]##*/}"
+	if [[ "${name%.exe}" == node ]]; then
+		name=''
+		for arg in "${argv[@]:1}"; do
+			[[ "$arg" == -* ]] && continue
+			name="${arg##*/}"
+			break
+		done
+	fi
+	name="${name%.exe}"
+	name="${name%.js}"
+	name="${name%.mjs}"
+	name="${name%.cjs}"
+	printf '%s\n' "$name"
+}
+
+# server_runs: succeeds when a process runs `herdr server`
+server_runs() {
+	local cmdline i
+	local -a argv
+	for cmdline in "$PROC"/[0-9]*/cmdline; do
+		mapfile -d '' -t argv 2>/dev/null < "$cmdline" || continue
+		for ((i = 0; i + 1 < ${#argv[@]}; i++)); do
+			[[ "${argv[i]##*/}" == herdr && "${argv[i + 1]}" == server ]] && return 0
+		done
+	done
+	return 1
+}
+
+mapfile -t commands < <(sed -n 's/^ *"command": *"\([^"]*\)".*/\1/p' "$AGENTS_DIR"/*/agent.json 2>/dev/null)
+# why: with no pack command the process scan matches nothing and would read as idle
+if ((${#commands[@]} == 0)); then
+	echo "error: no agent pack in $AGENTS_DIR names a command"
+	exit 2
+fi
+
+server=0
+if server_runs; then
+	server=1
+	code=0
+	list=$(timeout -s KILL 10 "$HERDR" agent list 2>&1) || code=$?
+	shown="${list//$'\n'/ }"
+	if ((code)); then
+		echo "error: could not read herdr's agent list: herdr agent list exited $code${shown:+: $shown}"
+		exit 2
+	# why: -n with input fails on an empty answer, and a list that is not an array is an error, so neither reads as no agent
+	elif ! found=$(jq -rn 'input | .result.agents | if type == "array" then .[] else error("no agent list") end
+		| select(.agent_status != "idle" and .agent_status != "done")
+		| "busy: the agent in herdr pane \(.pane_id) is \(.agent_status)"' <<< "$list" 2>/dev/null); then
+		echo "error: could not read herdr's agent list: ${shown:-herdr agent list printed nothing}"
+		exit 2
+	elif [[ -n "$found" ]]; then
+		printf '%s\n' "$found"
+		busy=1
+	fi
+fi
+
+for dir in "$PROC"/[0-9]*; do
+	pid="${dir##*/}"
+	[[ "$pid" == "$$" || "$pid" == "$BASHPID" ]] && continue
+	name=$(command_of "$dir/cmdline")
+	[[ -n "$name" ]] || continue
+	for command in "${commands[@]}"; do
+		[[ "$name" == "$command" ]] || continue
+		if ! grep -qz '^HERDR_PANE_ID=' "$dir/environ" 2>/dev/null; then
+			echo "busy: $command (pid $pid) runs outside herdr"
+			busy=1
+		# why: herdr's panes die with its server, so a pane process with no server seen means herdr was never asked
+		elif ((server == 0)); then
+			echo "busy: $command (pid $pid) runs in a herdr pane but herdr's server is not seen"
+			busy=1
+		fi
+	done
+done
+
+if ((busy == 0)); then
+	echo idle
+fi
+exit "$busy"

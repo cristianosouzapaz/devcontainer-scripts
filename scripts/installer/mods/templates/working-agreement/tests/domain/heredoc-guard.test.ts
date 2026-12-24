@@ -2,13 +2,12 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { noFlow, verifyFile } from '../support/builders'
-import { buildScope, createWorld, markSpawned, scopeFile } from '../support/world'
+import { createWorld } from '../support/world'
 import type { Options } from '../support/world'
 
-const sessions: [string, Options, boolean][] = [
-  ['a session with no flow', { session: noFlow }, false],
-  ['a declared unit', { verifyFile }, false],
-  ['a delegated unit', { verifyFile }, true],
+const sessions: [string, Options][] = [
+  ['a session with no flow', { session: noFlow }],
+  ['a declared unit', { verifyFile }],
 ]
 
 // why: the command seen live, a Python script editing a Bats file whose stubs use <<'EOF', so line 4 ends the outer heredoc and Bash runs the rest of the body as shell.
@@ -29,13 +28,10 @@ const wellFormed = [
   ['a here-string', 'cat <<< "EOF"'],
 ] as const
 
-for (const [session, options, isDelegated] of sessions) {
+for (const [session, options] of sessions) {
+  // contract: a heredoc whose body opens another with its own delimiter and goes on after the first closing line is refused, naming that line and the way out, with a declared unit or none
   test(`in ${session}, the Bash guard refuses a heredoc whose body holds its own delimiter, naming the line and the way out`, async ($, on) => {
-    const world = createWorld(on, { branch: 'feat' }, { ...options })
-    if (isDelegated) {
-      world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-      markSpawned(world, [1])
-    }
+    createWorld(on, { branch: 'feat' }, { ...options })
     const deny = (await $.tool.call({ tool: 'Bash', command: earlyEnd })).deny ?? ''
     expect(deny).toContain('closes at line 4')
     expect(deny).toContain('non-empty lines follow')

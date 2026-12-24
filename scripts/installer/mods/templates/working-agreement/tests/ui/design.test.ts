@@ -10,9 +10,10 @@ import type { Position } from '../../hooks/domain/step-states'
 import { toFlowRow } from '../../hooks/domain/rows'
 import { keyWidth } from '../../hooks/ui/theme'
 import { buildView } from '../../hooks/ui/view-model'
+import { handoffRunningRefusal } from '../../hooks/features/handoff'
 import { renderStatusText } from '../../hooks/ui/status-text'
 import { pushedCloseOut, diagnoseRuns, diagnosisComment } from '../support/builders'
-import { checkTheme, expectText, mountPane, readFlowStatus, readPromptContext, serveDisplayed, startSession, textOf } from '../support/helpers'
+import { checkTheme, expectText, mountPane, readFlowStatus, readPromptContext, runFlowCommand, serveDisplayed, startSession, textOf } from '../support/helpers'
 import type { DrawnNode } from '../support/helpers'
 import { createWorld } from '../support/world'
 
@@ -196,7 +197,7 @@ for (const action of ['start', 'continue'] as const) {
 }
 
 test('a running handoff keeps Continue dimmed even for a finished unit and ignores presses', async ($, on) => {
-  const { commands, clock } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, session: { ...pushedCloseOut.session, handoff: { state: 'running', key: 'sid:1', isAutomatic: false, startedAt: 1, document: '/tmp/handoff-sid-1.md' } } })
+  const { commands, clock, logs } = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, session: { ...pushedCloseOut.session, handoff: { state: 'running', key: 'sid:1', isAutomatic: false, startedAt: 1, document: '/tmp/handoff-sid-1.md' } } })
   await readFlowStatus($)
   const ui = await mountPane($, { columns: 60 })
   const button = await ui.find({ key: 'c' })
@@ -207,6 +208,25 @@ test('a running handoff keeps Continue dimmed even for a finished unit and ignor
   await ui.press({ key: 'c' })
   await clock.settle()
   expect(commands).toEqual([])
+  expect(logs.filter(entry => entry.text.includes('Continue in new session is ignored: a handoff is already running'))).toHaveLength(1)
+  await ui.unmount()
+})
+
+// contract: a Start new session press while this load holds a handoff its record does not show starts nothing and toasts the refusal /flow handoff gives
+test('Start new session pressed while a handoff runs off the record clears nothing and toasts the running refusal', async ($, on) => {
+  const fault = { isArmed: false }
+  // why: a throwing write hook is skipped by the engine, which then writes anyway; a missed compare-and-set really fails the write.
+  const world = createWorld(on, { branch: 'feat', ahead: 1 }, { ...pushedCloseOut, missSessionWrite: value => fault.isArmed && value.handoff?.state === 'running' })
+  await startSession($)
+  await readFlowStatus($)
+  const ui = await mountPane($, { columns: 60 })
+  fault.isArmed = true
+  // why: the start's record write throws, so the command may fail; this load still holds the run it started.
+  await runFlowCommand($, 'handoff').catch(() => undefined)
+  await world.clock.settle()
+  await ui.press({ key: 'n' })
+  await world.clock.settle()
+  expect({ clears: world.commands.filter(command => command === 'clear'), toasts: world.toasts }).toEqual({ clears: [], toasts: [handoffRunningRefusal] })
   await ui.unmount()
 })
 

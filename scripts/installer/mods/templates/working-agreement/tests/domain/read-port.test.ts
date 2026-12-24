@@ -1,9 +1,13 @@
 import type { On } from 'claude-code'
 import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
+import { buildSavedSession, noFlow } from '../support/builders'
+import { become } from '../support/helpers'
 import { createTestPort, createWorld, records } from '../support/world'
 import type { World } from '../support/world'
 import { createReadPort } from '../../hooks/core/read-port'
+import { createSharingPort } from '../../hooks/core/sharing-port'
+import { initializeSession } from '../../hooks/core/session-records'
 import type { EnginePort } from '../../hooks/core/engine-port'
 import type { Read } from '../../hooks/lib/read'
 
@@ -45,7 +49,7 @@ async function arrange(on: On): Promise<Arranged> {
 // contract: a write through the sharing port drops reused reads: a record rewritten by a temporary write and a move reads its new content from the boundary
 test('a write and a move through the sharing port make the next record read reach the boundary', async (_$, on) => {
   const { world, reads, direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const temporary = `${records}/spawn/.tmp-12`
   expect(await port.files.read(record)).toBe('{"v":1}')
   await port.files.write(temporary, '{"v":2}')
@@ -57,7 +61,7 @@ test('a write and a move through the sharing port make the next record read reac
 // contract: a write-capable engine call through the sharing port drops reused reads, so the next record read reaches the boundary
 test('a session write through the sharing port makes the next record read reach the boundary', async (_$, on) => {
   const { reads, direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   await port.files.read(record)
   const held = await port.readSessionState()
   await port.writeSessionState(held.value!, held.version)
@@ -65,10 +69,67 @@ test('a session write through the sharing port makes the next record read reach 
   expect(reads.count).toBe(2)
 })
 
+// contract: an op-1 call that observes, alone or in a list, drops the sharing port's reused reads when it starts and when it settles, since the core then writes an observed end; one that does not observe keeps them
+test('an observing op-1 call through the sharing port makes the next record read reach the boundary', async (_$, on) => {
+  const { reads, direct } = await arrange(on)
+  const port = createSharingPort({ ...direct, readFlow: async () => ({}) }, records)
+  await port.files.read(record)
+  await port.readFlow({ form: 'session' })
+  await port.files.read(record)
+  expect(reads.count).toBe(1)
+  await port.readFlow({ form: 'session', fields: ['unit.position'], observe: true })
+  await port.files.read(record)
+  await port.readFlow({ form: 'list', calls: [{ form: 'session' }, { form: 'session', fields: ['unit.position'], observe: true }] })
+  await port.files.read(record)
+  expect(reads.count).toBe(3)
+})
+
+// contract: an op-1 call that observes nothing is answered from the first answer it got on the sharing port, alone or in a list, until a write; an unreadable field or an unknown branch is asked again
+test('the sharing port reuses an op-1 answer until a write, and never a failed one', async (_$, on) => {
+  const { direct } = await arrange(on)
+  const asked: number[] = []
+  const port = createSharingPort({ ...direct, readFlow: async args => {
+    const answer = (call: typeof args): object => {
+      if (call.form !== 'named') return {}
+      asked.push(call.issue)
+      return { named: { kind: 'found', value: call.issue === 2 ? { kind: 'unknown', reason: 'the refs cannot be listed' } : { kind: 'absent' } } }
+    }
+    return args.form === 'list' ? { list: args.calls.map(answer) } : answer(args)
+  } }, records)
+  await port.readFlow({ form: 'list', calls: [{ form: 'named', issue: 1 }, { form: 'named', issue: 2 }] })
+  await port.readFlow({ form: 'named', issue: 1 })
+  await port.readFlow({ form: 'named', issue: 2 })
+  expect(asked).toEqual([1, 2, 2])
+  await port.files.write(`${records}/x.json`, '{}')
+  await port.readFlow({ form: 'named', issue: 1 })
+  expect(asked).toEqual([1, 2, 2, 1])
+})
+
+// contract: a chat a /clear starts while a sharing port's call runs is seeded with a record of its own, never with the previous chat's, whose id the port read before the /clear
+test('a sharing port that read the session id before a /clear seeds the cleared chat with its own record', async (_$, on) => {
+  const { world, direct } = await arrange(on)
+  world.files.set(`${records}/s/sid.json`, JSON.stringify((await direct.readSessionState()).value))
+  const port = createSharingPort(direct, records)
+  await port.readSessionId()
+  become(world, 'next')
+  await initializeSession(port)
+  expect(world.sessions.get('next')?.sessionId).toBe('next')
+})
+
+// contract: a /clear while an unseeded chat's mirror is read leaves the new chat, unseeded too, a record of its own, never the previous chat's, on a port that shares nothing
+test('a /clear during an unseeded chat\'s seed leaves the cleared chat its own record', async (_$, on) => {
+  const path = `${records}/s/sid.json`
+  const world: World = createWorld(on, { branch: 'main' }, { session: noFlow, isStateAbsent: true, beforeRead: read => { if (read === path) become(world, 'next') } })
+  await world.ready
+  world.files.set(path, JSON.stringify(buildSavedSession()))
+  await initializeSession(createTestPort(world))
+  expect(world.sessions.get('next')?.sessionId).toBe('next')
+})
+
 // contract: a process spawn through the sharing port drops reused reads, so the next record read reaches the boundary
 test('a process spawn through the sharing port makes the next record read reach the boundary', async (_$, on) => {
   const { reads, direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   await port.files.read(record)
   const stream = port.processes.spawn({ argv: ['true'] })
   await stream.return(undefined as never)
@@ -79,7 +140,7 @@ test('a process spawn through the sharing port makes the next record read reach 
 // contract: a gh call outside the inventoried read shapes invalidates like a write, so the next record read reaches the boundary
 test('a gh call outside the inventoried reads makes the next record read reach the boundary', async (_$, on) => {
   const { reads, direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   await port.files.read(record)
   await port.processes.run(['gh', 'issue', 'view', '12', '--json', 'title'], { timeoutMs: 10000 }).catch(() => undefined)
   await port.files.read(record)
@@ -93,7 +154,7 @@ test('a file read outside the records directory is never reused', async (_$, on)
   const world = createWorld(on, { branch: 'main' }, { beforeRead: path => { if (path === outside) reads.count += 1 } })
   await world.ready
   world.files.set(outside, 'x')
-  const port = createReadPort(createTestPort(world), false, { records })
+  const port = createSharingPort(createTestPort(world), records)
   await port.files.read(outside)
   await port.files.read(outside)
   expect(reads.count).toBe(2)
@@ -139,7 +200,7 @@ function countSession(direct: EnginePort, isFirstFailing = false): Counted {
 test('the sharing port reads the session id and working directory once each, across a write', async (_$, on) => {
   const { direct } = await arrange(on)
   const { inner, counts } = countSession(direct)
-  const port = createReadPort(inner, false, { records })
+  const port = createSharingPort(inner, records)
   const first = [await port.readSessionId(), await port.readCwd()]
   const held = await port.readSessionState()
   await port.writeSessionState(held.value!, held.version)
@@ -151,7 +212,7 @@ test('the sharing port reads the session id and working directory once each, acr
 test('a rejected session id or working directory read is read again', async (_$, on) => {
   const { direct } = await arrange(on)
   const { inner, counts } = countSession(direct, true)
-  const port = createReadPort(inner, false, { records })
+  const port = createSharingPort(inner, records)
   const failed = await Promise.allSettled([port.readSessionId(), port.readCwd()])
   expect(failed.map(result => result.status)).toEqual(['rejected', 'rejected'])
   expect([await port.readSessionId(), await port.readCwd()]).toEqual([await direct.readSessionId(), await direct.readCwd()])
@@ -182,7 +243,7 @@ function decoding(isFailing = false): Decoding {
 // contract: the sharing port decodes a record once per decoder and path, so a second caller gets the decoded value without decoding again
 test('the sharing port decodes a record once for every caller', async (_$, on) => {
   const { direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const { decode, decodes } = decoding()
   const [first, second] = [await decode(port), await decode(port)]
   expect({ first, second, decodes: decodes.count })
@@ -192,7 +253,7 @@ test('the sharing port decodes a record once for every caller', async (_$, on) =
 // contract: a write or a spawn through the sharing port drops a shared decode, so the next decode reads the record's new content
 test('a write or a spawn through the sharing port makes the next decode run again', async (_$, on) => {
   const { world, direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const { decode, decodes } = decoding()
   await decode(port)
   await port.files.write(record, '{"v":2}')
@@ -209,7 +270,7 @@ test('a write or a spawn through the sharing port makes the next decode run agai
 // contract: a decode started while a write through the sharing port is in flight is not kept, so the next decode after the write runs again
 test('a decode started during a write is decoded again once the write settled', async (_$, on) => {
   const { direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const { decode, decodes } = decoding()
   const writing = port.files.write(record, '{"v":2}')
   await decode(port)
@@ -220,7 +281,7 @@ test('a decode started during a write is decoded again once the write settled', 
 // contract: an unreadable decode is never shared, so the next caller decodes again
 test('an unreadable decode is decoded again by the next caller', async (_$, on) => {
   const { direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const { decode, decodes } = decoding(true)
   const answers = [await decode(port), await decode(port)]
   expect({ kinds: answers.map(answer => answer.kind), decodes: decodes.count }).toEqual({ kinds: ['unreadable', 'unreadable'], decodes: 2 })
@@ -229,7 +290,7 @@ test('an unreadable decode is decoded again by the next caller', async (_$, on) 
 // contract: one caller's attempt to change a nested field of a shared decoded value cannot change what another caller sees
 test('a mutation attempt on a shared decoded value leaves it unchanged for the next caller', async (_$, on) => {
   const { direct } = await arrange(on)
-  const port = createReadPort(direct, false, { records })
+  const port = createSharingPort(direct, records)
   const { decode } = decoding()
   const first = await decode(port)
   const attempt = (change: () => void): void => {

@@ -1,7 +1,6 @@
 import { isIssueNumber, isNonEmptyString, isRecord, isStringArray, rejectUnknownFields } from '../lib/guards'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
-import { costs } from './review-table'
 
 /** A label `/flow setup-labels` creates or updates, with its optional color and description. */
 export interface LabelSpec { color?: string; description?: string }
@@ -16,7 +15,7 @@ export interface IssuesConfig {
 export interface IssueInput {
   number?: number; title?: string; kind?: string; sections?: Record<string, string>; type?: string; priority?: string
   triage?: string; labels?: string[]; assignees?: string[]; milestone?: string; project?: string; parent?: number; blockedBy?: number[]
-  state?: string; reason?: string; duplicateOf?: number; comment?: string; body?: string; alternatives?: string; cost?: string
+  state?: string; reason?: string; duplicateOf?: number; comment?: string; body?: string
   removeBlockedBy?: number[]; removeParent?: boolean; removeMilestone?: boolean; removeLabels?: string[]; removeAssignees?: string[]
 }
 
@@ -26,11 +25,10 @@ interface LabelFamily { family: 'triage' | 'type' | 'priority'; allowed: string[
 /** The labels an issue write applies and the body it writes, once the fields passed. */
 interface CheckedFields { labels: string[]; body?: string }
 
+/** The issue tools, by the name after the mod's prefix. */
+export const issueTools = ['issue_create', 'issue_edit', 'issue_close', 'issue_comment'] as const
 /** The triage labels; every issue carries exactly one. */
 export const triageLabels = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix']
-
-/** The label an issue carries while it holds an open delegated decision: required, neither reviewed nor closed. */
-export const reviewLabel = 'delegated-review'
 
 const defaultLabels: Record<string, LabelSpec> = {
   'needs-triage': { color: 'd4c5f9', description: 'Needs evaluation before work can start' },
@@ -38,7 +36,6 @@ const defaultLabels: Record<string, LabelSpec> = {
   'ready-for-agent': { color: '0e8a16', description: 'Spec is complete and ready to be implemented' },
   'ready-for-human': { color: '0e8a16', description: 'Ready, but needs a human decision or interview first' },
   wontfix: { color: 'ffffff', description: 'Will not be worked on' },
-  [reviewLabel]: { color: 'c5def5', description: 'Has required delegated decisions the user has not reviewed yet' },
   'type::build': { color: '6c757d', description: 'Build system or dependencies' },
   'type::chore': { color: 'adb5bd', description: 'Maintenance, no src/test change' },
   'type::ci': { color: '495057', description: 'CI configuration' },
@@ -88,23 +85,18 @@ const issueFields = {
   parent: { ...issueNumber, description: 'Makes the issue a native sub-issue of this one; when the call gives it a new parent, an issue without a milestone takes the parent\'s open milestone.' },
   blockedBy: { type: 'array', items: issueNumber, description: 'Native blocked-by dependencies to add.' },
 }
-const issueDecisionFields = {
-  alternatives: { type: 'string', minLength: 1, description: 'For a delegated decision this write records: the alternatives considered.' },
-  reason: { type: 'string', minLength: 1, description: 'For a delegated decision this write records: its Reason.' },
-  cost: { type: 'string', enum: costs, description: 'For a delegated decision this write records: its cost of going back.' },
-}
 // why: a removal is its own parameter, never a sentinel value of the field it clears, so a typo cannot clear a field.
 const removalFields = {
   removeBlockedBy: { type: 'array', items: issueNumber, description: 'Native blocked-by dependencies to remove.' },
   removeParent: { type: 'boolean', enum: [true], description: 'Removes the native parent.' },
   removeMilestone: { type: 'boolean', enum: [true], description: 'Clears the milestone; the same call does not take the parent\'s.' },
-  removeLabels: { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Labels to remove; triage, type, priority, wayfinder:* and delegated-review labels are refused.' },
+  removeLabels: { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Labels to remove; triage, type, priority and wayfinder:* labels are refused.' },
   removeAssignees: { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Logins to unassign; an edit that would leave no assignee is refused, so a replacement goes in assignees in the same call.' },
 }
 /** Each issue tool's input schema: the tool registers it, and readIssueInput refuses a field another issue tool takes and it does not. */
 export const issueToolSchemas = {
-  issue_create: { type: 'object', properties: { ...issueFields, ...issueDecisionFields }, required: ['title', 'kind', 'sections', 'triage'], additionalProperties: false },
-  issue_edit: { type: 'object', properties: { number: issueNumber, ...issueFields, ...removalFields, ...issueDecisionFields, state: { type: 'string', enum: ['open'] } },
+  issue_create: { type: 'object', properties: issueFields, required: ['title', 'kind', 'sections', 'triage'], additionalProperties: false },
+  issue_edit: { type: 'object', properties: { number: issueNumber, ...issueFields, ...removalFields, state: { type: 'string', enum: ['open'] } },
     required: ['number'], additionalProperties: false },
   issue_close: { type: 'object', properties: { number: issueNumber, reason: { type: 'string', enum: closeReasons },
     duplicateOf: issueNumber, comment: { type: 'string', minLength: 1 } }, required: ['number', 'reason'], additionalProperties: false },
@@ -233,7 +225,7 @@ export function readIssueInput(tool: keyof typeof issueToolSchemas, args: Record
   const foreign = Object.keys(args).find(key => !own.includes(key) && Object.values(issueToolSchemas).some(schema => Object.hasOwn(schema.properties, key)))
   if (foreign !== undefined) return fail(`${foreign} is not a field of ${tool}.`)
   const input: Record<string, unknown> = {}
-  for (const key of ['title', 'kind', 'type', 'priority', 'triage', 'milestone', 'project', 'state', 'reason', 'comment', 'body', 'alternatives', 'cost']) {
+  for (const key of ['title', 'kind', 'type', 'priority', 'triage', 'milestone', 'project', 'state', 'reason', 'comment', 'body']) {
     if (args[key] === undefined) continue
     if (!isNonEmptyString(args[key])) return fail(`${key} must be a non-empty string.`)
     input[key] = args[key]
@@ -332,7 +324,7 @@ export function checkIssueFields(config: IssuesConfig, input: IssueInput, repoLa
 }
 
 /**
- * Refuses an edit that both adds and removes the same thing, or removes a label only its own field or a delegated review changes.
+ * Refuses an edit that both adds and removes the same thing, or removes a label only its own field or the user changes.
  * @param config - The issues config.
  * @param input - The call's fields.
  * @returns The refusal, or undefined when the removals stand.
@@ -352,6 +344,5 @@ export function findRemovalConflict(config: IssuesConfig, input: IssueInput): st
   // why: the label exempts a decision issue from the title pattern and the body sections, which the issue does not record, so nothing could re-check it.
   const decision = input.removeLabels?.find(name => isDecisionIssue([name]))
   if (decision !== undefined) return `removeLabels cannot remove ${decision}: a decision issue's wayfinder label is the user's to change, on GitHub.`
-  if (input.removeLabels?.includes(reviewLabel)) return `removeLabels cannot remove ${reviewLabel}: only the mod removes it, once the issue holds no open delegated decision.`
   return undefined
 }

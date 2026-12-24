@@ -3,13 +3,14 @@ import type { Engine } from 'claude-code/testing'
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { createFeaturePort } from '../../hooks/core/feature-port'
 import type { HandoffPort } from '../../hooks/features/handoff'
-import { armHandoffTurn, judgeAutoHandoff, noteHandoffPrompt, noteHandoffStop, startHandoff } from '../../hooks/features/handoff'
+import { armHandoffTurn, judgeAutoHandoff, noteHandoffPrompt, startHandoff } from '../../hooks/features/handoff'
 import type { HandoffState } from '../../types'
 import { createModuleHarness, newProcess } from './reload'
 import type { ModuleHarness } from './reload'
 import type { World } from './world'
-import { arrangeUnit, enterPrompt, quiet } from './auto-handoff'
+import { arrangeUnit, enterPrompt } from './auto-handoff'
 import { transient, transientKinds, unknownYet } from './transient-handoff'
+import { underTest } from './under-test'
 import { handoffTurnText } from './world'
 
 /**
@@ -21,13 +22,13 @@ import { handoffTurnText } from './world'
  */
 export function buildFirstFailure(kind?: string, key = 'sid:0'): HandoffState {
   const apiError = { key, promptId: 'P', ...kind === undefined ? {} : { kind } }
-  if (kind === undefined) return { state: 'failed', reason: unknownYet, apiError }
+  if (kind === undefined) return { state: 'failed', reason: unknownYet, isAutomatic: true, apiError }
   const isTransient = (transientKinds as readonly string[]).includes(kind)
-  return { state: 'failed', reason: isTransient ? transient(kind) : 'turn ended with error', apiError }
+  return { state: 'failed', reason: isTransient ? transient(kind) : 'turn ended with error', isAutomatic: true, apiError }
 }
 
 /**
- * Builds a delegated long unit whose first automatic handoff already failed, its notice delivered, after an earlier prompt with id Q, so
+ * Builds a long unit whose first automatic handoff already failed, its notice delivered, after an earlier prompt with id Q, so
  * a test drives only what follows the failure.
  * @param $ - The engine.
  * @param on - The test's hook registration.
@@ -37,7 +38,8 @@ export function buildFirstFailure(kind?: string, key = 'sid:0'): HandoffState {
  */
 export async function arrangeFailed($: Engine, on: Parameters<typeof arrangeUnit>[0], failure: HandoffState,
   changes: Parameters<typeof arrangeUnit>[2] = {}): Promise<World> {
-  const { world } = arrangeUnit(on, ['next', 'third'], { ...changes, session: { flow: 'fix', handoff: failure } })
+  const { world } = arrangeUnit(on, ['next', 'third'], { ...changes, session: { flow: 'fix', isLong: true, handoff: failure } })
+  underTest.coverUnit(world)
   await enterPrompt($, 'work', 'Q')
   return world
 }
@@ -55,7 +57,7 @@ export async function writeFailure(world: World, failure: HandoffState): Promise
 }
 
 /**
- * Starts a delegated long unit's automatic handoff in a direct-dispatch module, after an earlier prompt Q, and enters its `/handoff`
+ * Starts a long unit's automatic handoff in a direct-dispatch module, after an earlier prompt Q, and enters its `/handoff`
  * prompt P and arms its turn h, with the world options and port calls given, so a test can hold a step its contract races.
  * @param on - The test's hook registration.
  * @param changes - World options added to the unit's.
@@ -65,6 +67,7 @@ export async function writeFailure(world: World, failure: HandoffState): Promise
 export async function startDirectWith(on: Parameters<typeof arrangeUnit>[0], changes: Parameters<typeof arrangeUnit>[2] = {},
   overrides: (world: World) => Partial<EnginePort> = () => ({})): Promise<{ harness: ModuleHarness; port: HandoffPort }> {
   const { world } = arrangeUnit(on, ['next'], changes)
+  underTest.coverUnit(world)
   const harness = createModuleHarness(world, overrides(world))
   await newProcess(harness)
   const port = createFeaturePort(harness.port)
@@ -77,16 +80,7 @@ export async function startDirectWith(on: Parameters<typeof arrangeUnit>[0], cha
 }
 
 /**
- * Runs the direct-dispatch module's tick one minute on, as the engine's repeat would, and lets the work it deferred settle.
- * @param harness - The harness.
- */
-export async function tickDirect(harness: ModuleHarness): Promise<void> {
-  await harness.world.clock.advance(61000)
-  await harness.tick()
-}
-
-/**
- * Judges a main-agent turn end's automatic handoff in a direct-dispatch module, the session long and the turn's Stop quiet, so only how
+ * Judges a main-agent turn end's automatic handoff in a direct-dispatch module, the session long, so only how
  * the turn ended and the handoff's own state can hold it.
  * @param port - The feature port.
  * @param turnId - The turn.
@@ -96,7 +90,6 @@ export async function tickDirect(harness: ModuleHarness): Promise<void> {
 export async function judgeTurnEnd(port: HandoffPort, turnId: string, reason: string): Promise<string> {
   // why: the direct-dispatch port reads no context size, so the session is marked long as a turn end in the engine marks it.
   await port.withLock(() => port.updateSession(session => ({ ...session, isLong: true })))
-  noteHandoffStop(turnId, quiet.tasks, quiet.crons)
   const outcome = await judgeAutoHandoff(port, turnId, reason)
   return outcome.kind === 'held' ? `held: ${outcome.gate}` : outcome.kind
 }

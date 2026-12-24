@@ -3,7 +3,7 @@ import { expect } from 'claude-code/testing'
 import type { UnitEntry } from '../../hooks/domain/records'
 import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, noFlow } from '../support/builders'
-import { declareFlow, readFlowStatus, readPromptContext, runFlowCommand } from '../support/helpers'
+import { declareFlow, inside, readFlowStatus, readPromptContext, runFlowCommand } from '../support/helpers'
 import { buildChildEntry, buildRoundPullRequest, parentCheckout, roundCloseOut, seedChildren, withCommit } from '../support/parallel-worktrees'
 import { commitOid, createWorld, records } from '../support/world'
 import type { Checkout, Options } from '../support/world'
@@ -129,13 +129,13 @@ for (const issue of [362, 364]) {
   })
 }
 
-test('inside herdr the refused Follow-up names the spawn tool and the parent the child is cut from', async ($, on) => {
-  const world = createWorld(on, parentCheckout(), { session: noFlow, closingPrs: { 362: [closingFrom('par')] }, herdrEnv: { HERDR_ENV: '1' } })
+test('in a unit host the refused Follow-up gives the git cut command, naming no host', async ($, on) => {
+  const world = createWorld(on, parentCheckout(), { session: noFlow, closingPrs: { 362: [closingFrom('par')] }, herdrEnv: inside })
   await world.ready
   await seedChildren(world, exampleUnits())
   const reply = (await runFlowCommand($, 'follow-up #362')).text ?? ''
-  expect(reply).toContain('spawn tool')
-  expect(reply).toContain('cut from par')
+  expect(reply).toContain(cutFromPar('/repo'))
+  expect(reply).not.toContain('herdr')
 })
 
 test('on a child branch of the PR head, #362 enters through the closing PR of its base branch as a Follow-up child', async ($, on) => {

@@ -2,10 +2,9 @@ import type { Engine } from 'claude-code/testing'
 
 import { handoffResumeLead } from '../../hooks/features/handoff'
 import { diagnosed, diagnosisComment } from './builders'
-import { mailBox, unitAt } from './mail'
 import { startSkill } from './helpers'
-import { createWorld, markSpawned, records, seedDelegation } from './world'
-import type { Options, World } from './world'
+import { underTest } from './under-test'
+import type { createWorld, Options, World } from './world'
 import { handoffEnvelope, handoffTurnText } from './world'
 
 /** A background task as the engine lists it in a Stop. */
@@ -14,14 +13,14 @@ interface Task { id: string; type: string; status: string; description: string; 
 /** A turn's Stop: its background tasks and session crons, or undefined for a list the Stop leaves out. */
 interface StopLists { tasks?: Task[]; crons?: unknown[] }
 
-/** A delegated, long unit and the options it runs on, which a test may change while the world runs. */
+/** A long unit and the options it runs on, which a test may change while the world runs. */
 export interface Unit { world: World; options: Options; size: { tokens: number } }
 
 /**
  * The mod's own mail-wake monitor as the engine lists it in a Stop's background tasks: captured verbatim from Claude Code 2.1.329
  * on 2026-11-20. Its `command` is observed on a `monitor` entry, though the engine's typings document it for `shell` tasks only.
  */
-export const modMonitor = JSON.parse(String.raw`{"id":"bpoccfvvm","type":"monitor","status":"running","description":"working-agreement mail wake","command":"perl \"/root/.claude/skills/working-agreement\"/scripts/coordinator-monitor.pl"}`) as Task
+const modMonitor = JSON.parse(String.raw`{"id":"bpoccfvvm","type":"monitor","status":"running","description":"working-agreement mail wake","command":"perl \"/root/.claude/skills/working-agreement\"/scripts/coordinator-monitor.pl"}`) as Task
 
 /** A Stop that leaves nothing in flight but the mod's monitor. */
 export const quiet: StopLists = { tasks: [modMonitor], crons: [] }
@@ -29,21 +28,14 @@ export const quiet: StopLists = { tasks: [modMonitor], crons: [] }
 /** The continuation of a handoff whose document is `/tmp/handoff.md`. */
 export const continuation = `${handoffResumeLead}/tmp/handoff.md. Read it first, then follow its suggested skills.`
 
-/** The unit's spawn record. */
-export const spawnFile = `${records}/spawn/1.json`
-
-/** The unit's mailbox. */
-export const unitBox = mailBox(1)
-
 /**
- * Builds a delegated unit at Code of a Fix whose session is long and whose `/clear` moves to the chats given, one per `/clear`.
+ * Builds a unit at Code of a Fix whose session is long and whose `/clear` moves to the chats given, one per `/clear`.
  * @param on - The test's hook registration.
  * @param ids - The chat id each `/clear` moves to.
  * @param changes - World options added to the unit's.
- * @param isDelegated - Whether a coordinator's scope covers the unit.
  * @returns The unit.
  */
-export function arrangeUnit(on: Parameters<typeof createWorld>[0], ids: string[] = ['next'], changes: Options = {}, isDelegated = true): Unit {
+export function arrangeUnit(on: Parameters<typeof createWorld>[0], ids: string[] = ['next'], changes: Options = {}): Unit {
   const queue = [...ids]
   const size = { tokens: 160000 }
   // why: this probe precedes the world, whose command handler ends the chain.
@@ -52,9 +44,7 @@ export function arrangeUnit(on: Parameters<typeof createWorld>[0], ids: string[]
     session: { flow: 'fix' }, unit: { skills: ['diagnosing-bugs'], ...diagnosed }, issueLabels: { 1: ['ready-for-agent'] }, comments: { 1: [diagnosisComment] },
     contextUsage: () => ({ window: 1000000, tokens: size.tokens }), ...changes,
   })
-  const world = createWorld(on, { branch: 'feature' }, options)
-  if (isDelegated) seedDelegation(world, 'coord', [1])
-  else markSpawned(world, [1])
+  const world = underTest.createWorld(on, { branch: 'feature' }, options)
   return { world, options, size }
 }
 
@@ -146,19 +136,6 @@ export async function handoffTurn($: Engine, world: World,
   await $.turn.complete({ reason, answer: '', durationMs: 0, isAborted: reason === 'aborted', turnId })
   await world.clock.settle()
   return block
-}
-
-/**
- * Delivers a coordinator's inform into the unit's mailbox, as its send leaves it.
- * @param world - The world.
- * @param id - The message's id.
- * @param body - Its text.
- * @param kind - Its kind.
- * @param directory - Where it lands: `new` unread, `cur` already taken.
- */
-export function deliver(world: World, id: string, body: string, kind = 'inform', directory: 'new' | 'cur' = 'new'): void {
-  world.files.set(`${unitBox}/${directory}/${id}.1.json`, JSON.stringify({ v: 2, id, kind, from: 'coordinator-coord', to: unitAt(1), issue: 1, in_reply_to: '', seq: 1,
-    created_at: '2026-11-03T00:00:00.000Z', expects: '', attempt: 1, body, refs: [], author: 'agent', options: [] }))
 }
 
 /**

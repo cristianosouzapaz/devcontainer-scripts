@@ -4,19 +4,20 @@ import type { Next } from 'claude-code'
 
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { createFeaturePort } from '../../hooks/core/feature-port'
+import { applyUserStep } from '../../hooks/core/noun-step'
 import { handoffResumeLead, startHandoff } from '../../hooks/features/handoff'
 import { writeHandoffDocument } from '../support/auto-handoff-run'
-import { handleMailPromptSubmit } from '../../hooks/handlers/mail'
 import { handleTurnComplete, handleTurnStart } from '../../hooks/handlers/turn'
-import { arrangeUnit, continuation, enterPrompt, enterQueuedHandoff, quiet, stop, turn } from '../support/auto-handoff'
-import { advanceTicks, runFlowCommand, startSession, startSkill } from '../support/helpers'
+import { arrangeUnit, continuation, enterPrompt, enterQueuedHandoff, quiet, stop } from '../support/auto-handoff'
+import { noFlow } from '../support/builders'
+import { advanceTicks, runFlowCommand, startSession, startSkill, become } from '../support/helpers'
 import { test } from '../support/kit'
-import { become, mailBox, readBox, unitAt } from '../support/mail'
 import { createModuleHarness, newProcess, nextTurnId, reloadModule } from '../support/reload'
 import type { ModuleHarness } from '../support/reload'
-import { createTestPort, createWorld, markSpawned } from '../support/world'
+import { createTestPort, createWorld, handoffTurnText } from '../support/world'
 import type { World } from '../support/world'
-import { handoffTurnText } from '../support/world'
+import { handleOwnPromptEntry } from '../../hooks/handlers/prompt'
+import type { HandoffNotice } from '../../types'
 
 /** The document a /handoff turn writes in the direct-dispatch tests. */
 const documentPath = '/tmp/handoff.md'
@@ -36,13 +37,26 @@ const continuationFor = (path: string): string => `${handoffResumeLead}${path}. 
 const namedPath = (args: string): string => /at (\/\S+\.md)/.exec(args)?.[1] ?? ''
 
 /**
- * Reads the coordinator mail whose body carries a text.
- * @param world - The world.
- * @param text - The text.
- * @returns The messages.
+ * Expects the cleared chat to owe a notice once: op 4 settles it, as another plugin does once it told whom the notice is for, and two
+ * ticks later none is owed again.
+ * @param harness - The harness, in the cleared chat.
+ * @param notice - The owed notice.
  */
-const noticesWith = (world: World, text: string): { from: string; body: string }[] =>
-  readBox(world, mailBox('coordinator-coord'), 'new').filter(mail => mail.body.includes(text))
+async function expectOwedOnce(harness: ModuleHarness, notice: HandoffNotice): Promise<void> {
+  const readOwed = (): HandoffNotice | undefined => harness.world.sessions.get('next')?.handoffNotice
+  expect(readOwed()).toEqual(notice)
+  expect(await applyUserStep(harness.port, { form: 'settle', notice: notice.key })).toEqual({ kind: 'settled' })
+  await harness.tick()
+  await harness.tick()
+  expect(readOwed()).toBeUndefined()
+}
+
+/**
+ * Reads the key of the handoff the first chat claimed.
+ * @param world - The world.
+ * @returns The key, empty when it claimed none.
+ */
+const claimedKey = (world: World): string => world.sessions.get('sid')?.claim?.key ?? ''
 
 /**
  * Reads a chat's handoff failure.
@@ -61,16 +75,6 @@ function readReason(world: World, chat = 'sid'): string {
  * @returns The count.
  */
 const clears = (world: World): number => world.commands.filter(command => command === 'clear').length
-
-/**
- * Moves the chat to the session a /clear starts, whose process state the host holds empty, as it holds that state per session.
- * @param world - The world.
- * @param id - The cleared chat's session id.
- */
-function clearChat(world: World, id: string): void {
-  become(world, id)
-  world.processState.value = undefined
-}
 
 /**
  * Builds a direct-dispatch harness whose /clear moves the chat to `next`.
@@ -108,9 +112,20 @@ async function bindHandoff(harness: ModuleHarness, isAutomatic = false): Promise
  * @returns Once the turn's end settled.
  */
 async function completeTurn(harness: ModuleHarness, reason = 'answer'): Promise<void> {
-  await handleTurnComplete(harness.port, { reason, answer: '', durationMs: 0, isAborted: reason === 'aborted', turnId: harness.turns.last } as never,
-    (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
+  await handleTurnComplete(harness.port, { reason, answer: '', durationMs: 0, isAborted: reason === 'aborted', turnId: harness.turns.last } as never, (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
   await harness.world.clock.settle()
+}
+
+/**
+ * Starts a handoff with `/flow handoff`, which queues its /handoff run.
+ * @param $ - The engine.
+ * @param world - The world.
+ * @returns The run's /handoff arguments.
+ */
+async function queueHandoff($: Engine, world: World): Promise<string> {
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  return world.commandArgs.at(-1) ?? ''
 }
 
 /**
@@ -148,11 +163,10 @@ async function runHandoffPrompt($: Engine, world: World, args: string, turnId: s
 }
 
 // group: Which turn is the /handoff turn
-// contract: an automatic handoff whose skill expanded before a peer wake's turn started is not failed by that turn's end, and its own /handoff turn's Write completes it
+// contract: a handoff whose skill expanded before a peer wake's turn started is not failed by that turn's end, and its own /handoff turn's Write completes it
 test('a wake turn that starts after the handoff skill expanded is not taken for the /handoff turn', async ($, on) => {
   const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await startSkill($, 'handoff')
   await quietTurn($, world, 'd', 'mail 0e1.1 for 1')
   await runHandoffPrompt($, world, args, 'h')
@@ -162,8 +176,7 @@ test('a wake turn that starts after the handoff skill expanded is not taken for 
 // contract: the agent's own Skill('handoff') inside another turn while a handoff is queued binds no later turn but the /handoff prompt's own
 test('an agent\'s own handoff skill while a handoff is queued binds no other turn', async ($, on) => {
   const { world } = arrangeUnit(on)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await quietTurn($, world, 'd', 'mail 0e1.1 for 1', () => startSkill($, 'handoff'))
   await quietTurn($, world, 'e', 'mail 0e2.1 for 1')
   await runHandoffPrompt($, world, args, 'h')
@@ -193,8 +206,7 @@ test('a stale /handoff of a locked-up run does not complete the next run', async
 test('a turn quoting the document path outside the /handoff envelope is not bound', async ($, on) => {
   const { world } = arrangeUnit(on)
   await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await quietTurn($, world, 'n', `mail 0e1.1 for 1: the handoff document is ${namedPath(args)}`)
   await runHandoffPrompt($, world, args, 'h', () => $.tool.call({ tool: 'Write', file_path: namedPath(args), content: 'Continue.' }))
   expect({ reason: readReason(world), commands: world.commands }).toEqual({ reason: '', commands: ['handoff', 'clear'] })
@@ -204,8 +216,7 @@ test('a turn quoting the document path outside the /handoff envelope is not boun
 test('a document written in a turn after the /handoff turn completes the run', async ($, on) => {
   const { world } = arrangeUnit(on)
   await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await runHandoffPrompt($, world, args, 'h', async () => {})
   const waiting = readReason(world)
   await quietTurn($, world, 'c', '', () => $.tool.call({ tool: 'Write', file_path: namedPath(args), content: 'Continue.' }))
@@ -217,8 +228,7 @@ test('a document written in a turn after the /handoff turn completes the run', a
 test('a run whose document is never written fails after the grace period with its trail', async ($, on) => {
   const { world } = arrangeUnit(on)
   await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await runHandoffPrompt($, world, args, 'h', async () => {})
   const waiting = readReason(world)
   await advanceTicks(world, 3)
@@ -231,8 +241,7 @@ test('a run whose document is never written fails after the grace period with it
 test('a later turn\'s unrelated Markdown write is not taken as the waiting run\'s document', async ($, on) => {
   const { world } = arrangeUnit(on)
   await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await runHandoffPrompt($, world, args, 'h', async () => {})
   await quietTurn($, world, 'c', 'write the PR body', () => $.tool.call({ tool: 'Write', file_path: '/tmp/pr-body.md', content: 'Body.' }))
   await advanceTicks(world, 3)
@@ -244,8 +253,7 @@ test('a later turn\'s unrelated Markdown write is not taken as the waiting run\'
 test('an unbound run whose named document is on disk completes at the lock-up', async ($, on) => {
   const { world } = arrangeUnit(on)
   await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
+  const args = await queueHandoff($, world)
   await quietTurn($, world, 'x', 'go on', () => $.tool.call({ tool: 'Write', file_path: namedPath(args), content: 'Continue.' }))
   await advanceTicks(world, 3)
   expect({ reason: readReason(world), commands: world.commands }).toEqual({ reason: '', commands: ['handoff', 'clear'] })
@@ -255,12 +263,11 @@ for (const order of [
   { name: 'its entry was heard', isHeardFirst: true },
   { name: 'it was still held', isHeardFirst: false },
 ]) {
-  // contract: a reload after the continuation was submitted and before the carry-over settled records the handoff completed once the continuation's entry is heard by either load: no failure, and exactly one "continued" notice
+  // contract: a reload after the continuation was submitted and before the carry-over settled records the handoff completed once the continuation's entry is heard by either load: no failure, and one notice that it continued, owed once
   test(`a reload after the continuation was submitted, when ${order.name}, records the handoff completed`, async (_$, on) => {
     const world = arrangeUnit(on).world
     const armed = { isOn: true }
-    const enter = (harness: ModuleHarness): Promise<unknown> => handleMailPromptSubmit(harness.port, { prompt: continuationFor(documentPath), permission_mode: 'default' } as never,
-      (async () => ({})) as unknown as Next<'classic.UserPromptSubmit'>)
+    const enter = (harness: ModuleHarness): Promise<unknown> => handleOwnPromptEntry(harness.port, { prompt: continuationFor(documentPath), permission_mode: 'default' } as never, (async () => ({})) as unknown as Next<'classic.UserPromptSubmit'>)
     const harness: ModuleHarness = arrange(world, {
       submitPrompt: async text => {
         world.prompts.push(text)
@@ -277,8 +284,8 @@ for (const order of [
     if (!order.isHeardFirst) await enter(harness)
     await harness.tick()
     await harness.tick()
-    expect({ isArmed: armed.isOn, next: readReason(world, 'next'), failed: noticesWith(world, 'handoff failed').length, continued: noticesWith(world, 'continued in a new session').length })
-      .toEqual({ isArmed: false, next: '', failed: 0, continued: 1 })
+    expect({ isArmed: armed.isOn, next: readReason(world, 'next') }).toEqual({ isArmed: false, next: '' })
+    await expectOwedOnce(harness, { kind: 'continued', key: claimedKey(world), document: documentPath })
   })
 }
 
@@ -288,40 +295,41 @@ for (const moment of [
 ]) {
   for (const shape of [{ name: 'with a unit', hasUnit: true }, { name: 'with no unit', hasUnit: false }]) {
     // group: The continuation after /clear
-    // contract: an automatic handoff submits its continuation once in the cleared chat and settles its pending notice, whenever after /clear the host starts that chat's process state empty, with a unit or without
+    // contract: an automatic handoff submits its continuation once in the cleared chat, shows no failure and turns its pending notice into the one that it continued, owed once, whenever after /clear the host starts that chat's process state empty, with a unit or without
     test(`a process state emptied ${moment.name} still continues the handoff once, ${shape.name}`, async (_$, on) => {
-      const world = shape.hasUnit ? arrangeUnit(on).world : createWorld(on, { branch: 'feature' }, { session: { flow: 'fix' } })
+      const world = shape.hasUnit ? arrangeUnit(on).world : createWorld(on, { branch: 'feature' }, { session: noFlow })
       const base = createTestPort(world)
-      const armed = { isOn: !moment.isAtClear }
+      const armed = { isOn: true }
+      const empty = (): void => {
+        if (armed.isOn) world.processState.clear()
+        armed.isOn = false
+      }
       const harness = arrange(world, {
         runSlashCommand: async command => {
           world.commands.push(command)
-          if (command === 'clear' && moment.isAtClear) clearChat(world, 'next')
-          else if (command === 'clear') become(world, 'next')
+          if (command !== 'clear') return
+          become(world, 'next')
+          if (moment.isAtClear) empty()
         },
         writeSessionState: async (value, version) => {
           const written = await base.writeSessionState(value, version)
-          if (armed.isOn && written && value.sessionId === 'next' && value.handoffNotice?.kind === 'pending') {
-            armed.isOn = false
-            world.processState.value = undefined
-          }
+          if (!moment.isAtClear && written && value.sessionId === 'next' && value.handoffNotice?.kind === 'pending') empty()
           return written
         },
       })
       await bindHandoff(harness, true)
       await writeHandoffDocument(harness, documentPath)
       await completeTurn(harness)
-      expect({ isArmed: armed.isOn, reason: readReason(world, 'next'), prompts: world.prompts, notice: world.sessions.get('next')?.handoffNotice,
-        continued: noticesWith(world, 'continued in a new session').length })
-        .toEqual({ isArmed: false, reason: '', prompts: [continuationFor(documentPath)], notice: undefined, continued: shape.hasUnit ? 1 : 0 })
+      expect({ isArmed: armed.isOn, reason: readReason(world, 'next'), prompts: world.prompts }).toEqual({ isArmed: false, reason: '', prompts: [continuationFor(documentPath)] })
+      await expectOwedOnce(harness, { kind: 'continued', key: claimedKey(world), document: documentPath })
     })
   }
 }
 
 for (const shape of [{ name: 'with a unit', hasUnit: true }, { name: 'with no unit', hasUnit: false }]) {
-  // contract: an automatic handoff whose pending notice is gone from the cleared chat's record with no load having reported it fails there, naming its document, submits no continuation, and tells a delegated unit's coordinator
+  // contract: an automatic handoff whose pending notice is gone from the cleared chat's record with no load having reported it fails there, naming its document, submits no continuation and owes its failure's notice once, with a unit or without
   test(`a pending notice lost after /clear with no failure reported fails the handoff naming its document, ${shape.name}`, async (_$, on) => {
-    const world = shape.hasUnit ? arrangeUnit(on).world : createWorld(on, { branch: 'feature' }, { session: { flow: 'fix' } })
+    const world = shape.hasUnit ? arrangeUnit(on).world : createWorld(on, { branch: 'feature' }, { session: noFlow })
     const base = createTestPort(world)
     const armed = { isOn: true }
     const harness = arrange(world, {
@@ -337,63 +345,12 @@ for (const shape of [{ name: 'with a unit', hasUnit: true }, { name: 'with no un
     await bindHandoff(harness, true)
     await writeHandoffDocument(harness, documentPath)
     await completeTurn(harness)
-    expect({ isArmed: armed.isOn, document: readReason(world, 'next').includes(documentPath), prompts: world.prompts,
-      told: noticesWith(world, `handoff failed: the handoff was claimed, but its carry-over was lost after /clear`).length })
-      .toEqual({ isArmed: false, document: true, prompts: [], told: shape.hasUnit ? 1 : 0 })
+    const reason = readReason(world, 'next')
+    expect({ isArmed: armed.isOn, isLost: reason.includes('its carry-over was lost after /clear'), document: reason.includes(documentPath), prompts: world.prompts })
+      .toEqual({ isArmed: false, isLost: true, document: true, prompts: [] })
+    await expectOwedOnce(harness, { kind: 'failed', key: claimedKey(world), reason })
   })
 }
-
-// group: The coordinator's handoff notices
-// contract: a person's failed handoff in a session that no spawn started on a delegated unit's branch sends no notice from the unit's mailbox, and the session still shows the failure
-test('a failed handoff in a session spawn did not start is not told from the unit\'s mailbox', async (_$, on) => {
-  const world = arrangeUnit(on).world
-  markSpawned(world, [1], 'unit-1')
-  const harness = arrange(world)
-  await bindHandoff(harness)
-  await completeTurn(harness, 'aborted')
-  await harness.tick()
-  expect({ failed: readReason(world) !== '', fromUnit: noticesWith(world, 'handoff failed').filter(mail => mail.from === unitAt(1)).length })
-    .toEqual({ failed: true, fromUnit: 0 })
-})
-
-// contract: a failed handoff whose trail would carry its notice past the mail body limit still reaches the coordinator
-test('a failure notice with a full trail is delivered', async ($, on) => {
-  const { world } = arrangeUnit(on)
-  await startSession($)
-  await turn($, world, 'w')
-  const args = world.commandArgs.at(-1) ?? ''
-  await enterQueuedHandoff($, args, 'h')
-  for (const index of Array.from({ length: 40 }, (_, at) => at)) {
-    await $.tool.call({ tool: 'Write', file_path: `/tmp/${'x'.repeat(300)}-${index}.md`, content: 'Draft.' })
-  }
-  await stop($, quiet)
-  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 'h' })
-  await world.clock.settle()
-  await advanceTicks(world, 1)
-  expect({ failed: readReason(world).length > 8000, told: noticesWith(world, 'handoff failed').length }).toEqual({ failed: true, told: 1 })
-})
-
-// contract: a reload after a failure notice was sent and before it was cleared as owed leaves the coordinator holding that notice once, and the retry that follows clears it as owed
-test('a reload between a failure notice\'s send and its clearing tells the coordinator once', async (_$, on) => {
-  const world = arrangeUnit(on).world
-  const base = createTestPort(world)
-  const armed = { isOn: true }
-  const harness: ModuleHarness = arrange(world, {
-    writeSessionState: async (value, version) => {
-      const isClearing = !value.handoffNotice && noticesWith(world, 'handoff failed').length > 0
-      if (!armed.isOn || !isClearing) return base.writeSessionState(value, version)
-      armed.isOn = false
-      await reloadModule(harness)
-      throw new Error('the replaced load ended before it cleared the notice')
-    },
-  })
-  await bindHandoff(harness, true)
-  await completeTurn(harness, 'aborted')
-  await harness.tick()
-  await harness.tick()
-  expect({ isArmed: armed.isOn, failed: noticesWith(world, 'handoff failed').length, owed: world.sessions.get('sid')?.handoffNotice })
-    .toEqual({ isArmed: false, failed: 1, owed: undefined })
-})
 
 // group: The document a /handoff turn leaves
 // contract: in a session continued from a handoff document, a manual /flow handoff whose turn updates that document with Edit completes from it

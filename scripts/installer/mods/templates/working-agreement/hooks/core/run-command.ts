@@ -30,7 +30,7 @@ export interface RunRequest {
   onStarted?: () => void
   /** Called when the first output is not the start token, so the start cannot be confirmed either way. */
   onStartUnconfirmed?: (detail: string) => void
-  /** Called when the stop's group kill threw or exited non-zero, so whether the command still runs is unknown. */
+  /** Called when the group stop threw or could not prove the command's process group gone, so whether the command still runs is unknown. */
   onKillFailed?: (error: string) => void
 }
 interface Cancellation { resolve?: (reason: 'cancelled') => void }
@@ -53,12 +53,12 @@ const failingPattern = '^(not ok |\\(fail\\) )'
 const failingLine = new RegExp(failingPattern)
 /** The one line the wrapper prints on the engine's stream, once its pgid file is written; nothing else reaches that stream. */
 const startToken = /^wa-started \d+\n$/
-/** The 50 ms polls a stopped group gets after SIGTERM before SIGKILL: time for the log readers to flush. */
-const killGraceTicks = 40
 
-// why: positional args carry all user content so none is parsed as shell; the start token goes to the engine's stream only after the pgid file exists, so a start reported is a group a stop can kill, and never reaches the log; every reader inherits fd 9 to hold the engine pipe through its final write; draining after head closes prevents SIGPIPE and tee gives the rolling tail every original byte; readers ignore TERM to persist bytes already in flight; an empty overflow file is removed here since a cancelled run never reaches finishLog; and the wrapper records its process group id for killGroup.
+// why: positional args carry all user content so none is parsed as shell; the start token goes to the engine's stream only after the pgid file exists, so a start reported is a group a stop can kill, and never reaches the log; every reader inherits fd 9 to hold the engine pipe through its final write; draining after head closes prevents SIGPIPE and tee gives the rolling tail every original byte; readers ignore TERM to persist bytes already in flight; an empty overflow file is removed here since a cancelled run never reaches finishLog; and the wrapper records its process group, the run's token, the boot and the pid namespace whole, by a rename, for the group stop.
 const wrapper = `log=$1; header=$2; shift 2
-printf "%s\\n" "$$" >"$log.pgid" || exit
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null)
+pidns=$(readlink /proc/self/ns/pid 2>/dev/null) || pidns=
+printf "pgid %s\\ntoken %s\\nboot %s\\npidns %s\\n" "$$" "$WA_RUN" "$boot" "$pidns" >"$log.pgid.tmp" && mv -f "$log.pgid.tmp" "$log.pgid" || exit
 printf "wa-started %s\\n" "$$" || exit
 printf "%s\\n" "$header" >>"$log"
 limit=$((${logCapBytes} - $(wc -c <"$log")))
@@ -86,17 +86,19 @@ mkfifo "$log.fifo-in" "$log.fifo-tail" || exit
   wait
 ) &
 exec "$@" >"$log.fifo-in" 2>&1`
-// why: the engine kills only the child it spawned (its descendant walk is a best-effort snapshot), so the wrapper first becomes a group leader, via setsid on Linux or perl's setpgrp on macOS, which ships no setsid; neither forks, since the engine's child never leads a group, so the engine still holds the leader.
+// why: the engine kills only the child it spawned (its descendant walk is a best-effort snapshot), so the wrapper first becomes a group leader, via setsid on Linux or perl's setpgrp on macOS, which ships no setsid; neither forks, since the engine's child never leads a group, so the engine still holds the leader. The run's token rides in the exec environment, so every member, the wrapper sh and its readers included, carries it from the group's creation.
 const leader = `w='${wrapper.replaceAll("'", "'\\''")}'
-command -v setsid >/dev/null 2>&1 && exec setsid sh -c "$w" "$0" "$@"
-exec perl -e 'setpgrp(0, 0); exec @ARGV or die "cannot exec sh: $!\\n"' sh -c "$w" "$0" "$@"`
-// why: a pgid cannot be reused while any member lives, and ESRCH means the group is already gone.
-const killGroup = `log=$1; pgid=$(cat "$log.pgid" 2>/dev/null) || exit 0; rm -f "$log.pgid"
-kill -TERM "-$pgid" 2>/dev/null || exit 0
-i=0; while [ "$i" -lt ${killGraceTicks} ] && kill -0 "-$pgid" 2>/dev/null; do sleep 0.05; i=$((i + 1)); done
-kill -KILL "-$pgid" 2>/dev/null || :`
+t=$3; l=$1; h=$2; shift 3
+command -v setsid >/dev/null 2>&1 && WA_RUN="$t" exec setsid sh -c "$w" "$0" "$l" "$h" "$@"
+WA_RUN="$t" exec perl -e 'setpgrp(0, 0); exec @ARGV or die "cannot exec sh: $!\\n"' sh -c "$w" "$0" "$l" "$h" "$@"`
+// why: the stop proves the group gone, and removes its record, before any working file goes; a record still present keeps them for the next holder's reap.
+const stopGroup = `exec perl "$1/scripts/group-stop.pl" stop "$2.pgid"`
+/** Removes a run's working files once its group record is gone, the log kept. */
+const removeFiles = `[ -e "$log.pgid" ] || rm -f "$log.fifo-in" "$log.fifo-tail" "$log.output" "$log.output.chunk" "$log.output.next" "$log.overflow" "$log.tmp" "$log.pgid.tmp"`
 const findFailing = `grep -E '${failingPattern}' "$1" | head -n ${failingLinesCap}; :`
-const finishLog = `set -e; log=$1; footer=$2; if [ -s "$log.overflow" ]; then head -c ${logCapBytes} "$log" >"$log.tmp"; mv -f "$log.tmp" "$log"; printf "\\n[output truncated]\\n" >>"$log"; cat "$log.output" >>"$log"; fi; printf "\\n%s\\n" "$footer" >>"$log"; cat "$log.output"; rm -f "$log.output" "$log.output.chunk" "$log.output.next" "$log.overflow" "$log.tmp" "$log.pgid"`
+// why: a working file may be missing, never made or removed by a next holder's reap while this session still closes the run, so only a failed write to the log itself fails the close.
+const finishLog = `log=$1; footer=$2; if [ -s "$log.overflow" ]; then { head -c ${logCapBytes} "$log" >"$log.tmp" && mv -f "$log.tmp" "$log"; } 2>/dev/null; printf "\\n[output truncated]\\n" >>"$log" || exit; cat "$log.output" >>"$log" 2>/dev/null; fi; printf "\\n%s\\n" "$footer" >>"$log" || exit; cat "$log.output" 2>/dev/null; ${removeFiles}; :`
+const discardFiles = `log=$1; ${removeFiles}; :`
 
 /** The engine's "cannot start": the spawn's first pull rejected before any piece arrived, so nothing of the command ran. */
 export class SpawnError extends Error {}
@@ -125,7 +127,7 @@ export function maxStartFact(left: StartFact, right: StartFact): StartFact {
 }
 /**
  * Returns the command's exact exit status or the mod's cancellation or timeout stop; a stop ends the command's whole process group before the
- * stream closes, and a request already stopped spawns nothing.
+ * stream closes, and a request already stopped or past its deadline spawns nothing.
  * @param port - Engine calls.
  * @param request - Command, immutable context, log destination, cancellation and listeners.
  * @returns Exact process status, the mod's own stop reason and whether the wrapper's start token arrived.
@@ -134,6 +136,8 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
   const started = await port.now()
   // why: a stop that landed before the spawn, such as while the queue granted the lock, must start nothing.
   if (request.signal.aborted) return { kind: 'cancelled', duration: 0, start: 'unspawned' }
+  // why: a deadline already passed would time the command out before its start token, so it starts nothing and reads as a timeout.
+  if (started >= request.deadline) return { kind: 'timeout', duration: 0, start: 'unspawned' }
   const control = new AbortController()
   const cancelled: Cancellation = {}
   const onAbort = () => cancelled.resolve?.('cancelled')
@@ -147,7 +151,7 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
   }
   const timeout = wait()
   const stream = port.processes.spawn({ argv: ['sh', '-c', leader, 'verify', request.log,
-    `\nargv: ${JSON.stringify(request.argv)}\ncwd: ${request.cwd}\ntree: ${request.tree}`, ...request.argv], cwd: request.cwd })
+    `\nargv: ${JSON.stringify(request.argv)}\ncwd: ${request.cwd}\ntree: ${request.tree}`, crypto.randomUUID(), ...request.argv], cwd: request.cwd })
   const result: RunState = { kind: 'ended', status: { code: null, signal: null } }
   const pull: { done: boolean; start: CommandStart; isPulled: boolean; isOver: boolean; isSpawnFailed: boolean } = { done: false, start: 'unstarted', isPulled: false, isOver: false, isSpawnFailed: false }
   // why: a rejection of the first pull, before any piece arrived, is the engine's documented "cannot start", so nothing of the command ran.
@@ -170,9 +174,10 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
   } finally {
     pull.isOver = true
     try {
-      if (!pull.done && !pull.isSpawnFailed) {
-        const killed = await executeProcess(port.processes, ['sh', '-c', killGroup, 'verify-kill', request.log])
-        if (killed.exitCode !== 0) request.onKillFailed?.(killed.stderr.trim() || `the group kill exited ${killed.exitCode}`)
+      // why: a command can end and leave a member such as `sleep 600 &` in its group, so every spawned run is stopped as a group.
+      if (!pull.isSpawnFailed) {
+        const killed = await executeProcess(port.processes, ['sh', '-c', stopGroup, 'verify-kill', await port.readPluginRoot(), request.log])
+        if (killed.exitCode !== 0) request.onKillFailed?.(describeSurvivor(killed.stderr.trim()) || `the group stop exited ${killed.exitCode}`)
       }
     } catch (error) { request.onKillFailed?.(formatErrorLine(error)) }
     finally {
@@ -186,6 +191,26 @@ export async function runCommand(port: EnginePort, request: RunRequest): Promise
     }
   }
   return { kind: request.signal.aborted ? 'cancelled' : result.kind, ...result.status, duration: (await port.now() - started) / 1000, start: pull.start }
+}
+
+/**
+ * Words the group stop's report, `<pgid> <reason>`, for an answer.
+ * @param report - The stop's stderr line.
+ * @returns The wording, empty for an empty report.
+ */
+function describeSurvivor(report: string): string {
+  const parsed = /^(\d+|-) (.*)$/.exec(report)
+  if (!parsed) return report
+  return parsed[1] === '-' ? parsed[2] ?? report : `process group ${parsed[1]} was not proven gone: ${parsed[2] ?? ''}`
+}
+
+/**
+ * Removes the working files of a run whose log is never closed, such as one whose start was never seen, once its group is proven gone.
+ * @param port - Engine calls.
+ * @param log - Absolute log path.
+ */
+export async function discardCommandFiles(port: EnginePort, log: string): Promise<void> {
+  await executeProcess(port.processes, ['sh', '-c', discardFiles, 'verify-discard', log])
 }
 
 /**

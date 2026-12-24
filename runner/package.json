@@ -1,0 +1,8 @@
+{
+  "name": "devkit-runner",
+  "private": true,
+  "description": "The devcontainer CLI the devkit runner image runs, pinned by package-lock.json",
+  "dependencies": {
+    "@devcontainers/cli": "0.80.3"
+  }
+}

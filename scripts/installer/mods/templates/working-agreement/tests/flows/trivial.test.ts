@@ -3,7 +3,7 @@ import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { renderStatusText } from '../../hooks/ui/status-text'
 import { buildPullRequest, buildWriteCall, noFlow, trivialFlow, verifyFile } from '../support/builders'
-import { completeDelivery, endTurn, readCurrentStep, runFlowCommand } from '../support/helpers'
+import { callModel, completeDelivery, endTurn, readCurrentStep, runFlowCommand, startPonytail } from '../support/helpers'
 import { conformanceGraph } from '../support/graph-fixture'
 import { common, createGate, createWorld, linearGraph, root } from '../support/world'
 import type { Checkout, Options } from '../support/world'
@@ -11,11 +11,12 @@ import type { Checkout, Options } from '../support/world'
 test('a Trivial change starts at Code and permits file writes', async ($, on) => {
   const git: Checkout = { branch: 'feat' }
   const options: Options = { session: noFlow, verifyFile }
-  createWorld(on, git, options)
+  const world = createWorld(on, git, options)
   await runFlowCommand($, 'trivial')
   expect(await readCurrentStep($)).toBe('Code')
 
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  await startPonytail($, world)
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
 })
 
 test('a Trivial change unit runs from Code to a merged PR', async ($, on) => {

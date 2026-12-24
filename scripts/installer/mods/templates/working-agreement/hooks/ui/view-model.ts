@@ -1,56 +1,14 @@
-import type { DelegationScope, FlowRow, FlowView, GithubFailure } from '../../types'
-import { describePushRuleset } from '../domain/delegation'
+import type { FlowRow, FlowView, GithubFailure } from '../../types'
 import { rowKinds, toFlowRow } from '../domain/rows'
-import { describeReadFailure } from '../domain/read-direction'
 import type { Session } from '../domain/records'
 import { formatLocalTime } from '../lib/time'
 import { firstLineOf } from '../lib/result'
 import { checkoutOf, formatStepLabel, isUnitFinished, listDeclaredLabels, markStep, projectDisplayStates } from '../domain/step-states'
 import type { Position } from '../domain/step-states'
-import type { Judgement } from '../lib/read'
 import { facts } from '../domain/facts'
 import { readPending } from '../domain/pending'
 import { symbol } from './symbols'
 import { pluralize } from '../domain/messages'
-
-/** Holds the user's open questions, the answers not yet recorded on their issues, the dead letters, null when they cannot be read, and those with a notice owed or unknown. */
-interface InboxCounts { open: number; unrecorded: number; deadLetters: number | null; untold: number }
-
-/**
- * Lists issue numbers, a run of three or more consecutive ones as a range, so a wide scope stays a few pane lines.
- * @param issues - The issue numbers, ascending.
- * @returns The numbers, `#<first>–#<last>` for a run.
- */
-function formatIssueRanges(issues: number[]): string {
-  const runs = issues.reduce<number[][]>((found, issue) => {
-    const last = found.at(-1)
-    return last && last.at(-1) === issue - 1 ? [...found.slice(0, -1), [...last, issue]] : [...found, [issue]]
-  }, [])
-  return runs.flatMap(run => run.length >= 3 ? [`#${run[0]}–#${run.at(-1)}`] : run.map(issue => `#${issue}`)).join(' ')
-}
-
-/**
- * Words a coordinator's scope as its pane rows: what it delegates, then the issues whose triage it handed over.
- * @param scope - The coordinator's scope.
- * @returns The Delegating row, and a Triage row while triage is handed over.
- */
-export function scopeRows(scope: DelegationScope): FlowRow[] {
-  const value = [formatIssueRanges(scope.issues), scope.coversCreated ? 'issues it creates' : '', describePushRuleset(scope)].filter(Boolean).join(' · ')
-  return [toFlowRow({ kind: 'delegating', value }), ...scope.triage?.length ? [toFlowRow({ kind: 'triage', value: formatIssueRanges(scope.triage) })] : []]
-}
-
-/**
- * Words a coordinator's inbox row: the questions waiting for the user, which never expire, the issue comments not yet recorded, and the
- * messages about its issues dead-lettered to the user, marking those whose notice was not delivered.
- * @param counts - The open questions, the unrecorded comments, the dead letters and those with an undelivered notice.
- * @returns The Inbox row.
- */
-export function inboxRow(counts: InboxCounts): FlowRow {
-  const value = [`${pluralize(counts.open, 'open question')} for you`, ...counts.open ? ['/flow inbox'] : [],
-    ...counts.unrecorded ? [`${counts.unrecorded} not recorded on the issue`] : [], ...counts.deadLetters === null ? ['dead letters unreadable · /flow status'] : counts.deadLetters ? [pluralize(counts.deadLetters, 'dead letter')] : [],
-    ...counts.untold ? [`${counts.untold} with a notice not delivered · /flow status`] : []].join(' · ')
-  return toFlowRow(counts.open || counts.unrecorded || counts.deadLetters !== 0 ? { kind: 'inbox-waiting', value } : { kind: 'inbox', value })
-}
 
 /**
  * Keeps handoff failures visible even when carry-over left no declared unit.
@@ -81,10 +39,10 @@ function formatGithubFailure(failure: GithubFailure): string {
  * @param position - The unit's position.
  * @param githubFailure - Why the latest GitHub read failed, null while GitHub answers.
  * @param isTreeChanged - Whether the last Verify run changed the tree and so left no record.
- * @param delegated - Whether the unit is delegated, which makes its merge the coordinator's.
+ * @param merger - Who merges the unit when the user does not, null when the user does.
  * @returns The pane's view.
  */
-export function buildView(session: Session, position: Position, githubFailure: GithubFailure | null, isTreeChanged: boolean, delegated: Judgement = { kind: 'no' }): FlowView {
+export function buildView(session: Session, position: Position, githubFailure: GithubFailure | null, isTreeChanged: boolean, merger: string | null = null): FlowView {
   const meta: FlowRow[] = []
   const notes: FlowRow[] = []
   const git = checkoutOf(position)
@@ -105,16 +63,13 @@ export function buildView(session: Session, position: Position, githubFailure: G
   if (edits) notes.push(toFlowRow({ kind: 'blocked', value: pluralize(edits, 'edit') }))
   // why: a held unit's merge is the one the hierarchy refuses, so its command is never offered.
   const pendingMerge = position.current?.step.observe === 'integrated' && position.integration?.state === 'pending' && !position.hierarchyHold ? position.integration.command : undefined
-  // why: a delegated unit's merge is its coordinator's, run behind its Verify gate, so its command is never offered; an unread delegation keeps it, as an unread fact never reads as a no.
-  if (pendingMerge && delegated.kind === 'yes') notes.push(toFlowRow({ kind: 'merge-coordinator', value: 'merge by the coordinator' }))
+  // why: a merge someone else makes is not the user's to run, so its command is never offered.
+  if (pendingMerge && merger !== null) notes.push(toFlowRow({ kind: 'merge-other', value: `merge by ${merger}` }))
   // why: the merge is someone's routine step, so it warns only once the idle unit waits on it, as an approval does.
   else if (pendingMerge) notes.push(toFlowRow(position.isWorking ? { kind: 'merge', value: pendingMerge } : { kind: 'merge-waiting', value: pendingMerge }))
   // why: a queued call waits only for another session's call or for CI, so nobody has to act and it stays info; a queue that cannot be read is no wait, so it warns.
   const queued = position.verify.queued
   if (queued) notes.push(toFlowRow({ kind: queued.kind === 'waiting' ? 'queue' : 'queue-unreadable', value: queued.pane }))
-  // why: an unread delegation or record sets Verify aside nowhere, so the note names the read whatever Verify's state, current or pending.
-  const unread = position.verify.unread
-  if (unread) notes.push(toFlowRow({ kind: 'verify-unread', value: `not set aside: ${describeReadFailure(unread)}` }))
   // why: the approval is the user's, in their own terminal, so the note names the command and warns once the unit waits for it.
   const approval = position.verify.approval
   if (approval) notes.push(toFlowRow(position.verify.isWaitingApproval && !position.isWorking ? { kind: 'approve-waiting', value: approval } : { kind: 'approve', value: approval }))

@@ -10,6 +10,7 @@ import { createLimiter } from '../lib/queue'
 import { fail, firstLineOf, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
 import type { EnginePort } from './engine-port'
+import { cacheMissMark } from './github-sync-pure'
 import { updateSession } from './session-records'
 import type { VersionedSession } from './session-records'
 import { sessionMemory, withRecordLock } from './session-memory'
@@ -20,7 +21,7 @@ export interface IssueAnswer {
   issue: Result<IssueSnapshot>
   comments: Result<IssueComment[]> | undefined
   subIssues: Result<SubIssueInfo[]> | undefined
-  /** The issue's ancestor chain, nearest first, which delegation judges coverage on. */
+  /** The issue's ancestor chain, nearest first. */
   ancestors: Result<number[]>
 }
 
@@ -34,8 +35,6 @@ interface SyncOptions { isForced?: boolean; isProbeForced?: boolean }
 const probeReuseMs = 1000
 // why: Every issue starts up to three gh reads at once; a unit with many issues must not start them all together.
 const ghConcurrency = 4
-/** Marks the error a cache-only observation throws on a GitHub fact its cache lacks. */
-const cacheMissMark = 'GitHub fact not cached'
 
 /**
  * Tells whether an error is a cache-only observation's refusal to read GitHub.
@@ -43,14 +42,6 @@ const cacheMissMark = 'GitHub fact not cached'
  * @returns Whether the observation needs a full read.
  */
 export const isGithubCacheMiss = (error: unknown): boolean => error instanceof Error && error.message === cacheMissMark
-
-/**
- * Refuses a GitHub read in a cache-only observation, before any cache entry is written.
- * @param port - The observation's port.
- */
-export function refuseUncached(port: EnginePort): void {
-  if (port.isGithubCacheOnly) throw new Error(cacheMissMark)
-}
 
 /**
  * Reads whether GitHub is reachable, probing at most once a minute unless forced.

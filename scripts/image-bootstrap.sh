@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Seeds the image from the scripts repository checkout the Dockerfile fetched with ADD from git:
 # installs the scripts tree, seeds its first installer release at the checkout's commit, puts
-# the bin/ commands on PATH, seeds the project schema marker from the tree's own layout
-# version, so a freshly created project volume already carries it, and writes the Docker config
+# the bin/ commands on PATH, but not code, which the editor unit links, seeds the project schema
+# marker from the tree's own layout version, so a freshly created project volume already carries it, and writes the Docker config
 # at $DOCKER_CONFIG, when the image sets it, naming the tree's own credential helper. It lives in the scripts
 # tree, not the Dockerfile, so a fix reaches every project through the published scripts
 # instead of each project's frozen Dockerfile copy.
@@ -44,6 +44,7 @@ main() {
 	chmod +x "$scripts_root"/bin/*
 	# why: links, not copies: a bin/ script finds its library through readlink -f of its own path
 	ln -sf "$scripts_root"/bin/* "$bin_dir/"
+	# why: no code link here: features install after the image, and common-utils copies its own code there with cp -f, which would follow the link and overwrite devcontainer-editor
 	mkdir -p -- "$metadata_dir"
 	atomic_write "$metadata_dir/.schema-version" cat -- "$scripts_root/setup/lib/persistent-data/layout-version" \
 		|| log_fatal "Could not seed the project schema marker in $metadata_dir"

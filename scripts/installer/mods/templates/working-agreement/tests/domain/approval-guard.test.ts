@@ -2,13 +2,12 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { approvalCommand, noFlow, verifyFile } from '../support/builders'
-import { buildScope, createWorld, markSpawned, scopeFile } from '../support/world'
+import { createWorld } from '../support/world'
 import type { Options } from '../support/world'
 
-const sessions: [string, Options, boolean][] = [
-  ['a session with no flow', { session: noFlow }, false],
-  ['a declared unit', { verifyFile }, false],
-  ['a delegated unit', { verifyFile }, true],
+const sessions: [string, Options][] = [
+  ['a session with no flow', { session: noFlow }],
+  ['a declared unit', { verifyFile }],
 ]
 
 const commands = [
@@ -20,14 +19,11 @@ const commands = [
   ['herdr prompting an agent with it', `herdr agent prompt unit-1 '! ${approvalCommand()}'`],
 ] as const
 
-for (const [session, options, isDelegated] of sessions) {
+for (const [session, options] of sessions) {
   for (const [name, command] of commands) {
+    // contract: no agent command runs the approval script or types it into another terminal or session through herdr, with a declared unit or none
     test(`in ${session}, the Bash guard refuses ${name}`, async ($, on) => {
-      const world = createWorld(on, { branch: 'feat' }, { ...options })
-      if (isDelegated) {
-        world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-        markSpawned(world, [1])
-      }
+      createWorld(on, { branch: 'feat' }, { ...options })
       const result = await $.tool.call({ tool: 'Bash', command })
       expect(result.deny).toContain('The Verify config approval is the user\'s alone')
     })

@@ -1,13 +1,11 @@
 import { expect } from 'claude-code/testing'
 
-import { arrange, beginMarker, countSkips, relaySkip, skipChoice } from '../support/delegated-step'
-import { callModTool, enterOwnPrompt } from '../support/helpers'
+import { callModTool } from '../support/helpers'
 import { createIssueGithub } from '../support/issue-github'
 import type { IssueGithub } from '../support/issue-github'
 import { test } from '../support/kit'
 import { readAuthoredComment } from '../../hooks/lib/github'
 import { complete, writes } from '../support/tracker-writes'
-import { become, mailNudge } from '../support/mail'
 import { createTestPort, createWorld } from '../support/world'
 
 /** A gh attempt whose request never left the host. */
@@ -16,8 +14,6 @@ const neverSent = { exitCode: 1, stderr: 'dial tcp: lookup api.github.com: no su
 const readTimeout = { exitCode: 1, stderr: 'Post "https://api.github.com/graphql": read tcp 10.0.0.2:51234->140.82.121.6:443: i/o timeout' }
 /** A permanent gh failure. */
 const refused = { exitCode: 1, stderr: 'HTTP 422: Validation Failed' }
-/** The hidden marker a write appends, as GitHub stores it. */
-const markerPattern = /\n<!-- wa-write:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} -->$/
 const issueSections = { 'Observed': 'o', 'Expected': 'e', 'Evidence': 'v', 'Impact': 'i', 'Acceptance criteria': '- [ ] a' }
 const issueInput = { title: 'fix(mod): x', kind: 'bug', triage: 'needs-triage', type: 'fix', priority: 'high', sections: issueSections }
 
@@ -130,20 +126,6 @@ test('two rows with the same marker leave the write unknown', async ($, on) => {
   createWorld(on, { branch: 'feat' }, { gh: stub(github, 'comment', landing(github, readTimeout, 2)) })
   const outcome = await callModTool($, 'issue_comment', { number: 7, body: 'Resolved.' })
   expect(outcome.text).toContain('may have been written')
-})
-
-// group: the marker is invisible
-// contract: a delegated decision posted with the marker as its last line on GitHub is checked and applied by the unit's mod through its injection exactly as composed: its kind, reasoning, Choice and hash read through the marker
-test('a decision posted with the marker is applied by the unit as composed', async ($, on) => {
-  const { world, github } = await arrange(on, 'fix')
-  const step = await relaySkip($, world)
-  expect(github.comments.at(-1)?.body).toMatch(markerPattern)
-  become(world, 'sid')
-  const context = await enterOwnPrompt($, mailNudge)
-  expect(context).toContain(beginMarker)
-  expect(context).toContain(skipChoice)
-  expect(context).not.toContain(step.body)
-  expect(countSkips(world)).toBe(1)
 })
 
 // contract: a body ending in a newline is found by its readback after a timeout, its marker split off exactly, and reads back byte for byte

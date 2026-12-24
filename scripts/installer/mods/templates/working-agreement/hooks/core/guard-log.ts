@@ -1,5 +1,5 @@
 import { bestEffort } from './best-effort'
-import type { GuardTimeout } from './check-retry'
+import type { GuardTimeout } from './guard-measure'
 import type { RetryNotice } from '../lib/process'
 import type { EnginePort } from './engine-port'
 import { logEvent } from './flow-log'

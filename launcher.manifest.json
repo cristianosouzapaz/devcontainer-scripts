@@ -6,17 +6,26 @@
     "devcontainer.entries.json",
     "devcontainer.json",
     "docker-compose.yml",
+    "host/DevkitHost.psm1",
     "init/config.ps1",
     "init/extra-folders.ps1",
     "init/manifest.ps1",
     "init/repos.ps1",
+    "init/start.ps1",
     "init/ui.ps1",
     "init/utils.ps1",
     "init/validation.ps1",
     "init/vscode.ps1",
     "project-init.ps1",
+    "runner/Dockerfile",
+    "runner/package-lock.json",
+    "runner/package.json",
     "scripts/setup/core/coding-agents/claude/agent.json",
     "scripts/setup/core/coding-agents/codex/agent.json",
-    "scripts/setup/core/coding-agents/pi/agent.json"
+    "scripts/setup/core/coding-agents/pi/agent.json",
+    "switch/DevkitSwitch.psm1",
+    "switch/idle-check",
+    "switch/transfer-helper",
+    "switch/volume-helper"
   ]
 }

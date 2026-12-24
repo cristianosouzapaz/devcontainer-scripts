@@ -3,21 +3,14 @@ import { isIssueNumber, isRecord } from './guards'
 import type { ProcessPort } from './process'
 import { fail, succeed } from './result'
 import type { Result } from './result'
-
-/** Why GitHub closed or reopened an issue, as its GraphQL schema names it; null while it never closed. */
-type StateReason = 'COMPLETED' | 'NOT_PLANNED' | 'DUPLICATE' | 'REOPENED'
-
-/** An issue of the native hierarchy as one complete read answered it. */
-export interface HierarchyIssue { number: number; state: 'OPEN' | 'CLOSED'; stateReason: StateReason | null; labels: string[] }
+import type { HierarchyIssue, HierarchyNode, StateReason } from '../../types'
+export type { HierarchyIssue, HierarchyNode } from '../../types'
 
 /** An open integration issue with its milestone's title, null for none. */
 interface RoadmapIssue extends HierarchyIssue { milestone: string | null }
 
 /** A sub-issue with the write id its body carries, null for none. */
 export interface MarkedChild extends HierarchyIssue { writeId: string | null }
-
-/** An issue with its live sub-issues, each with its own, down to the leaves. */
-export interface HierarchyNode { issue: HierarchyIssue; children: HierarchyNode[] }
 
 /** One page of an issue's blockers, with where the next one starts. */
 interface BlockerPage { nodes: HierarchyIssue[]; totalCount: number; endCursor: string | null; hasNextPage: boolean }
@@ -37,8 +30,8 @@ const labelPage = 100
 // why: GitHub caps an issue's sub-issues at a hundred, so one page of this size is the whole list.
 const subIssuePage = 100
 const blockerPage = 100
-// why: a title query has no connections, so the 49-issue node limit does not bind it; a hundred keeps each query quick.
-const titlesPerQuery = 100
+// why: the query is one gh argument, which Linux caps at 128 KiB, and each issue's nested parents take about 1 KiB of it.
+const ancestorsPerQuery = 50
 /** The fields every hierarchy node is read with, so each can be validated and placed in this repository. */
 const nodeFields = `number state stateReason labels(first:${labelPage}){nodes{name} pageInfo{hasNextPage}} repository{nameWithOwner}`
 // why: GitHub allows eight levels of sub-issues, so a ninth ancestor can only mean a chain deeper than any legal one.
@@ -47,16 +40,25 @@ const stateReasons: readonly (StateReason | null)[] = ['COMPLETED', 'NOT_PLANNED
 const command = 'gh api graphql'
 
 /**
- * Reads the complete ancestor chain of each issue in one GraphQL call: the chain ends at a parent GitHub answers as an explicit null.
+ * Reads the complete ancestor chain of each issue, in as many GraphQL calls as one argument's size needs, one after another: a chain ends
+ * at a parent GitHub answers as an explicit null.
  * @param processes - The engine's process runner.
  * @param issues - The issues.
- * @returns Each issue's ancestors, nearest first; or the failure naming the read: gh's first error line, a missing parent field, a
- * chain deeper than eight levels, an invalid field or an ancestor in another repository.
+ * @returns Each issue's ancestors, nearest first; or the failure naming the first failed call's read: gh's first error line, a missing
+ * parent field, a chain deeper than eight levels, an invalid field or an ancestor in another repository.
  */
 export async function readAncestors(processes: ProcessPort, issues: number[]): Promise<Result<Map<number, HierarchyIssue[]>>> {
-  const asked = [...new Set(issues)]
+  return readInChunks([...new Set(issues)], ancestorsPerQuery, part => readChains(processes, part))
+}
+
+/**
+ * Reads the ancestor chain of each issue in one call.
+ * @param processes - The engine's process runner.
+ * @param asked - The issues, each once.
+ * @returns Each issue's ancestors, or the failure naming the read.
+ */
+async function readChains(processes: ProcessPort, asked: number[]): Promise<Result<Map<number, HierarchyIssue[]>>> {
   const what = `the ancestor chain of ${asked.map(issue => `#${issue}`).join(', ')}`
-  if (!asked.length) return succeed(new Map())
   const nested = Array.from({ length: maxDepth + 1 }).reduce<string>(inner => `parent{${nodeFields}${inner ? ` ${inner}` : ''}}`, '')
   const read = await readGraphql(processes, `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner ${
     asked.map(issue => `i${issue}:issue(number:${issue}){number ${nested}}`).join(' ')}}}`)
@@ -150,36 +152,6 @@ export async function readBlockers(processes: ProcessPort, issue: number): Promi
  */
 export async function readBlockersOf(processes: ProcessPort, issues: number[]): Promise<Result<Map<number, HierarchyIssue[]>>> {
   return readInChunks([...new Set(issues)], issuesPerQuery(blockerPage), part => readBlockerRows(processes, part))
-}
-
-/**
- * Reads the title of each issue, a hundred issues a GraphQL call, one call after another.
- * @param processes - The engine's process runner.
- * @param issues - The issues.
- * @returns Each issue's title, or the failure naming the first failed call's read.
- */
-export async function readIssueTitles(processes: ProcessPort, issues: number[]): Promise<Result<Map<number, string>>> {
-  return readInChunks([...new Set(issues)], titlesPerQuery, part => readTitleRows(processes, part))
-}
-
-/**
- * Reads the titles of several issues in one call.
- * @param processes - The engine's process runner.
- * @param asked - The issues, each once.
- * @returns Each issue's title, or the failure naming the read.
- */
-async function readTitleRows(processes: ProcessPort, asked: number[]): Promise<Result<Map<number, string>>> {
-  const read = await readGraphql(processes, `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${asked.map(issue =>
-    `i${issue}:issue(number:${issue}){title}`).join(' ')}}}`)
-  if (!read.isOk) return fail(describeUnreadable(`the titles of ${asked.map(issue => `#${issue}`).join(', ')}`, read.error))
-  const titles = new Map<number, string>()
-  for (const issue of asked) {
-    const fields = read.value[`i${issue}`]
-    const title = isRecord(fields) ? fields.title : undefined
-    if (typeof title !== 'string') return fail(describeUnreadable(`the title of #${issue}`, 'the title is missing from the answer'))
-    titles.set(issue, title)
-  }
-  return succeed(titles)
 }
 
 /**

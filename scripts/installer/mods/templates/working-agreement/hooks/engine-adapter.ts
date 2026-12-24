@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import { DroppedPromptError } from './core/engine-port'
 import type { EnginePort } from './core/engine-port'
+import type { CorePort } from './core/core-port'
+import { pluginName } from './domain/plugin'
 import { allowRemoteCommandsKey } from './domain/remote-commands'
 import { formatError } from './lib/result'
 import { sessionMemory } from './core/session-memory'
@@ -9,7 +11,8 @@ import { runSpawned } from './lib/process'
 import { reportGithubRetry } from './core/guard-log'
 import { registerSurface } from './tool-catalog'
 
-export const paneId = 'working-agreement'
+export const paneId = pluginName
+// why: the engine admits a state reference only with its plugin and key as string literals, so each spells this plugin's name.
 const session = { plugin: 'working-agreement', key: 'session' } as const
 // why: a raw reference, not an atom, so a value never written reads as undefined and a reload into the first version that keeps it can tell.
 const processState = { plugin: 'working-agreement', key: 'process' } as const
@@ -36,8 +39,8 @@ export function createDispatchPort($: EngineInterface, cause: string, budget: { 
  * @param cause - The engine event the hook answers.
  * @returns The engine operations used by the core and handlers.
  */
-export function createEnginePort($: EngineInterface, cause: string): EnginePort {
-  const port: EnginePort = {
+export function createEnginePort($: EngineInterface, cause: string): CorePort {
+  const port: CorePort = {
     cause,
     processes: { spawn: request => $.process.spawn(request), run: (argv, options) => runSpawned({ spawn: request => $.process.spawn(request), after: (delayMs, fire) => $.clock.after(delayMs, fire) }, argv, options),
       onRetry: notice => { reportGithubRetry(port, notice) } },
@@ -55,18 +58,16 @@ export function createEnginePort($: EngineInterface, cause: string): EnginePort 
     readCwd: () => $.session.cwd(),
     readClaudeDir: async () => {
       const home = await $.env.get('HOME')
-      return await $.env.get('CLAUDE_CONFIG_DIR') ?? (home ? `${home}/.claude` : undefined)
+      return await $.env.get('CLAUDE_CONFIG_DIR') || (home ? `${home}/.claude` : undefined)
     },
+    readLoopMessages: agentId => agentId === undefined ? $.session.messages({ as: 'api' }) : $.session.messages({ as: 'api', agentId }),
     readTempDir: async () => (await $.env.get('TMPDIR'))?.replace(/\/+$/, '') || '/tmp',
+    readProjectRoot: async () => await $.env.get('PERSISTENT_DATA_PROJECT_ROOT') || '/workspace',
     readPluginRoot: async () => $.plugin.root,
     readSessionId: () => $.session.id(),
+    // why: the pinned engine's SessionInfo declares no state, so the field is read as unknown and judged by the caller.
+    readSessionStatus: async () => ((await $.session.info()) as { state?: { status?: unknown } }).state?.status,
     readContext: async () => (await $.session.usage({ breakdown: 'summary' })).context,
-    readSessionStart: async () => (await $.session.usage()).startedAt,
-    // why: the engine resolves every model source (settings files, managed policy, environment) into this row; its unset value reads as a label.
-    readModel: async () => {
-      const value = (await $.config.list()).find(row => row.key === 'model')?.value
-      return typeof value === 'string' && value && !value.startsWith('Default') ? value : null
-    },
     // why: read live so turning the setting off takes effect at once; any doubt counts as off, which never grants a command by accident.
     readAllowRemoteCommands: async () => {
       try {
@@ -92,14 +93,25 @@ export function createEnginePort($: EngineInterface, cause: string): EnginePort 
       const entered = await $.prompt.submit({ text, asUser: true })
       if (entered.drop !== undefined) throw new DroppedPromptError(entered.drop)
     },
-    sendToSession: (sessionId, text) => $.session.send({ to: { sessionId }, text }),
-    notify: async text => { await $.ui.notify(text, { title: 'working-agreement' }) },
     toast: text => { $.ui.toast(text) },
-    suggestPrompt: async text => (await $.prompt.suggest({ text })).isShown,
     readPrompt: async () => (await $.prompt.read()).text,
     // why: append never deletes text the user types between the read and this write, which replace (the default) would.
     fillPrompt: text => $.prompt.fill({ text, mode: 'append' }).catch((error: unknown) => ({ thrown: formatError(error) })),
     registerSurface: () => registerSurface($),
+    readDelegationState: layerOnly('readDelegationState'), updateDelegationState: layerOnly('updateDelegationState'),
+    readModel: layerOnly('readModel'), readEscalationTarget: layerOnly('readEscalationTarget'), readFlow: layerOnly('readFlow'),
+    readGateRun: layerOnly('readGateRun'), readGateVerdict: layerOnly('readGateVerdict'), applyUserStep: layerOnly('applyUserStep'),
+    writeIssue: layerOnly('writeIssue'), releaseUnit: layerOnly('releaseUnit'), enqueueGateRun: layerOnly('enqueueGateRun'),
+    sendToSession: layerOnly('sendToSession'), notify: layerOnly('notify'), registerTool: layerOnly('registerTool'),
   }
   return port
+}
+
+/**
+ * Refuses a port member that only the delegation layer's plugin answers, so a core file that calls one fails naming it.
+ * @param member - The member's name.
+ * @returns The member, which always rejects.
+ */
+function layerOnly(member: string): () => Promise<never> {
+  return () => Promise.reject(new Error(`${member} is the delegation layer's: no core file calls it`))
 }

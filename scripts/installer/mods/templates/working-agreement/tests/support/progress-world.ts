@@ -3,14 +3,14 @@ import type { On } from 'claude-code'
 import type { ProgressModel } from '../../types'
 import { describeNodeState } from '../../hooks/domain/progress-model'
 import { refreshProgress } from '../../hooks/core/progress-publish'
-import { renewModuleState } from '../../hooks/lib/module-state'
 import { coordinator } from './builders'
 import { inside } from './helpers'
 import { createHerdr } from './herdr'
 import { answerHierarchy } from './hierarchy'
 import type { TreeIssue, TreeOptions } from './hierarchy'
 import type { ExpectedModel, ProgressCase } from './progress-fixtures'
-import { createTestPort, createWorld } from './world'
+import { underTest } from './under-test'
+import { createTestPort } from './world'
 import type { Checkout, Options, World } from './world'
 
 /**
@@ -46,10 +46,8 @@ export function buildGithub(progressCase: Pick<ProgressCase, 'issues'>, options:
  * @returns The world, ready.
  */
 export async function createProgressWorld(on: On, progressCase: ProgressCase, options: Options = {}): Promise<World> {
-  // why: the Progress flight, its gate and its caches are module state, which a new world starts empty, as a new process does.
-  renewModuleState()
   const herdr: Options = progressCase.isInsideHerdr ? { herdrEnv: inside, herdrReply: createHerdr({ workspaces: [] }) } : {}
-  const world = createWorld(on, buildCheckout(progressCase), { session: coordinator, gh: buildGithub(progressCase), ...herdr, ...options })
+  const world = underTest.createWorld(on, buildCheckout(progressCase), { session: coordinator, gh: buildGithub(progressCase), ...herdr, ...options })
   await world.ready
   return world
 }

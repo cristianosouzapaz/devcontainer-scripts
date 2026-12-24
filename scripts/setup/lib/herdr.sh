@@ -63,6 +63,16 @@ herdr_validate_metadata_path() {
 	fi
 }
 
+# herdr_render_config <template>: prints the template with the project root in place of its @PROJECT_ROOT@ marker
+# Stdout: the config text
+# Notes: the worktrees directory so follows PERSISTENT_DATA_PROJECT_ROOT
+herdr_render_config() {
+	local template="$1" root text
+	root=$(persistent_data_root project) || return 1
+	text=$(<"$template") || return 1
+	printf '%s\n' "${text//@PROJECT_ROOT@/"$root"}"
+}
+
 # herdr_write_managed_config <config_path> <template>: records history only after a successful config write
 # Notes: callers hold the project lock; writing history last prevents a failed
 #   config write from marking an unwritten template as installed.
@@ -70,10 +80,10 @@ herdr_write_managed_config() {
 	local config_path="$1" template="$2" metadata hash
 	herdr_validate_metadata_path || return 1
 	metadata=$(herdr_metadata_path) || return 1
-	hash=$(sha256sum < "$template") || return 1
+	hash=$(herdr_render_config "$template" | sha256sum) || return 1
 	hash="${hash%% *}"
 	mkdir -p "$(dirname "$config_path")" "$metadata" || return 1
-	atomic_write "$config_path" cat "$template" || return 1
+	atomic_write "$config_path" herdr_render_config "$template" || return 1
 	atomic_write "$metadata/config-template.sha256" printf '%s\n' "$hash"
 }
 
@@ -184,6 +194,6 @@ herdr_apply() {
 	with_shared_data_lock with_project_data_lock herdr_apply_agent_hooks
 }
 
-export -f herdr_config_path herdr_template_path herdr_metadata_path herdr_validate_metadata_path herdr_write_managed_config \
+export -f herdr_config_path herdr_template_path herdr_metadata_path herdr_validate_metadata_path herdr_render_config herdr_write_managed_config \
 	herdr_require_command herdr_initialize_config \
 	herdr_integration_ids herdr_install_integrations herdr_apply_agent_hooks herdr_reset_xdg_config_home herdr_apply

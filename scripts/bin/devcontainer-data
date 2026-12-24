@@ -100,6 +100,22 @@ cli_reset_category() {
 	log_success "Reset persistent-data category: $category_id"
 }
 
+# cli_reset_shared_category <category_id>: resets a shared category, then re-creates the managed links nested under its own; the caller holds the shared lock
+# Notes: an agent's session stores are links inside the agent's directory, so the reset
+#   removes them with it; without them the agent would write its sessions into the
+#   shared volume, and every project's next setup would stop on that unmanaged data.
+cli_reset_shared_category() {
+	local category_id="$1" own_link nested_id nested_link
+
+	cli_reset_category "$category_id" || return 1
+	own_link=$(persistent_data_link_path "$category_id") || return 0
+	while IFS= read -r nested_id; do
+		nested_link=$(persistent_data_link_path "$nested_id") || continue
+		[[ "$nested_link" == "$own_link"/* ]] || continue
+		persistent_data_link_ensure "$nested_id" || return 1
+	done < <(inventory_ids all)
+}
+
 # cli_reset_herdr_locked: clears the project Herdr data and restores its initial configuration
 cli_reset_herdr_locked() {
 	local metadata
@@ -744,7 +760,7 @@ cli_health_collect() {
 				current_hash=$(sha256sum < "$config"); current_hash=${current_hash%% *}
 				if [[ "$current_hash" != "$stored_hash" ]]; then
 					cli_health_add 'herdr.config' ok 'local configuration'
-				elif [[ -n "$template" ]] && cmp -s "$config" "$template"; then
+				elif [[ -n "$template" ]] && cmp -s "$config" <(herdr_render_config "$template"); then
 					cli_health_add 'herdr.config' ok 'managed template current'
 				else
 					cli_health_add 'herdr.config' warning 'managed template is stale' 'Review Herdr configuration' 'devcontainer-data update herdr'
@@ -950,8 +966,13 @@ cli_health() {
 # Notes: nothing else re-checks the links after setup: they are created once from
 #   postCreateCommand and stay lost for the life of the container if removed. The repair
 #   goes through persistent_data_link_ensure, so a path holding real data is refused
-#   exactly as it is during setup.
+#   exactly as it is during setup, and under the shared lock setup makes them under.
 cli_repair() {
+	with_shared_data_lock cli_repair_locked
+}
+
+# cli_repair_locked: re-creates every managed link that is not in place; the caller holds the shared lock
+cli_repair_locked() {
 	local category_id state destination failed=false
 
 	while IFS= read -r category_id; do
@@ -990,7 +1011,7 @@ cli_reset() {
 	if [[ "$category_id" == 'herdr' ]]; then
 		cli_reset_herdr || return 1
 	elif [[ "$scope" == 'shared' ]]; then
-		with_shared_data_lock cli_reset_category "$category_id" || return 1
+		with_shared_data_lock cli_reset_shared_category "$category_id" || return 1
 	else
 		with_project_data_lock cli_reset_category "$category_id" || return 1
 	fi
@@ -1049,7 +1070,7 @@ cli_update_herdr_locked() {
 	current_hash=$(sha256sum < "$config_path") || return 1
 	current_hash="${current_hash%% *}"
 	if [[ "$replace" != true && "$managed_hash" =~ ^[a-f0-9]{64}$ && "$current_hash" == "$managed_hash" ]]; then
-		if cmp -s "$config_path" "$template"; then
+		if cmp -s "$config_path" <(herdr_render_config "$template"); then
 			log_success 'Herdr configuration is already current'
 			return 0
 		fi
@@ -1068,7 +1089,7 @@ cli_update_herdr_locked() {
 			log_error "Refusing to overwrite an existing Herdr candidate: $config_path.new"
 			return 1
 		fi
-		atomic_write "$config_path.new" cat "$template" || return 1
+		atomic_write "$config_path.new" herdr_render_config "$template" || return 1
 		log_warning "Preserved Herdr configuration; review $config_path.new or use update herdr --replace"
 		return 0
 	fi
@@ -1076,7 +1097,7 @@ cli_update_herdr_locked() {
 	timestamp=$(date -u +%Y%m%dT%H%M%S.%NZ) || return 1
 	backup="$config_path.bak.$timestamp"
 	[[ ! -e "$backup" && ! -L "$backup" ]] || { log_error "Backup already exists: $backup"; return 1; }
-	(umask 077; atomic_write "$backup" cat "$config_path") || return 1
+	atomic_write -m 600 "$backup" cat "$config_path" || return 1
 	herdr_write_managed_config "$config_path" "$template" || return 1
 	log_success "Updated Herdr configuration; backup: $backup"
 }

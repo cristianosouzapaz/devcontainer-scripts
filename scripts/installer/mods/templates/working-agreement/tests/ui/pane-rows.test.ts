@@ -1,12 +1,11 @@
 import { expect } from 'claude-code/testing'
 
-import { coordinator, noFlow } from '../support/builders'
-import { declareFlow, mountPane, readFlowStatus, readKeyLabels, runFlowCommand, startSkill, textOf } from '../support/helpers'
+import { coordinator } from '../support/builders'
+import { mountPane, readFlowStatus, readKeyLabels, readStatusRow, textOf } from '../support/helpers'
 import { test } from '../support/kit'
 import { keyLabels, keyWidth } from '../../hooks/ui/theme'
-import { createWorld, scopeFile, seedDelegation } from '../support/world'
+import { createWorld, scopeFile } from '../support/world'
 
-const delegated = [410, 459, 463, 464, ...Array.from({ length: 494 - 467 + 1 }, (_, index) => 467 + index)]
 const watching = { ...coordinator, handoff: { state: 'failed' as const, reason: 'no single handoff document found' } }
 
 /**
@@ -24,13 +23,19 @@ function readKeyedRow(status: string, key: string): string[] {
   return [lines[first] ?? '', ...rest.slice(0, end < 0 ? rest.length : end)]
 }
 
-test('the coordinator\'s pane collapses consecutive issues into a range and gives triage its own row, wrapped under the value column', async ($, on) => {
+// contract: with a coordinator's role record and a scope that hands triage over on disk, the pane and /flow status draw the session's Handoff row and no Delegating or Triage row
+test('a coordinator\'s pane and /flow status show neither the issues it delegates nor its triage', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: watching })
-  world.files.set(scopeFile('sid'), JSON.stringify({ v: 1, sessionId: 'sid', issues: delegated, coversCreated: false, triage: [410, 464] }))
-  expect((await readFlowStatus($)) ?? '').toContain('\nDelegating  #410 #459 ')
-  const ui = await mountPane($, { columns: 34 })
-  const lines = (await ui.findAll({ type: 'Text' })).map(found => found.text)
-  for (const line of ['Delegating', '#410 #459 #463', '#464 #467–#494', 'Triage', '#410 #464']) expect(lines, line).toContain(line)
+  world.files.set(scopeFile('sid'), JSON.stringify({ v: 1, sessionId: 'sid', issues: [410, 464], coversCreated: false, triage: [410] }))
+  const status = await readFlowStatus($)
+  const ui = await mountPane($)
+  const labels = await readKeyLabels(ui)
+  expect(labels).toContain('Handoff')
+  expect(readStatusRow(status, 'Handoff')).not.toBe('')
+  for (const key of ['Delegating', 'Triage']) {
+    expect(labels, key).not.toContain(key)
+    expect(readStatusRow(status, key), key).toBe('')
+  }
   await ui.unmount()
 })
 
@@ -43,23 +48,6 @@ test('a pane row keeps a space after its label and wraps its value under the val
   expect(Number(key?.props['width'])).toBeGreaterThan('Handoff'.length)
   for (const line of ['not completed · no', 'single handoff', 'document found']) expect(lines, line).toContain(line)
   await ui.unmount()
-})
-
-test('a delegated unit\'s Delegation row names only the delegation\'s state and the steps it took', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { session: { flow: 'small-feature', issues: [1], info: { 1: { title: 'a', labels: ['ready-for-agent'] } } } })
-  seedDelegation(world, 'coord', [1])
-  await startSkill($, 'to-spec')
-  expect(readKeyedRow((await readFlowStatus($)) ?? '', 'Delegation')).toEqual(['Delegation  on · took /to-spec'])
-  world.files.delete(scopeFile('coord'))
-  await runFlowCommand($, 'status')
-  expect(world.views.at(-1)?.meta).toContainEqual({ kind: 'delegation-unsure', key: 'Delegation',
-    value: 'not delegated · no coordinator\'s scope covers #1; check delegation/ under working-agreement in git rev-parse --git-common-dir · took /to-spec', severity: 'warn' })
-})
-
-test('an undelegated unit shows no Delegation row', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { session: noFlow })
-  await declareFlow($, 'fix', [3])
-  expect(world.views.at(-1)?.meta.map(row => row.key)).not.toContain('Delegation')
 })
 
 test('every label a keyed row can carry is shorter than the key column', () => {

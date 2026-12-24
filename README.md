@@ -18,7 +18,7 @@ This starter kit creates a **Fully Isolated DevContainer** using Docker Volumes.
 
 - **Windows** with **PowerShell 5.1+**, to run the launcher and the project picker
 - **Docker**, local or on a remote host reached through a Docker context (see [Pinning a Docker Context](#pinning-a-docker-context))
-- **VS Code** with the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers)
+- **An SSH client** to attach — Windows' built-in OpenSSH, or any editor or tool that connects over SSH
 
 ## Quick Start
 
@@ -50,8 +50,26 @@ All other settings can be adjusted in `devcontainer.json` after the project is i
 
 ### 3. Launch
 
-1. Open the project folder (`C:\Projects\my-app`) in VS Code.
-2. When prompted, click **Reopen in Container** (or press `F1` > `Dev Containers: Reopen in Container`).
+The launcher ends by offering to start the project: `[1]` brings it up and opens VS Code attached to it (this needs the `code` command on `PATH`), `[2]` brings it up headless and names its `ssh` command, `[3]` starts nothing. Pass `-Start vscode|headless|none` to answer without the prompt; a run whose input is redirected and gets no `-Start` starts nothing. VS Code attaches to the running container rather than reopening the folder in one, so the editor never recreates it. A non-default Docker context is named in the link the launcher opens; attaching by hand from VS Code uses its own active context.
+
+To start it later, or from another machine, save the host commands' entry once, next to the launcher; like it, it is never refreshed:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/cristianosouzapaz/devcontainer-scripts/stable/devkit.ps1 -OutFile devkit.ps1 -UseBasicParsing
+```
+
+Then bring the project up and attach:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\devkit.ps1 up --project my-app
+ssh my-app
+```
+
+Each command acts on the active Docker context, or the one given with `--context <name>`. `up` creates the container, starts a stopped one, and refuses with "run rebuild" once the `.devcontainer` folder changed; `rebuild` recreates it and keeps the volumes; `status` and `stop` do what they say. While the container is created, `up` and `rebuild` print the setup's output as it runs; a failure is one `refused:` line that says what to do next, with exit code 2. Every successful `up` or `rebuild` also writes the project's SSH entry (`ssh-entry` writes it alone) and, when VS Code's Dev Containers extension has its storage folder on this PC, a named configuration for the container that VS Code owns no part of: attaching opens `/workspace/<project>` and runs the kit's attach hooks. Logging in needs your public key in `SSH_AUTHORIZED_KEYS` (see [Secret Variables](#secret-variables)). VS Code's *Reopen in Container* and *Rebuild Container* are not supported: `devkit.ps1` creates the container, with settings VS Code does not pass, such as the path of your `.env` file. Use `devkit.ps1 up` or `devkit.ps1 rebuild`, then attach VS Code.
+
+Any client that speaks SSH attaches through that entry, an editor or an agentic development environment included. A client that runs a remote helper inside the container installs it under the container user's home, so a rebuild removes it and the client installs it again at its next attach; the kit keeps no per-client cache. A remote helper uses about 500 MB of memory per attached container, which matters on a small host. Remote helpers on arm64, whose native terminal modules differ, are not verified.
+
+Without an editor attached, a link a command wants to open (such as `gh auth login --web`) is printed for you to open in your browser, and a repository host with no token in `.env` is warned about in the setup's output, since `git push` would fail; set its token in `.env` as `GIT_CLONE_TOKEN_<HOST>`, or `GIT_CLONE_TOKEN` for every host without one (see [Git access](#git-access)), or run `gh auth login && gh auth setup-git` in the container.
 
 On first launch, the setup script runs in three phases, each opened by a `── <phase> ──` header:
 
@@ -67,13 +85,17 @@ The key is read by the [Container Tools extension](https://marketplace.visualstu
 
 Set `DEVCONTAINER_DOCKER_CONTEXT` on your Windows machine to have your usual context offered as an answer instead of retyping it for every project — a one-off setup step to redo if you rebuild that machine.
 
-This pairs with the remote-daemon secrets path in step 2: the secrets path tells the project where credentials live on a remote daemon's filesystem, and the Docker context tells VS Code which daemon to use in the first place.
+This pairs with the remote-daemon secrets path in step 2: the secrets path tells the project where credentials live on a remote daemon's filesystem, and the Docker context tells VS Code which daemon to use in the first place. The `devkit.ps1` commands do not read that setting: they take the context with `--context`, or use the active one.
 
 ## Configuration
 
 Environment variables control the setup behavior. Set non-secret variables in `devcontainer.json` and secrets in your local `.config/.env` file.
 
-The generated `devcontainer.json` also sets `"shutdownAction": "none"`: the container keeps running after VS Code disconnects, until you stop it with `docker stop <project-name>`. To reattach to its Herdr session, reopen the project and run `herdr` in an integrated terminal, or, without VS Code, run `docker exec -it <project-name> herdr` on the Docker host.
+The generated `devcontainer.json` also sets `"shutdownAction": "none"`: the container keeps running after a client disconnects, until you stop it with `devkit.ps1 stop --project <project-name>` or `docker stop <project-name>`. To reattach to its Herdr session, connect with `ssh <project-name>` and run `herdr`, or run `docker exec -it <project-name> herdr` on the Docker host.
+
+The container's main process is the devkit keeper, one per container (a second one, such as `devkit-keeper` run by hand, exits at once): within a second of setup completing, it starts Herdr's server on the live copy (on a copy whose live-copy marker does not read live it starts none, and `herdr` fails at once saying so), and it restarts it whenever it exits, so the agent panes resume with no client attached. `herdr` never starts the server itself: with none up, it waits up to 30 s for the keeper's, then fails naming it, and it refuses a named session (`--session`, `session attach`), since the keeper serves only the default one. No restart policy is set, so a container stopped for any reason — `devkit stop`, a Docker daemon restart, a host reboot or a power loss — stays stopped until you run `devkit.ps1 up`; if the keeper itself dies, the container stops too.
+
+The keeper writes its state to `/run/devkit/keeper` every second while it waits for setup (`waiting-for-setup`) or the copy is not live (`not-live`), then every 60 s. On a copy that is not live, each SSH attach and each interactive bash shell with no SSH pty (a VS Code terminal, a herdr pane, an SSH editor's terminal) warns on stderr to run `devkit-switch status` on the PC. Each SSH attach also warns on stderr when that heartbeat is older than 180 s, when the keeper still waits for setup (if setup failed or was interrupted, run `devkit rebuild` on the host), when Herdr keeps exiting (3 exits with no 10 min of uptime between them; restarts back off from 1 s, doubling to 60 s) or when a pass hook fails. A pass hook is any executable you put in `/opt/devcontainer/keeper.d/`: while the server is up, each pass runs them in name order, with no arguments, the SSH session's environment (including `HOME`, `USER`, `LOGNAME` and `SHELL`) plus `PERSISTENT_DATA_PROJECT_ROOT`, and at most 60 s each before its process group is killed.
 
 ### Secret Variables
 
@@ -86,6 +108,12 @@ These sensitive variables should be set in your local `.config/.env` file only.
 | `GIT_CLONE_TOKEN`        | Global fallback PAT for authenticating git clone/fetch (GitHub, GitLab, Gitea, Bitbucket, or any HTTP(S) git host). Used for any host without a more specific `GIT_CLONE_TOKEN_<HOST>` (see below).                                                                                                                                                                                                                                                                                   | -       |
 | `GIT_CLONE_TOKEN_<HOST>` | Per-host PAT override, for setups where `REPO_SOURCE_N` spans multiple git hosts each needing a different token. Falls back to `GIT_CLONE_TOKEN` when unset — see [Multi-repo](#multi-repo) for the naming rule.                                                                                                                                                                                                                                          | -       |
 | `GIT_SIGNING_KEY`        | SSH public key for commit signing (e.g. `ssh-ed25519 AAAA...`). Required for SSH commit signing.                                                                                                                                                                                                                                                                                                                                                                                      | -       |
+
+#### SSH access
+
+| Variable              | Description                                                                                                                       | Default |
+| :-------------------- | :-------------------------------------------------------------------------------------------------------------------------------- | :------ |
+| `SSH_AUTHORIZED_KEYS` | Public keys allowed to log in over SSH, separated by `;` (e.g. `ssh-ed25519 AAAA... me@pc`). Without it, nobody can log in over SSH. | -       |
 
 #### Modules
 
@@ -151,7 +179,7 @@ Regenerate the project instead of editing these.
 | `REPO_SOURCE` / `REPO_SOURCE_N`  | Clone URL for single-repo mode (`https://host/owner/repo.git`), or numbered clone URLs for multi-repo mode (`REPO_SOURCE_1`, `REPO_SOURCE_2`, …). Repos may span multiple git hosts — each host resolves its own token via `GIT_CLONE_TOKEN_<HOST>` (falling back to `GIT_CLONE_TOKEN`). |
 | `EXTRA_FOLDER_N`                 | Numbered extra workspace folder names: `EXTRA_FOLDER_1`, `EXTRA_FOLDER_2`, … Each is already bind-mounted at `/workspace/<name>`; used to add it as a root in the generated `.code-workspace`. |
 | `SSH_SIGNING`                    | Enable SSH commit signing via the forwarded host SSH agent (true/false), from the feature selection. Setup defaults it to `true`. |
-| `CODING_AGENTS`                  | Space-separated IDs of the coding agents to install and configure, from the agent packs (`claude`, `codex`, `pi`), for example `"claude codex"`, written from the agents you pick; the template's `claude` is only its starting value. Only the listed agents get their CLI, settings, Herdr integration and global-asset adapters; the working-agreement mod is synced only when a listed agent loads skills through symlinks. Every agent's persistent-data category stays reachable through `devcontainer-data`, listed or not. An unknown ID stops the setup with an error naming the valid ones. A missing or empty variable means every agent, so existing projects are unchanged. |
+| `CODING_AGENTS`                  | Space-separated IDs of the coding agents to install and configure, from the agent packs (`claude`, `codex`, `pi`), for example `"claude codex"`, written from the agents you pick; the template's `claude` is only its starting value. Only the listed agents get their CLI, settings, Herdr integration and global-asset adapters; the working-agreement mods are synced only when a listed agent loads skills through symlinks. Every agent's persistent-data category stays reachable through `devcontainer-data`, listed or not. An unknown ID stops the setup with an error naming the valid ones. A missing or empty variable means every agent, so existing projects are unchanged. |
 
 #### Automatic
 
@@ -188,7 +216,7 @@ During initialization entering two or more repository URLs activates multi-repo 
 
 - Each repo is cloned into its own subfolder `/workspace/<REPO_NAME>` of the single `<ProjectName>-data` volume — there are no per-repo volumes.
 - That volume is mounted at `/workspace` and persists the `.code-workspace` file across rebuilds.
-- VS Code attaches to the shared `/workspace` root; open the generated `<ProjectName>.code-workspace` for the multi-root view, where each repo appears as a labeled root in the Explorer.
+- VS Code attaches to the shared `/workspace` root; open the generated `<ProjectName>.code-workspace` from VS Code (File › Open Workspace from File) for the multi-root view, where each repo appears as a labeled root in the Explorer.
 - **Repos can span multiple git hosts** (e.g. one on GitHub, one on a private GitLab instance). Each host resolves its own clone token: set a host-specific `GIT_CLONE_TOKEN_<HOST>` in `.config/.env` for any host other than the one covered by your global `GIT_CLONE_TOKEN`. `<HOST>` is the repo's host, uppercased, with every non-alphanumeric character replaced by `_` — `gitlab.example.com` → `GIT_CLONE_TOKEN_GITLAB_EXAMPLE_COM`, `203.0.113.45:8929` → `GIT_CLONE_TOKEN_203_0_113_45_8929`. `project-init.ps1` prints the exact variable name to add as soon as you enter a non-GitHub repo URL. Example for GitHub + a private GitLab reachable at `gitlab.example.com`:
 
   ```bash
@@ -206,7 +234,22 @@ For each folder, provide a host path (absolute, or relative to `%USERPROFILE%` �
 validated on the spot) and a name, used as both the mount target (`/workspace/<name>`)
 and the `.code-workspace` label. If Docker runs on another machine, give the folder's path
 on that machine instead (e.g. `/srv/data/vault`) — it can't be checked from Windows, so it's
-taken as typed.
+taken as typed. The path is recorded for the Docker context and the project in `%LOCALAPPDATA%\devkit\machines.json`,
+not in `devcontainer.json`, so two projects' folders of the same name keep their own paths; to start
+the project on another context, add the folder's path there under that context's `extraFolders`,
+in the project's entry. Two names that differ only by case or by `-` versus `_` are refused.
+
+## Switching the Live Machine
+
+One project can live on several Docker contexts (say, the PC's Docker Desktop and a server), but only one copy of its data volume is live at a time. `devkit-switch`, saved once next to `devkit.ps1` and, like it, never refreshed, moves the live copy:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/cristianosouzapaz/devcontainer-scripts/stable/devkit-switch.ps1 -OutFile devkit-switch.ps1 -UseBasicParsing
+powershell -ExecutionPolicy Bypass -File .\devkit-switch.ps1 adopt --project my-app --context <live context>
+powershell -ExecutionPolicy Bypass -File .\devkit-switch.ps1 switch --project my-app --to <other context>
+```
+
+[Switching the Live Machine](docs/machine-switch.md) covers every command, the safety rules and the known limitations; `devkit-switch status --project <p>` prints the live machine, any pending transfer and the way out of every dead end.
 
 ## Persistent Data
 
@@ -216,6 +259,13 @@ built from this template on the same Docker host. Every declared coding agent ge
 directory inside it; some categories are scoped to the project volume instead, and some are
 reached through a managed symlink in the home directory rather than directly. Run
 `devcontainer-data list` for the current set of categories.
+
+An agent's session history, which it needs to resume a conversation (Claude's `projects` and
+`file-history`, Pi's `sessions`), lives in the project volume, under `/workspace/.agent-sessions/`,
+reached through a link in the agent's shared directory. Upgrade every project on a Docker host
+to a release with this layout and rebuild them together: a project left on an older release
+cannot write its sessions, and setup stops on a session directory that still holds data until it
+is moved into the project's store.
 
 Reset one category with `devcontainer-data reset <id>`; it clears that category's
 directory after a confirmation and never removes a Docker volume. Resets that invalidate the
@@ -254,8 +304,8 @@ must never be copied into a repository or shared.
 
 ### Pi Authentication
 
-Pi authentication data, sessions and extension packages are stored in the `pi` category
-of the shared volume.
+Pi authentication data and extension packages are stored in the `pi` category of the shared
+volume; its sessions are kept in the project volume.
 
 - **First use**: run `pi` inside any container and authenticate with your chosen provider.
 - **Subsequent rebuilds**: credentials, sessions and extensions are automatically available — no re-login required.
@@ -271,14 +321,20 @@ The **GitHub CLI** feature is always installed. Its authentication (`/root/.conf
 
 ### Opening Files and URLs in the Editor
 
-`code <file>`, in an interactive shell and every Bash process it starts, goes through
+`code <file>`, in an interactive shell and every process it starts, goes through
 `devcontainer-editor`, and `gh … --web` and other tools that open a browser go through
 `devcontainer-browser`; both find the live VS Code connection at each call.
 So a long-lived session (Herdr, tmux, a background agent) keeps opening files and URLs after
-VS Code reconnects or updates. `devcontainer-editor` takes the arguments `code` takes, plus
-`--editor <id>` (or `DEVCONTAINER_EDITOR`) to pick the editor and `--status` to show which
-connection it would use and why it skipped the others. With no VS Code window connected, both
-exit 3 with an error saying where they looked; `devcontainer-browser` also prints the URL. A
+VS Code reconnects or updates. `devcontainer-editor` only opens files in the window it came from,
+adding `-r` when it is not given, and passes VS Code's queries (`--version`, `--help`,
+`--list-extensions`, `--install-extension` and the like) through. It refuses with exit 1 any
+argument that could open or replace a window — `-n`, a folder, a `.code-workspace` file, an
+unknown option — naming it and the options it allows. It also takes `--editor <id>` (or
+`DEVCONTAINER_EDITOR`) to pick the editor and `--status` to show which connection it would use
+and why it skipped the others. With no VS Code window connected, both exit 3 with an error saying
+where they looked; `devcontainer-browser` also prints the URL. Both exit 4 when the editor CLI
+exits non-zero; for an open, VS Code's CLI does that only when it cannot reach the editor's
+server. A
 shell or session started before the container was rebuilt onto a release with these commands
 keeps its old environment and needs one restart. `EDITOR`, `VISUAL` and `GIT_EDITOR` are left
 unset, so a `git commit` run by an agent never waits on an editor tab.
@@ -299,19 +355,23 @@ commands rather than credentials. It is populated by the `Framework: Sync Global
 Assets` task and shared by every project built from this template.
 
 - **First use**: run the task once inside any container.
-- **Update**: re-run the task; it re-fetches from the latest release (the `stable` channel), or from `SCRIPTS_REF` when that is not a release tag (see [Following Unreleased `main`](#following-unreleased-main)).
+- **Update**: re-run the task; it re-fetches from the latest release (the `stable` channel), or from `SCRIPTS_REF` when that is not a release tag (see [Following Unreleased `main`](#following-unreleased-main)). When a release adds a mod, first move the project to that release: run the launcher on it again, or raise `ARG SCRIPTS_REF` in its Dockerfile, then rebuild the container, then sync. The sync script is part of the image, an older one installs only the mods it knows, with no warning, and a rebuild alone keeps the release the Dockerfile names.
 - **Reset**: run `devcontainer-data reset agents` (follow it with a re-sync to repopulate).
-- **Working-agreement mod**: the task also installs the Claude Code mod that enforces the
-  working agreement. The sync never reads or writes Claude Code's settings, so whether the mod is
-  enabled stays your choice; toggle it with `claude plugin disable|enable working-agreement@skills-dir`.
+- **Working-agreement mods**: the task also installs two Claude Code mods: `working-agreement`, which enforces the working agreement, and `working-agreement-delegation`, which adds a coordinator and its unit sessions on top of it.
+  The sync never reads or writes Claude Code's settings, so whether each is enabled stays your choice; toggle one with `claude plugin disable|enable <name>@skills-dir`.
+  With `working-agreement` off, `working-agreement-delegation` does not load either.
+  Their options are in `/config`, kept per machine in the user settings; `verifySlots` (default 1) is
+  how many runs, Verifies and merge gates the machine's Verify queue runs at once.
 
 ## SSH Commit Signing
 
 Enabled by default. Can be toggled off during initialization.
 
 **Prerequisites:**
-- A host SSH agent running and forwarded into the container, so `SSH_AUTH_SOCK` points at a live socket. Some agents need their SSH agent turned on before they expose one; see the agent's own documentation.
+- A host SSH agent running and forwarded into the container, so `SSH_AUTH_SOCK` points at a live socket. The SSH entry `devkit.ps1` writes sets `ForwardAgent yes`; with any other SSH client, connect with `ssh -A`. VS Code forwards it on attach. Some agents need their SSH agent turned on before they expose one; see the agent's own documentation.
 - `GIT_SIGNING_KEY` set in your secrets `.env` file (your SSH public key, e.g. `ssh-ed25519 AAAA...`)
+
+A commit made without a reachable agent, or with an agent that holds no key, fails with a message saying which; a Herdr pane opened in an earlier SSH session keeps signing through the agent of your latest session.
 
 
 ## Extending Your DevContainer

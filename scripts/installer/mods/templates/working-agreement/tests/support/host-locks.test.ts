@@ -1,14 +1,22 @@
-import type { ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
-import { expect } from 'claude-code/testing'
+import type { On, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
+import { expect, mock } from 'claude-code/testing'
 import type { MockClock } from 'claude-code/testing'
 
 import { test } from './kit'
 import { createHostLocks } from './host-locks'
 
-declare function setTimeout(handler: () => void, delayMs: number): unknown
-
 /** A fake holder's stream, pulled by hand. */
 type Stream = AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult>
+
+/** The locks under test and the reads a test pulls their stream with. */
+interface Rig {
+  locks: ReturnType<typeof createHostLocks>
+  names: Set<string>
+  /** Reads a pulled line, or 'pending' once the event loop settled with the pull still open. */
+  lineOf: (next: Promise<IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>>) => Promise<string>
+  /** Pulls a stream's next line, or 'pending'. */
+  pull: (stream: Stream) => Promise<string>
+}
 
 /** The watched directory of the tests that watch one. */
 const watched = '/records/verify'
@@ -24,37 +32,24 @@ function stillClock(): MockClock {
 
 /**
  * Builds the host locks over a still clock and a directory of names the test writes.
- * @returns The locks, and the names under the watched directory.
+ * @param on - The test's `on`, for the kit clock whose settle tells a pending pull: no real timer is on the fake's path.
+ * @returns The locks, the names under the watched directory, and the pulls.
  */
-function setUp(): { locks: ReturnType<typeof createHostLocks>; names: Set<string> } {
+function setUp(on: On): Rig {
   const names = new Set<string>()
   const locks = createHostLocks(stillClock(), dir => [...names].filter(path => path.startsWith(`${dir}/`)).sort().join('\0'),
     { take: () => undefined, rename: () => null, link: () => null })
-  return { locks, names }
-}
-
-/**
- * Reads a pulled line, or reports that the pull stays pending once every queued task ran: no real timer is on the fake's path.
- * @param next - The pull.
- * @returns The line, or 'pending'.
- */
-async function lineOf(next: Promise<IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>>): Promise<string> {
-  const still = new Promise<string>(resolve => { setTimeout(() => { resolve('pending') }, 0) })
-  return Promise.race([next.then(result => result.done === true ? 'done' : result.value.text.trimEnd()), still])
-}
-
-/**
- * Pulls a stream's next line, or reports that the pull stays pending.
- * @param stream - The stream.
- * @returns The line, or 'pending'.
- */
-async function pull(stream: Stream): Promise<string> {
-  return lineOf(stream.next())
+  const settled = mock.clock(on)
+  const lineOf: Rig['lineOf'] = async next => Promise.race([
+    next.then(result => result.done === true ? 'done' : result.value.text.trimEnd()),
+    settled.settle().then(() => 'pending'),
+  ])
+  return { locks, names, lineOf, pull: async stream => lineOf(stream.next()) }
 }
 
 // contract: a release that lands while a waiter's position line is being pulled hands it the lock at its next pull, without the clock moving.
-test('a waiter takes the lock released while its position was pulled', async () => {
-  const { locks } = setUp()
+test('a waiter takes the lock released while its position was pulled', async (_$, on) => {
+  const { locks, pull } = setUp(on)
   const first = locks.seed('/locks/verify', 'first')
   const stream = locks.hold(['perl', '/m/host-lock.pl', 'hold', '/locks/verify', 'second'], new AbortController().signal)
   expect(await pull(stream)).toBe('pid 40000')
@@ -65,8 +60,8 @@ test('a waiter takes the lock released while its position was pulled', async () 
 })
 
 // contract: a write under a watched directory that lands while the holder's poke is being pulled pokes it again at its next pull, though it holds the lock.
-test('a holder pokes again for a watched write landed while its poke was pulled', async () => {
-  const { locks, names } = setUp()
+test('a holder pokes again for a watched write landed while its poke was pulled', async (_$, on) => {
+  const { locks, names, lineOf, pull } = setUp(on)
   const stream = locks.hold(['perl', '/m/host-lock.pl', 'hold', '/locks/verify', 'only', '--watch', watched], new AbortController().signal)
   expect(await pull(stream)).toBe('pid 40000')
   expect(await pull(stream)).toBe('pos 1 1')

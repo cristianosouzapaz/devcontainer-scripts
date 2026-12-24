@@ -29,6 +29,8 @@ readonly DEVCONTAINER_BIN_DIR="${DEVCONTAINER_SCRIPTS_DIR}/bin"
 
 # shellcheck source=public/scripts/setup/lib/atomic-write.sh
 source "$DEVCONTAINER_LIB_DIR/atomic-write.sh"
+# shellcheck source=public/scripts/setup/lib/devkit-run.sh
+source "$DEVCONTAINER_LIB_DIR/devkit-run.sh"
 # shellcheck source=public/scripts/setup/lib/editor.sh
 source "$DEVCONTAINER_LIB_DIR/editor.sh"
 # shellcheck source=public/scripts/setup/lib/env-loader.sh
@@ -53,6 +55,8 @@ source "$DEVCONTAINER_LIB_DIR/persistent-data/schema.sh"
 source "$DEVCONTAINER_LIB_DIR/persistent-data/links.sh"
 # shellcheck source=public/scripts/setup/lib/persistent-data/summary.sh
 source "$DEVCONTAINER_LIB_DIR/persistent-data/summary.sh"
+# shellcheck source=public/scripts/setup/lib/live-copy.sh
+source "$DEVCONTAINER_LIB_DIR/live-copy.sh"
 # shellcheck source=public/scripts/setup/lib/retry.sh
 source "$DEVCONTAINER_LIB_DIR/retry.sh"
 # shellcheck source=public/scripts/setup/lib/spinner.sh

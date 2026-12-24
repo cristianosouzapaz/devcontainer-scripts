@@ -1,111 +1,27 @@
 import type { VerifyStage } from '../../types'
-import { parseIssuesConfig } from '../domain/issue-fields'
-import type { IssuesConfig } from '../domain/issue-fields'
-import { diffPaths, hashObject, hasTreePath, runGit } from '../lib/git'
-import { parseJson, readJson } from '../lib/json'
+import { diffPaths, runGit } from '../lib/git'
+import { readJson } from '../lib/json'
 import { fail, formatError, formatErrorLine, settle, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
-import type { Read } from '../lib/read'
-import { isFiniteNumber, isNonEmptyString, isRecord, rejectUnknownFields } from '../lib/guards'
-import { bestEffort } from './best-effort'
+import { configPath, describeUnreadable, firstLine, parseConfig, readConfigText } from './config-reader'
+import type { ConfigResult, VerifyConfig } from './config-reader'
 import type { EnginePort } from './engine-port'
 import { readCommonDir, recordsPath } from './record-paths'
-import { readRepositoryRoot } from './repository'
 import { facts } from '../domain/facts'
 import { describeReadFailure } from '../domain/read-direction'
 import type { SliceRead } from '../domain/step-states'
+export { configPath, defaultVerifyTimeoutMinutes } from './config-reader'
 
-/** A rule's stage: which Verify runs it, both when the config leaves it out. */
-type RuleStage = VerifyStage | 'both'
-interface VerifyRule { paths: string[]; run: string[]; stage: RuleStage }
-/** The validated config: Verify's argv and git pathspecs, and the issue-write rules. */
-interface VerifyConfig { always: string[][]; rules: VerifyRule[]; timeoutMinutes: number; waitForCiLabels: string[]; issues: IssuesConfig }
-interface ValidConfig { kind: 'valid'; blob: string; config: VerifyConfig }
-interface MissingConfig { kind: 'missing'; fact: string }
-interface InvalidConfig { kind: 'invalid'; fact: string }
-/** A config whose tree holds its path, or that could not be listed, yet could not be read. */
-interface UnreadableConfig { kind: 'unreadable'; fact: string }
-/** A config as read: valid with its blob id, missing, invalid with the error naming the field, or unreadable with git's error. */
-export type ConfigResult = ValidConfig | MissingConfig | InvalidConfig | UnreadableConfig
 /**
  * The commands selected for this exact slice at one stage, with the selected rules' path globs, each once; `stageNote` names the stage
  * and the matching rules of the other stage it leaves out.
  */
 interface VerifySelection { commands: string[][]; description: string; isLeftToCi: boolean; paths: string[]; stageNote: string }
 
-/** The commands the approved configs run, and why the working tree's own commands are unknown when its config, or its root, cannot be read. */
-interface ApprovedCommands { commands: string[][]; unknown: string | null }
-
 /** Why a change no rule matches still runs `always`: the targeted checks a rule would add are the ones left to CI. */
 const alwaysOnly = 'no rule matched, so only always runs; targeted checks are left to CI'
-/** The stages a rule may name. */
-const ruleStages: readonly RuleStage[] = ['unit', 'gate', 'both']
-/** The timeout used when a Verify config does not specify one. */
-export const defaultVerifyTimeoutMinutes = 30
-/** Where the config lives, relative to the repository root. */
-export const configPath = '.claude/working-agreement.json'
 /** The content of an approval record; any other content approves nothing. */
 const approvalText = '{"v":1}'
-
-/**
- * Rejects malformed command arrays with a configuration field location.
- * @param value - The untrusted command value.
- * @param path - The field location for validation failures.
- * @returns The validated non-empty command arguments.
- */
-function argv(value: unknown, path: string): string[] {
-  if (!Array.isArray(value) || !value.length) throw new Error(`${path}: expected a non-empty argv array`)
-  return value.map((item: unknown, index: number) => {
-    if (!isNonEmptyString(item)) throw new Error(`${path}[${index}]: expected a non-empty string`)
-    return item
-  })
-}
-
-/**
- * Restricts selection patterns to non-empty relative git globs.
- * @param value - The untrusted glob list.
- * @param path - The field location for validation failures.
- * @returns The validated glob patterns.
- */
-function globs(value: unknown, path: string): string[] {
-  if (!Array.isArray(value)) throw new Error(`${path}: expected an array of globs`)
-  return value.map((item: unknown, index: number) => {
-    if (!isNonEmptyString(item) || /^[:/]/.test(item) || item.includes('..') || item.includes('\\')) throw new Error(`${path}[${index}]: invalid git glob`)
-    return item
-  })
-}
-
-/**
- * Validates Verify configuration and supplies defaults for omitted options.
- * @param text - The untrusted configuration JSON.
- * @returns The validated Verify configuration, rejecting malformed fields.
- */
-function parseConfig(text: string): VerifyConfig {
-  const parsed = parseJson(text)
-  if (!parsed.isOk) throw new Error('$: invalid JSON')
-  const data = parsed.value
-  if (!isRecord(data)) throw new Error('$: expected an object')
-  // why: a retired field fails instead of being ignored, so an approved config that relied on it is edited and approved again.
-  const retired = ['verify', 'full'].find(key => key in data)
-  if (retired !== undefined) throw new Error(`${retired}: retired field in ${configPath}, local Verify runs only rule-selected checks and leaves full suites to CI; regenerate the config, or move per-change checks into rules`)
-  rejectUnknownFields(data, ['$schema', 'always', 'rules', 'timeoutMinutes', 'waitForCiLabels', 'issues'], '')
-  if (data.always !== undefined && !Array.isArray(data.always)) throw new Error('always: expected an array of argv arrays')
-  if (data.rules !== undefined && !Array.isArray(data.rules)) throw new Error('rules: expected an array')
-  const always = (data.always ?? []).map((item, index) => argv(item, `always[${index}]`))
-  const rules = (data.rules ?? []).map((rule, index) => {
-    const path = `rules[${index}]`
-    if (!isRecord(rule)) throw new Error(`${path}: expected an object`)
-    rejectUnknownFields(rule, ['paths', 'run', 'stage'], path)
-    const stage = rule.stage === undefined ? 'both' : rule.stage
-    if (!ruleStages.includes(stage as RuleStage)) throw new Error(`${path}.stage: expected unit, gate or both, got ${JSON.stringify(stage)}`)
-    return { paths: globs(rule.paths, `${path}.paths`), run: argv(rule.run, `${path}.run`), stage: stage as RuleStage }
-  })
-  const timeoutMinutes = data.timeoutMinutes === undefined ? defaultVerifyTimeoutMinutes : data.timeoutMinutes
-  if (!isFiniteNumber(timeoutMinutes) || timeoutMinutes <= 0) throw new Error('timeoutMinutes: expected a positive finite number')
-  const waitForCiLabels = data.waitForCiLabels === undefined ? [] : data.waitForCiLabels
-  if (!Array.isArray(waitForCiLabels) || !waitForCiLabels.every(isNonEmptyString)) throw new Error('waitForCiLabels: expected an array of non-empty strings')
-  return { always, rules, timeoutMinutes, waitForCiLabels, issues: parseIssuesConfig(data.issues) }
-}
 
 /**
  * Reads immutable config content, never the chat checkout's file; the config is missing only when a listing of the tree git completed
@@ -117,15 +33,11 @@ function parseConfig(text: string): VerifyConfig {
 export async function readVerifyConfig(port: EnginePort, tree: string): Promise<ConfigResult> {
   // read site: verify-config.readVerifyConfig
   const ref = `${tree}:${configPath}`
-  const check = `git cat-file -p ${ref}`
-  const read = await runGit(port.processes, ['cat-file', 'blob', ref]).catch((error: unknown) => formatErrorLine(error))
-  if (typeof read === 'string' || read.exitCode !== 0) {
-    const listed = await hasTreePath(port.processes, tree, configPath)
-    if (listed.isOk && !listed.value) return { kind: 'missing', fact: facts.verifyConfigMissing }
-    const error = typeof read === 'string' ? read : firstLine(read.stderr) || `git cat-file exited ${read.exitCode}`
-    return describeUnreadable(listed.isOk ? error : `${error}; listing the tree failed too: ${listed.error}`, check)
-  }
-  const parsed = ((): Result<VerifyConfig> => { try { return succeed(parseConfig(read.stdout)) } catch (error) { return fail(formatError(error)) } })()
+  const text = await readConfigText(port.processes, tree)
+  if (!text.isOk) return describeUnreadable(text.error, `git cat-file -p ${ref}`)
+  if (text.value === null) return { kind: 'missing', fact: facts.verifyConfigMissing }
+  const config = text.value
+  const parsed = ((): Result<VerifyConfig> => { try { return succeed(parseConfig(config)) } catch (error) { return fail(formatError(error)) } })()
   if (!parsed.isOk) return { kind: 'invalid', fact: parsed.error }
   const blob = await runGit(port.processes, ['rev-parse', ref]).catch((error: unknown) => formatErrorLine(error))
   if (typeof blob === 'string' || blob.exitCode !== 0 || !blob.stdout.trim()) {
@@ -148,22 +60,6 @@ export async function readSliceConfig(port: EnginePort, slice: SliceRead, readCo
 }
 
 /**
- * Takes the first line of git's error output.
- * @param stderr - The error output.
- * @returns The line, empty when there is none.
- */
-const firstLine = (stderr: string): string => stderr.trim().split('\n')[0] ?? ''
-
-/**
- * Words a config that could not be read, never as absent.
- * @param error - Why the read failed.
- * @param check - The command or path that verifies it.
- * @returns The unreadable config.
- */
-const describeUnreadable = (error: string, check: string): UnreadableConfig =>
-  ({ kind: 'unreadable', fact: `Verify config unreadable — \`${error}\`; check \`${check}\`` })
-
-/**
  * Reads a config by the blob id an approval names, whatever tree holds it now; only git's `missing` answer proves it absent.
  * @param port - Engine calls.
  * @param blob - The config blob id.
@@ -180,56 +76,6 @@ export async function readConfigBlob(port: EnginePort, blob: string): Promise<Co
   }
   try { return { kind: 'valid', config: parseConfig(read.stdout), blob } } catch (error) { return { kind: 'invalid', fact: formatError(error) } }
 }
-
-/**
- * Lists the commands a config runs, each once: a runner with its script arguments, so `npm test` is told from `npm install`.
- * @param config - A validated config.
- * @returns The commands.
- */
-const listConfigCommands = (config: VerifyConfig): string[][] => dedupeCommands([...config.always, ...config.rules.map(rule => rule.run)])
-
-/**
- * Keeps the first of each identical command.
- * @param commands - The commands.
- * @returns The commands, each once.
- */
-const dedupeCommands = (commands: string[][]): string[][] => [...new Map(commands.map(command => [JSON.stringify(command), command])).values()]
-
-/**
- * Parses the working tree's config afresh on every call, so an edit shows at the next refresh; only an exists check that answers no
- * proves it missing.
- * @param port - Engine calls.
- * @param repositoryRoot - The repository root as read: absent outside a repository reads as missing, unreadable as unreadable.
- * @returns The config with the blob id its text hashes to, missing, invalid with the error naming the field, or unreadable with the
- * failed check or read.
- */
-export async function readRepositoryConfig(port: EnginePort, repositoryRoot: Read<string>): Promise<ConfigResult> {
-  if (repositoryRoot.kind === 'absent') return { kind: 'missing', fact: facts.verifyConfigMissing }
-  if (repositoryRoot.kind === 'unreadable') return describeUnreadable(`${repositoryRoot.failure.what} is unreadable: ${repositoryRoot.failure.error}`, repositoryRoot.failure.check)
-  const root = repositoryRoot.value
-  // read site: verify-config.readRepositoryConfig
-  const path = `${root}/${configPath}`
-  const exists = await settle(port.files.exists(path))
-  if (!exists.isOk) return describeUnreadable(exists.error, path)
-  if (!exists.value) return { kind: 'missing', fact: facts.verifyConfigMissing }
-  const text = await settle(port.files.read(path))
-  if (!text.isOk) return describeUnreadable(text.error, path)
-  const config = ((): Result<VerifyConfig> => { try { return succeed(parseConfig(text.value)) } catch (error) { return fail(formatError(error)) } })()
-  if (!config.isOk) return { kind: 'invalid', fact: config.error }
-  const blob = await settle(hashObject(port.processes, text.value))
-  if (!blob.isOk) return describeUnreadable(blob.error, `git hash-object ${path}`)
-  if (blob.value.exitCode !== 0 || !blob.value.stdout.trim()) return describeUnreadable(firstLine(blob.value.stderr) || 'git hash-object gave no id', `git hash-object ${path}`)
-  return { kind: 'valid', config: config.value, blob: blob.value.stdout.trim() }
-}
-
-/**
- * Reads the working tree's config at a hook's start, where a failed read must not stop the hook.
- * @param port - Engine calls.
- * @param root - The repository root a caller already read, so one judgement never reads it twice; read here when omitted.
- * @returns The config as read, or null when the read itself failed.
- */
-export const readWorkingTreeConfig = (port: EnginePort, root?: Read<string>): Promise<ConfigResult | null> =>
-  bestEffort(port, 'config read', async () => readRepositoryConfig(port, root ?? await readRepositoryRoot(port)), null)
 
 /**
  * Uses git's case-sensitive glob semantics, preserving NUL-delimited filenames.
@@ -331,26 +177,3 @@ export async function isVerifyApproved(port: EnginePort, blob: string): Promise<
  * @returns The file path.
  */
 const approvalPath = (common: string, blob: string): string => recordsPath(common, 'ok', `${blob}.json`)
-
-/**
- * Lists the commands the user's approved Verify configs run, which a delegated unit may only start through the queue.
- * @param port - Engine calls.
- * @returns The commands, and why the working tree's commands are unknown when its config was needed and it, or its root, could not be
- * read, or why every command is unknown when the common directory holding the approvals could not be read; the working tree's config
- * adds its own commands when an approval cannot be read back to a valid config.
- */
-export async function readApprovedCommands(port: EnginePort): Promise<ApprovedCommands> {
-  const read = await readCommonDir(port)
-  // read site: verify-config.readApprovedCommands.common
-  if (read.kind === 'unreadable') return { commands: [], unknown: describeReadFailure(read.failure) }
-  const names = read.kind === 'found' ? await port.files.list(recordsPath(read.value, 'ok')).then(entries => entries.map(entry => entry.name), () => null) : null
-  const blobs = (names ?? []).filter(name => /^[0-9a-f]+\.json$/.test(name)).map(name => name.slice(0, -'.json'.length))
-  const approved = (await Promise.all(blobs.map(async blob => await isVerifyApproved(port, blob) ? readConfigBlob(port, blob) : null))).filter(loaded => loaded !== null)
-  const configs = approved.flatMap(loaded => loaded.kind === 'valid' ? [loaded.config] : [])
-  // why: a unit can edit its own tree's config, so that copy only ever adds commands, and only when the approved ones cannot all be read.
-  const isTreeNeeded = names === null || !configs.length || configs.length !== approved.length
-  const tree = isTreeNeeded ? await readWorkingTreeConfig(port) : null
-  // read site: verify-config.readApprovedCommands
-  const unknown = !isTreeNeeded ? null : !tree ? 'the working tree\'s Verify config could not be read' : tree.kind === 'unreadable' ? tree.fact : null
-  return { commands: dedupeCommands([...configs, ...tree?.kind === 'valid' ? [tree.config] : []].flatMap(listConfigCommands)), unknown }
-}

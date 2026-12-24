@@ -5,9 +5,12 @@ FROM ${NODE_IMAGE}
 # python3 provides the stdlib the herdr Claude Code hook needs (the base image
 # ships only python3-minimal, which lacks json/socket). libatomic1 lets a Node feature
 # version newer than the base image's run: Node 26 links against libatomic.so.1.
+# openssh-server provides the per-session `sshd -i` of the SSH attach; no daemon listens, and
+# the host keys the package generates are removed: the ssh-access unit keeps one in the shared volume.
 # hadolint ignore=DL3008
 RUN apt-get -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates coreutils curl jq libatomic1 python3 \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates coreutils curl jq libatomic1 openssh-server python3 \
+    && rm -f /etc/ssh/ssh_host_* \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PNPM_HOME=/root/.local/share/pnpm \
@@ -64,5 +67,12 @@ RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
 
 # Pre-create the workspace folder in the image so a freshly created project volume already has
 # it before any lifecycle command runs; image-bootstrap.sh seeded the schema marker beside it.
+# keeper.d holds the keeper's pass hooks, empty in the kit.
 ARG PROJECT_NAME="project-name"
-RUN mkdir -p "/workspace/${PROJECT_NAME}" /workspace/.metadata
+RUN mkdir -p "/workspace/${PROJECT_NAME}" /workspace/.metadata /opt/devcontainer/keeper.d
+
+# The devkit keeper is the container's main process, under the init that `init: true` runs as
+# PID 1: it starts herdr's server once setup completed and keeps it up. ENTRYPOINT [] drops the
+# base image's entrypoint, and devcontainer.json's overrideCommand false lets this CMD run.
+ENTRYPOINT []
+CMD ["/opt/devcontainer/bin/devkit-keeper"]

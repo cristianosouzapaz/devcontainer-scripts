@@ -1,5 +1,7 @@
 import type { IssueGithub } from './issue-github'
-import { createWorld, root } from './world'
+import { underTest } from './under-test'
+import { root } from './world'
+import type { createWorld } from './world'
 
 /** The labels of an issue that carries every required field: ready for an agent, a fix, high priority. */
 export const complete = ['ready-for-agent', 'type::fix', 'priority::high']
@@ -12,7 +14,7 @@ export const complete = ['ready-for-agent', 'type::fix', 'priority::high']
  */
 export function createTrackerWorld(on: Parameters<typeof createWorld>[0], github: IssueGithub, issues?: object): void {
   const text = issues && JSON.stringify({ issues })
-  const world = createWorld(on, { branch: 'feat' }, { gh: github.gh, ...(text ? { approvedConfig: text } : {}) })
+  const world = underTest.createWorld(on, { branch: 'feat' }, { gh: github.gh, ...(text ? { approvedConfig: text } : {}) })
   if (text) world.files.set(`${root}/.claude/working-agreement.json`, text)
 }
 

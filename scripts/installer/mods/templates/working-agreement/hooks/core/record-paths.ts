@@ -1,58 +1,37 @@
 import { settle } from '../lib/result'
 import { canonicalIdentity } from '../domain/records'
 import type { Identity } from '../domain/records'
-import { discoverRepository, runGit, hashObject } from '../lib/git'
+import { hashObject } from '../lib/git'
 import type { EnginePort } from './engine-port'
+import { resolveCommonDir, resolveRecordsCommonDir, walkSeparator } from './record-paths-pure'
+import type { CommonDirMemo, RecordsCommonDir } from './record-paths-pure'
 import { moduleState } from '../lib/module-state'
 import type { Read, ReadFailure } from '../lib/read'
 import { describeReadFailure } from '../domain/read-direction'
-import type { mailBoxes } from '../domain/mail'
 
-/** A common-directory read, keeping the discovery walk's stop when it proved no repository. */
-type CommonDirRead = Exclude<Read<string>, { kind: 'absent' }> | Undiscovered
-
-/** A common directory read, or the failure that leaves the records under it unknown. */
-export type RecordsCommonDir = Exclude<Read<string>, { kind: 'absent' }>
-
-/** No repository around the session's directory, with where the discovery walk stopped. */
-interface Undiscovered { kind: 'absent'; stop: string }
+/**
+ * Whether a session is inert in an observation: its directory proven in no repository while its engine state holds no unit; governed
+ * otherwise; unknown when the directory or the state could not be read.
+ */
+export type InertRead = { kind: 'inert'; directory: string } | { kind: 'governed' } | { kind: 'unknown' }
 
 /** Holds where a unit's records live: the common directory and the hash its files are named by. */
 interface IdentityHash { common: string; hash: string }
 
-/** A record bucket: a swept one, or one whose temporary files, if any, live in subdirectories the sweep does not reach. */
-export type RecordBucket = typeof recordBuckets[number] | 'sign' | 'log' | 'end' | 'verify' | 'mail'
+/**
+ * A record bucket of the core's: one the sweep covers, or one whose temporary files, if any, live in subdirectories it does not reach.
+ */
+export type RecordBucket = typeof recordBuckets[number] | 'log' | 'end'
 
 /**
- * Every bucket atomicReplace writes to: pruneFiles sweeps each one's leftover temporary files. `owed` keeps a step's done the mod
- * could not send, one `<step id>.json` each holding the step id, the reply's id, the recipient, the issue, the mod's outcome line, and
- * the count and last error of its failed resends, and whether a prompt named it as stuck, until a resend lands. `merge-gates` keeps
- * one `<parent>.json` per parent whose merge gate is pending or whose outcome waits for the next merge_child, and the `.settled` claim
- * of each gate whose outcome was settled; pruning never removes either.
+ * Every bucket of the core's that atomicReplace writes to: pruneFiles sweeps each one's leftover temporary files. `gates` keeps the
+ * core's `<runId>.json` per gate run, which the core's tick prunes a day after its settle. `turn-end`, the Stop records the core no
+ * longer writes, is left on disk untouched.
  */
-export const recordBuckets = ['s', 'u', 'd', 'ok', 'runs', 'delegation', 'delegated', 'spawn', 'host', 'notices', 'retired', 'v', 'forwards', 'comments', 'deadletters', 'dd', 'stalls', 'locks', 'owed', 'rung', 'merge-gates', 'turn-end', 'progress'] as const
-
-/** The check that verifies a common-directory read. */
-export const commonDirCheck = '`git rev-parse --git-common-dir`'
-
-/** What joins git's error to the discovery walk's answer in a failed common-directory read. */
-const walkSeparator = '; the discovery walk answered: '
+export const recordBuckets = ['s', 'u', 'd', 'ok', 'runs', 'host', 'v', 'locks', 'gates', 'progress', 'reported'] as const
 
 // why: caches live with the port's readCwd, one per observation (an engine event, or one tick of the session.start port's loop); a failed common-directory read is never cached.
-const memos = moduleState(() => ({ commonDirs: new WeakMap<EnginePort['readCwd'], Map<string, CommonDirRead>>(), identityHashes: new WeakMap<EnginePort['readCwd'], Map<string, string>>() }))
-
-// why: Beside the other records under the common directory, so the coordinator's /flow report reads every unit's notices.
-export const noticeBucket = 'notices'
-
-/**
- * Names a failed common-directory read, which leaves every record under it unread.
- * @param gitError - git's first stderr line, or its exit.
- * @param walkReason - What the discovery walk answered instead of proving no repository.
- * @returns The failure, with the check that verifies it.
- */
-export function commonDirFailure(gitError: string, walkReason: string): ReadFailure {
-  return { what: 'the git common directory', error: `${gitError}${walkSeparator}${walkReason}`, check: commonDirCheck }
-}
+const memos = moduleState(() => ({ commonDirs: new WeakMap() as CommonDirMemo, identityHashes: new WeakMap<EnginePort['readCwd'], Map<string, string>>() }))
 
 /**
  * Words the Repository row of a failed common-directory read: git's own first line, which the row's act checks.
@@ -64,49 +43,31 @@ export function describeRepositoryRow(failure: ReadFailure): string {
 }
 
 /**
- * Starts a new observation on a long-lived port, so the reads it memoizes are read again: a tick sees the repository as it is now.
- * @param port - The engine calls.
- * @returns The same calls, with a memo of their own.
- */
-export function startObservation(port: EnginePort): EnginePort {
-  return { ...port, readCwd: () => port.readCwd() }
-}
-
-/**
- * Resolves the shared git metadata directory through git, including linked worktrees, keeping the discovery walk's stop.
- * @param port - The engine calls.
- * @returns The directory; absent with the walk's stop when it proved no repository; unreadable otherwise.
- */
-async function resolveCommonDir(port: EnginePort): Promise<CommonDirRead> {
-  const key = JSON.stringify([await port.readSessionId(), await port.readCwd()])
-  const memo = memos.commonDirs.get(port.readCwd) ?? new Map<string, CommonDirRead>()
-  memos.commonDirs.set(port.readCwd, memo)
-  const cached = memo.get(key)
-  if (cached !== undefined) return cached
-  const settled = await settle(runGit(port.processes, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
-  // why: a git that never answered proves nothing about the directory, so the walk is not asked to classify it.
-  if (!settled.isOk) return { kind: 'unreadable', failure: commonDirFailure(`git could not run: ${settled.error}`, 'not run, since git gave no answer') }
-  const run = settled.value
-  if (run.exitCode === 0 && run.stdout.trim()) {
-    const found: CommonDirRead = { kind: 'found', value: run.stdout.trim() }
-    memo.set(key, found)
-    return found
-  }
-  const discovery = await discoverRepository(port.processes, await port.readPluginRoot(), run)
-  if (discovery.kind === 'failed') return { kind: 'unreadable', failure: commonDirFailure(discovery.gitError, discovery.reason) }
-  const absent: CommonDirRead = { kind: 'absent', stop: discovery.stop }
-  memo.set(key, absent)
-  return absent
-}
-
-/**
  * Reads the shared git metadata directory, including linked worktrees.
  * @param port - The engine calls.
  * @returns The absolute common directory; absent when the discovery walk proved no repository around the session's directory; unreadable otherwise.
  */
 export async function readCommonDir(port: EnginePort): Promise<Read<string>> {
-  const read = await resolveCommonDir(port)
+  const read = await resolveCommonDir(port, memos.commonDirs)
   return read.kind === 'absent' ? { kind: 'absent' } : read
+}
+
+/**
+ * Judges whether the session is inert: the discovery walk proved its directory in no repository, and its engine state holds no unit,
+ * so it has no records anywhere it could owe. A session holding one stays governed outside its repository, where its records are
+ * unknown; a coordinator runs in its repository's main checkout. A directory or state that cannot be read leaves it unknown, never inert.
+ * @param port - The engine calls of this observation.
+ * @returns Inert naming the session's directory, governed, or unknown.
+ */
+export async function judgeInert(port: EnginePort): Promise<InertRead> {
+  const read = await settle(resolveCommonDir(port, memos.commonDirs))
+  if (!read.isOk || read.value.kind === 'unreadable') return { kind: 'unknown' }
+  if (read.value.kind === 'found') return { kind: 'governed' }
+  const held = await settle(port.readSessionState())
+  if (!held.isOk) return { kind: 'unknown' }
+  const state = held.value.value
+  if (state && (state.unit || state.units.length)) return { kind: 'governed' }
+  return { kind: 'inert', directory: await port.readCwd() }
 }
 
 /**
@@ -115,25 +76,8 @@ export async function readCommonDir(port: EnginePort): Promise<Read<string>> {
  * @param port - The engine calls.
  * @returns The common directory, or unreadable naming git's failure or the directory no repository owns.
  */
-export async function readRecordsCommonDir(port: EnginePort): Promise<RecordsCommonDir> {
-  const read = await resolveCommonDir(port)
-  if (read.kind !== 'absent') return read
-  return { kind: 'unreadable', failure: { what: 'the git common directory',
-    error: `the session's directory ${await port.readCwd()} is in no repository (discovery: absent ${read.stop})`, check: commonDirCheck } }
-}
-
-/** An unfenced record replace that left the record as it was: its temporary file was never written, or every rename exited non-zero. */
-export class UnwrittenError extends Error {}
-
-/** A write whose lock was lost before its holder renamed or linked it, which therefore never ran under a lock it no longer held: an unwritten record. */
-export class LostFenceError extends UnwrittenError {
-  /**
-   * Names the record left unwritten.
-   * @param path - The record.
-   */
-  constructor(path: string) {
-    super(`the lock over ${path} was lost before its rename, so it was not written`)
-  }
+export function readRecordsCommonDir(port: EnginePort): Promise<RecordsCommonDir> {
+  return resolveRecordsCommonDir(port, memos.commonDirs)
 }
 
 /**
@@ -234,27 +178,19 @@ export function recordsPath(common: string, bucket?: RecordBucket, name?: string
 }
 
 /**
- * Names a mailbox, or one of its directories.
- * @param common - The git common directory.
- * @param address - The participant.
- * @param box - The directory, or none for the mailbox itself.
- * @returns The path.
- */
-export const mailPath = (common: string, address: string, box?: typeof mailBoxes[number]): string =>
-  `${recordsPath(common, 'mail')}/${address}${box ? `/${box}` : ''}`
-
-/**
- * Names the record of the stall last reported for a unit.
- * @param common - The git common directory.
- * @param issue - The unit's issue.
- * @returns The file path.
- */
-export const stallPath = (common: string, issue: number): string => recordsPath(common, 'stalls', `${issue}.json`)
-
-/**
- * Names a unit branch's notice record.
+ * Names the core's list of the handoff notices op 4 settled on a unit branch, which a later carry-over reads as reported.
  * @param common - The git common directory.
  * @param branch - The unit branch.
  * @returns The file path.
  */
-export const noticePath = (common: string, branch: string): string => recordsPath(common, noticeBucket, `${encodeURIComponent(branch)}.json`)
+export const reportedPath = (common: string, branch: string): string => recordsPath(common, 'reported', `${encodeURIComponent(branch)}.json`)
+
+/**
+ * Names a host lock's permanent lock file in the mod's records directory, which is created once and never moved or removed.
+ * @param common - The git common directory.
+ * @param name - The lock's name.
+ * @returns The lock file's path.
+ */
+export function hostLockPath(common: string, name: string): string {
+  return recordsPath(common, 'locks', name)
+}

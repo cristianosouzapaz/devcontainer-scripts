@@ -10,12 +10,14 @@ import { readUnit, replaceUnitEntry } from './branch-units'
 import { readDeclaration } from './record-declarations'
 import { updateSession } from './session-records'
 import { readCommonDir, recordsPath } from './record-paths'
-import { SpawnError, closeCommandLog, runCommand, startFactOf } from './run-command'
+import { SpawnError, closeCommandLog, discardCommandFiles, runCommand, startFactOf } from './run-command'
 import { updateRunCommand } from './run-view'
 import { formatExit } from '../domain/process-exit'
 import { withRecordLock } from './session-memory'
 import { createEmptyUnit, parseSession, sameIdentity } from '../domain/records'
 import { moduleState } from '../lib/module-state'
+import { runStoppable, stopCalls } from './tool-run-pure'
+import type { StoppableCalls } from './tool-run-pure'
 
 interface RunLog { runId: string; log: string }
 interface RunRefusal { error: string }
@@ -30,47 +32,27 @@ export type RecordOutcome = { kind: 'written'; mirrorError?: string } | { kind: 
 
 /** Holds a command tool's normal result. */
 export interface ToolRunResult { result: string }
-/** The stops of the long tool dispatches in flight, by call, since the engine never aborts a hook beneath a guard it dropped; and the run id sequence. */
-const runs = moduleState(() => ({ stoppable: new Map<string, Set<AbortController>>(), sequence: 0 }))
+/** The stops of the core's long tool dispatches in flight, and the run id sequence. */
+const runs = moduleState(() => ({ stoppable: new Map() as StoppableCalls, sequence: 0 }))
 
 /**
- * Names a call for its stop handle: its tool use id, which the guard above reads on the same call, or its tool when the engine gave none.
- * @param event - The call.
- * @returns The key.
- */
-export function callKey(event: { tool: string; tool_use_id?: string }): string {
-  return event.tool_use_id || event.tool
-}
-
-/**
- * Runs a long tool dispatch that the guard above it can stop once the engine dropped its call; the stop is registered before the
- * dispatch awaits anything, so a drop at any point finds it.
+ * Runs a long tool dispatch of the core's that the guard above it can stop once the engine dropped its call.
  * @param call - The call's key, from callKey.
  * @param signal - The dispatch's cancellation signal.
  * @param work - The dispatch, given a signal that also aborts when the guard stops it.
  * @returns What the dispatch returns.
  */
-export async function withStoppableDispatch<T>(call: string, signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const control = new AbortController()
-  const controls = runs.stoppable.get(call) ?? new Set<AbortController>()
-  controls.add(control)
-  runs.stoppable.set(call, controls)
-  try { return await work(AbortSignal.any([signal, control.signal])) }
-  finally {
-    controls.delete(control)
-    if (!controls.size && runs.stoppable.get(call) === controls) runs.stoppable.delete(call)
-  }
+export function withStoppableDispatch<T>(call: string, signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  return runStoppable(runs.stoppable, call, signal, work)
 }
 
 /**
- * Stops the dispatches registered under a call's key.
+ * Stops the core's dispatches registered under a call's key.
  * @param call - The call's key, from callKey.
  * @returns How many dispatches it stopped.
  */
 export function abortCall(call: string): number {
-  const controls = [...runs.stoppable.get(call) ?? []]
-  for (const control of controls) control.abort()
-  return controls.length
+  return stopCalls(runs.stoppable, call)
 }
 
 /**
@@ -116,6 +98,8 @@ export async function executeCommand(port: EnginePort, sid: string, index: numbe
   if (run.start === 'unspawned') return { run, status, duration, tail: '' }
   // why: a command whose wrapper never said it started wrote no log to close, and its status is no outcome of the command.
   if (run.start === 'unstarted') {
+    // why: the wrapper may have run past its token unseen, so its working files are cleaned as a started run's are.
+    await discardCommandFiles(port, request.log)
     if (run.kind === 'cancelled') return { run, status, duration, tail: '' }
     // why: only a stream that ended with no token proves nothing started; a deadline before the token may have passed after the wrapper started the command.
     throw new Error(run.kind === 'ended' ? `the command did not start (${status})` : `the command's start was not seen before the deadline (${status})`)

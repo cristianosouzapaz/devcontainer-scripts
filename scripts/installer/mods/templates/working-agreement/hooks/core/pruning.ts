@@ -1,7 +1,4 @@
-import { isAbsent, removeFile } from '../lib/files'
-import { isRecord } from '../lib/guards'
-import { readJsonFile } from '../lib/json'
-import { matchRead } from '../lib/read'
+import { removeFile } from '../lib/files'
 import { readLocalBranches } from '../lib/git'
 import type { GitState } from '../lib/git'
 import { readIssue } from '../lib/github'
@@ -16,21 +13,19 @@ import { bestEffort, logFailure } from './best-effort'
 import type { EnginePort } from './engine-port'
 import { createReadPort } from './read-port'
 import { sweepBucket } from './record-store'
-import { deleteDeclaration, readDeclarations } from './record-declarations'
+import { deleteDeclaration, readSoundDeclarations } from './record-declarations'
 import { readMirrors, readSession, updateSession } from './session-records'
 import { deleteObservedEnds } from './observed-ends'
 import { readCommonDir, recordBuckets, recordsPath } from './record-paths'
 import { sameIdentity } from '../domain/records'
 import { pruneSessionHosts } from './session-host'
-import { sweepMailStaging } from './mailbox'
 import { sessionMemory } from './session-memory'
-import { readGit } from './repository'
+import { readGit } from './repository-pure'
 import { readGithubStatus } from './github-sync'
 import { examineCandidates, readCandidates, readConclusion } from './unit-github'
 import { knownEnd, readChildEnd } from './child-end'
 import { readUnitSlice } from './unit-slice'
-import { temporaryExpiryMs, tickMs } from './timing'
-import { pruneGateClaims } from './gate-record'
+import { temporaryExpiryMs } from './timing'
 
 /** The records one sweep judges: every chat's unit entries and every declaration on disk. */
 interface Sweep { git: GitState; entries: UnitEntry[]; declarations: UnitRecord[] }
@@ -51,13 +46,12 @@ const pruningRules: PruningRule[] = [judgeConcluded, judgeRetired]
  * @returns Once the removed records and orphan files are pruned.
  */
 export async function pruneRecords(engine: EnginePort): Promise<void> {
-  // why: a claim outlives its gate only when its record was removed by hand, which needs no GitHub fact, so it is swept before any return below.
-  await pruneGateClaims(engine)
   const port = createReadPort(engine)
   const gitRead = await readGit(port)
   // read site: pruning.pruneRecords.root
   if (gitRead.kind === 'unreadable') return logFailure(port, 'record pruning', fail(describeReadFailure(gitRead.failure)))
-  if (gitRead.kind === 'absent' || await readGithubStatus(port, true) !== 'connected') return
+  if (gitRead.kind === 'absent') return
+  if (await readGithubStatus(port, true) !== 'connected') return
   const git = gitRead.value
   // read site: pruning.pruneRecords
   // why: a mirror skipped would make the declarations only it holds look unheld, so an unreadable one prunes nothing.
@@ -65,9 +59,11 @@ export async function pruneRecords(engine: EnginePort): Promise<void> {
   if (read.kind !== 'found') return
   const mirrors = read.value
   // why: a failed listing must not read as no declarations.
-  const declarations = await readDeclarations(port).catch(() => null)
-  if (!declarations) return
-  const entries = mirrors.flatMap(mirror => mirror.session.units)
+  const sound = await readSoundDeclarations(port).catch(() => null)
+  if (!sound) return
+  const { records: declarations, damaged } = sound
+  // why: a unit on a branch whose declaration is damaged cannot be judged, so no rule sees it and its records stay; every other unit is swept as before.
+  const entries = mirrors.flatMap(mirror => mirror.session.units).filter(entry => !damaged.has(entry.identity.branch))
   const removals = await Promise.all(pruningRules.map(rule => rule(port, { git, entries, declarations })))
   if (removals.some(removal => removal === null)) return
   const isRemoved = (entry: UnitEntry): boolean => removals.some(removal => removal?.isEntryRemoved(entry))
@@ -159,8 +155,9 @@ function listIdentities(records: Pick<UnitEntry, 'identity'>[]): Identity[] {
 }
 
 /**
- * Removes expired temporary files, mailbox staging included, orphaned run artifacts, transition logs and observed slice ends while preserving live
- * owners and displayed runs; a unit's log and observed ends live as long as its declaration.
+ * Removes expired temporary files of the core's buckets, orphaned run artifacts, transition logs, observed slice ends and branch lists
+ * of settled handoff notices while preserving live owners and displayed runs; a unit's log and observed ends live as long as its
+ * declaration, and a branch's list as long as a declaration on that branch.
  * @param port - The engine calls.
  * @returns Once swept; outside a repository or with an unreadable common directory, nothing is removed.
  */
@@ -212,60 +209,14 @@ async function pruneFiles(port: EnginePort): Promise<void> {
       await bestEffort(port, 'orphan observed end delete', () => deleteObservedEnds(port, recordsPath(common, 'end', name)), undefined)
     }
   })
-  await sweepMailStaging(port, common, expiry)
+  // why: the list of settled handoff notices is a branch's, so it lives as long as a declaration on its branch; a failed listing prunes none.
+  const onBranches = await settle(readSoundDeclarations(port))
+  if (onBranches.isOk) {
+    const { records, damaged } = onBranches.value
+    const held = new Set([...records.map(record => record.identity.branch), ...damaged].map(branch => `${encodeURIComponent(branch)}.json`))
+    await sweepBucket(port, common, 'reported', async name => {
+      if (name.endsWith('.json') && !held.has(name)) logFailure(port, 'orphan reported-notices delete', hasExitedZero(await removeFile(port.processes, recordsPath(common, 'reported', name))))
+    })
+  }
   await pruneSessionHosts(port, common)
-  await pruneRung(port, common)
-  await pruneScopedStalls(port, common)
-}
-
-/**
- * Removes the stall watchdog's records that belong to one coordinator once that coordinator's scope record is gone: its pause record, and
- * each unit's idle period and owed inform it keeps; a record whose coordinator cannot be read, or whose scope record's absence cannot be
- * proven, is kept.
- * @param port - The engine calls.
- * @param common - The git common directory.
- * @returns Once swept.
- */
-async function pruneScopedStalls(port: EnginePort, common: string): Promise<void> {
-  // why: the bucket exists only once a stall was reported or a watchdog paused.
-  const listed = await settle(port.files.list(recordsPath(common, 'stalls')))
-  if (!listed.isOk) return
-  for (const { name } of listed.value) {
-    const paused = /^paused-(.+)\.json$/.exec(name)?.[1]
-    // read site: pruning.pruneScopedStalls
-    // why: a record whose coordinator cannot be read names no scope to judge, so it is kept.
-    const kept = /^\d+\.(?:idle|inform)\.json$/.test(name) ? matchRead(await readJsonFile(port.files, recordsPath(common, 'stalls', name)),
-      { found: value => value, absent: () => undefined, unreadable: () => undefined }) : undefined
-    const coordinator = paused ?? (isRecord(kept) && typeof kept.coordinator === 'string' && kept.coordinator ? kept.coordinator : undefined)
-    if (coordinator && await isAbsent(port.files, recordsPath(common, 'delegation', `${coordinator}.json`))) {
-      logFailure(port, 'stall record delete', hasExitedZero(await removeFile(port.processes, recordsPath(common, 'stalls', name))))
-    }
-  }
-}
-
-/**
- * Removes the coordinator monitor's markers it no longer needs: a mail marker once that mail is in no new/ and the marker is older than a
- * tick, and a heartbeat once its session's scope record is gone.
- * @param port - The engine calls.
- * @param common - The git common directory.
- * @returns Once swept.
- */
-async function pruneRung(port: EnginePort, common: string): Promise<void> {
-  // why: the bucket exists only once a coordinator's monitor rang or beat.
-  const markers = await settle(port.files.list(recordsPath(common, 'rung')))
-  if (!markers.isOk || !markers.value.length) return
-  // why: a mailbox that cannot be listed keeps its markers, since its mail may still be unread.
-  const boxes = await settle(port.files.list(recordsPath(common, 'mail')))
-  if (!boxes.isOk) return
-  const unread = (await Promise.all(boxes.value.map(({ name }) => port.files.list(`${recordsPath(common, 'mail')}/${name}/new`).then(entries => entries.map(entry => entry.name),
-    async () => await isAbsent(port.files, `${recordsPath(common, 'mail')}/${name}/new`) ? [] : null))))
-  if (unread.includes(null)) return
-  const waiting = new Set(unread.flat())
-  const now = await port.now()
-  for (const { name, mtimeMs } of markers.value) {
-    const session = /^heartbeat-(.+)$/.exec(name)?.[1]
-    const isDone = session ? await isAbsent(port.files, recordsPath(common, 'delegation', `${session}.json`))
-      : /^.+\.\d+$/.test(name) && !waiting.has(`${name}.json`) && now - mtimeMs > tickMs
-    if (isDone) logFailure(port, 'rung marker delete', hasExitedZero(await removeFile(port.processes, recordsPath(common, 'rung', name))))
-  }
 }

@@ -1,0 +1,97 @@
+#!/bin/sh
+# devkit-switch volume helper: runs inside a helper container with the project volume mounted at
+# /workspace, under busybox sh. The controller (DevkitSwitch.psm1) is its only caller and the only
+# writer of the live-copy marker and the project id.
+#
+#   read                        prints "P <project id>" and "M <marker line>" for what exists, "D" when
+#                               the volume holds anything, and "C" when herdr's saved session holds a
+#                               codex agent session
+#   project-id <id>             writes the project id once; exits 3, printing the stored id, when it differs
+#   marker <expect controller> <expect state|none> <project id> <controller id> <epoch> <transfer id|-> <state>
+#                               compare-and-write under flock: exits 3, printing the stored marker,
+#                               when the stored controller id, state or project id is not the expected one
+#   prepare <the marker arguments, state receiving>
+#                               a transfer target's first step: the project id as project-id does, the
+#                               marker as marker does, then everything but .devkit/ removed
+#
+# The marker is one canonical JSON line, written only here, so sed reads its fields.
+# _DEVKIT_MARKER_SEAM is a test seam, not a setting: a directory whose FIFOs `before`, `locked` and
+# `release` let a test order two writers around the lock.
+
+set -eu
+
+DEVKIT=/workspace/.devkit
+MARKER="$DEVKIT/live.json"
+PROJECT_ID="$DEVKIT/project-id"
+
+field() {
+	sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p" "$MARKER"
+}
+
+seam() {
+	[ -n "${_DEVKIT_MARKER_SEAM:-}" ] && [ -p "$_DEVKIT_MARKER_SEAM/$1" ] || return 0
+	if [ "$1" = release ]; then read -r _ < "$_DEVKIT_MARKER_SEAM/$1"; else echo "$1" > "$_DEVKIT_MARKER_SEAM/$1"; fi
+}
+
+# project_id <id>: writes the project id once; exits 3, printing the stored id, when it differs
+project_id() {
+	mkdir -p "$DEVKIT"
+	printf '%s\n' "$1" > "$PROJECT_ID.$$"
+	# why: link(2) fails when the target exists, so the id is created once, whole
+	ln "$PROJECT_ID.$$" "$PROJECT_ID" 2>/dev/null || :
+	rm -f "$PROJECT_ID.$$"
+	[ "$(cat "$PROJECT_ID")" = "$1" ] || { printf 'P %s\n' "$(cat "$PROJECT_ID")"; exit 3; }
+}
+
+# marker <the marker operation's arguments>: the compare-and-write
+marker() {
+	mkdir -p "$DEVKIT"
+	exec 9> "$DEVKIT/marker.lock"
+	seam before
+	flock 9
+	seam locked
+	seam release
+	if [ -f "$MARKER" ]; then
+		if [ "$(field controllerId)" != "$1" ] || [ "$(field state)" != "$2" ] || [ "$(field projectId)" != "$3" ]; then
+			printf 'M %s\n' "$(cat "$MARKER")"
+			exit 3
+		fi
+	elif [ "$2" != none ]; then
+		exit 3
+	fi
+	transfer=null
+	[ "$6" = - ] || transfer="\"$6\""
+	printf '{"projectId":"%s","controllerId":"%s","epoch":%s,"transferId":%s,"state":"%s"}\n' \
+		"$3" "$4" "$5" "$transfer" "$7" > "$MARKER.tmp"
+	mv "$MARKER.tmp" "$MARKER"
+	exec 9>&-
+}
+
+op="$1"
+shift
+case "$op" in
+read)
+	[ ! -f "$PROJECT_ID" ] || printf 'P %s\n' "$(cat "$PROJECT_ID")"
+	# why: a .devkit that is not a directory or a marker that is not a file reads unreadable, as the host reads it
+	if { [ -e "$DEVKIT" ] && [ ! -d "$DEVKIT" ]; } || { [ -e "$MARKER" ] && [ ! -f "$MARKER" ]; }; then
+		echo 'M '
+	elif [ -f "$MARKER" ]; then
+		printf 'M %s\n' "$(cat "$MARKER")"
+	fi
+	# why: an assignment, so a failed listing fails the read under set -e
+	entries=$(ls -A /workspace)
+	[ -z "$entries" ] || echo D
+	! grep -qs '"agent" *: *"codex"' /workspace/.config/herdr/session.json || echo C
+	;;
+project-id) project_id "$1" ;;
+marker) marker "$@" ;;
+prepare)
+	project_id "$3"
+	marker "$@"
+	find /workspace -mindepth 1 -maxdepth 1 ! -name .devkit -exec rm -rf {} +
+	;;
+*)
+	echo "volume-helper: unknown operation $op" >&2
+	exit 2
+	;;
+esac

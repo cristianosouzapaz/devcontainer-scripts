@@ -2,8 +2,6 @@ import type { Session } from './records'
 import { checkoutOf, describeUnknownEnd, isCodeJudgedByFix, isOnBase, isUnitOnBase } from './step-states'
 import type { ChildUnit, DeliveryFact, Position, StepState } from './step-states'
 import { facts } from './facts'
-import { describeReadFailure } from './read-direction'
-import type { Judgement, ReadFailure } from '../lib/read'
 
 /** What completes each user step whose skill has started, as the instruction words it after the skill. */
 const stepCompletions: Record<string, string> = {
@@ -13,14 +11,17 @@ const stepCompletions: Record<string, string> = {
   tickets: 'Tickets is done once a ticket it creates under the declared issue carries ready-for-agent',
 }
 
-/** The judgement a unit with no delegation read gets: not delegated. */
-export const notDelegated: Judgement = { kind: 'no' }
+/** The start of ponytail that Diagnose and Code lead with, conditional so each reader judges it against its own context. */
+const ponytailStart = 'if the ponytail skill is not active in your context, start it first (the Skill tool, or ask the user to type /ponytail), then '
 
-/** What an unreadable delegation is called, which opens the stop and the note alike. */
-const unknownDelegationLead = 'whether this unit is delegated is unknown'
-
-/** Holds the instruction that sends the agent to a branch before its first write on the default branch. */
-export const branchFirstInstruction = 'create a branch for the issue (git switch -c <name>)'
+/**
+ * Words the rule that sends the agent to a branch before its first write on the default branch: a worktree cut from the branch the work
+ * lands in, never a branch cut from HEAD.
+ * @param defaultBranch - The default branch.
+ * @returns The rule wording.
+ */
+export const describeLandingRule = (defaultBranch: string): string =>
+  `work on a new branch in its own worktree, cut from <landing>: the nearest native ancestor's unit branch, else ${defaultBranch}; then continue in a new session started in that worktree and declare the flow there`
 
 /**
  * Tells whether a child unit is integrated into its parent branch, a stranded one included, whose commits the parent holds.
@@ -90,67 +91,32 @@ export function describeMissingIssue(flow: string | null, issues: number[], issu
 }
 
 /**
- * Words what a unit does when whether it is delegated could not be read.
- * @param failure - The read that failed.
- * @returns The action, as an imperative phrase.
- */
-const describeUnknownDelegation = (failure: ReadFailure): string =>
-  `${unknownDelegationLead} — ${describeReadFailure(failure)}: retry; if it keeps failing, stop and tell the user`
-
-/**
- * Words the note a step carries when whether the unit is delegated could not be read but the step's action does not depend on it.
- * @param failure - The read that failed.
- * @returns The note, without the stop.
- */
-export const describeUnknownDelegationNote = (failure: ReadFailure): string =>
-  `${unknownDelegationLead} — ${describeReadFailure(failure)}; the action named here is valid whether or not this unit is delegated, so go on; the guards hold as for a delegated unit`
-
-/**
- * Tells whether a requirement is the unknown-delegation stop, which then stands alone with no note beside it.
- * @param requirement - The step's requirement.
- * @returns Whether it is the stop.
- */
-export const isUnknownDelegationStop = (requirement: string): boolean => requirement.startsWith(unknownDelegationLead)
-
-/**
  * Says what the agent must do to complete a step.
  *
  * @param state - The step and its first failing fact.
  * @param session - The session, which holds the declared issues.
  * @param position - Where the unit stands: its record, the checkout, the verify state.
- * @param isDelegated - Whether a live coordinator delegates the unit, which then commits its own work, or the read that left it unknown.
  * @returns The step's next action, as an imperative phrase.
  */
-export function describeRequirement(state: StepState, session: Session, position: Position, isDelegated: Judgement = notDelegated): string {
+export function describeRequirement(state: StepState, session: Session, position: Position): string {
   const { step } = state
   const { unit: { skills }, pullRequest } = position
   const git = checkoutOf(position)
   const isPushed = !!git?.isUpToDate
   if (state.factCode === 'git-unreadable') return `check \`${(position.git.kind === 'unreadable' ? position.git.failure : position.sliceFailure?.failure)?.check ?? 'git status'}\`; if git keeps failing, stop and tell the user`
-  if ((step.isUnlocking || step.observe === 'commit') && isUnitOnBase(session.unit, git)) return "check out the unit's branch and re-declare"
+  if ((step.isUnlocking || step.observe === 'commit') && git && isUnitOnBase(session.unit, git)) return describeLandingRule(git.base)
   if (step.isHuman && step.skill && skills.includes(step.skill)) return `continue the ${step.skill} skill the user started (no need to run it again); ${stepCompletions[step.id] ?? `${step.label} is done once its skill's work is on GitHub`}`
   if (step.isHuman && step.skill) return `the user's step: stop and ask them to run /${step.skill}`
-  if (step.isInWorktree) return `run the ${step.skill} skill through its Phases 1–4; reproduce the bug with a failing red command through the run tool (Bash runs never count), preferably a failing test or a small harness; do not apply the fix in Diagnose; post a diagnosis comment on the issue stating the cause, the red command, and the regression test (or why there is no correct seam), with no required headings; then stop and ask the user to run /flow approve <comment URL>; if no command reproduces the bug, stop and tell the user they may run /flow skip diagnose <reason>`
+  if (step.isInWorktree) return `${ponytailStart}run the ${step.skill} skill through its Phases 1–4; reproduce the bug with a failing red command through the run tool (Bash runs never count), preferably a failing test or a small harness; do not apply the fix in Diagnose; post a diagnosis comment on the issue stating the cause, the red command, and the regression test (or why there is no correct seam), with no required headings; then stop and ask the user to run /flow approve <comment URL>; if no command reproduces the bug, stop and tell the user they may run /flow skip diagnose <reason>`
   if (step.skill && !step.observe) return `run the ${step.skill} skill`
-  if (step.isUnlocking) return state.factCode === 'verify-not-run' ? 'call the verify tool on this tree (finish any change still in progress first)' : describeCode(position)
+  if (step.isUnlocking) return ponytailStart + (state.factCode === 'verify-not-run' ? 'call the verify tool on this tree (finish any change still in progress first)' : describeCode(position))
   if (step.observe === 'verify.passed') return position.verify.factCode === 'verify-config-missing'
     ? "propose the minimum .claude/working-agreement.json: rules mapping path globs to the targeted check each change needs, as argvs taken from the project's docs, scripts or CI (workspaces, manifests, CI paths: filters), never the full suite, which CI runs; a change no rule matches is left to CI; argv only, strict keys (always, rules, timeoutMinutes, waitForCiLabels, issues, $schema), sub-packages as [\"sh\",\"-c\",\"cd pkg && …\"]; write it on the unit's branch as a normal change, ship it in its PR, then stop and ask the user to approve it from their own terminal with the command the pane names" : position.verify.isWaitingApproval
-    ? isDelegated.kind === 'unreadable'
-      ? `${describeUnknownDelegation(isDelegated.failure)}; the Verify config's approval is the user's, from their own terminal: ${position.verify.approval ?? 'the command the pane names'}`
-      : isDelegated.kind === 'yes'
-      // why: nothing wakes a delegated unit when the user approves in their own terminal, so its coordinator, told by the blocked, wakes it after the approval.
-      ? `send blocked to the coordinator naming the command the user runs from their own terminal to approve the Verify config (${position.verify.approval ?? 'the command the pane names'}), then end your turn: its message after the approval wakes this session to call the verify tool`
-      : `end your turn and ask the user to approve the Verify config from their own terminal, never from a session: ${position.verify.approval ?? 'the command the pane names'}` : position.verify.isRunning ? "wait for this session's Verify call to end" : 'call the verify tool'
+    ? `end your turn and ask the user to approve the Verify config from their own terminal, never from a session: ${position.verify.approval ?? 'the command the pane names'}` : position.verify.isRunning ? "wait for this session's Verify call to end" : 'call the verify tool'
   if (step.observe === 'commit') {
     const target = pullRequest?.baseRefName && pullRequest.baseRefName !== git?.base ? pullRequest.baseRefName : 'the default branch'
     const sharedBranch = position.slice?.isShared
       ? `; this branch carries another unit's commits: bring ${target} in with a merge, never a rebase (a rebase leaves the earlier units' PR step not done)` : ''
-    if (isDelegated.kind === 'unreadable') return describeUnknownDelegation(isDelegated.failure)
-    // why: Delegation exists to take the user out of the loop; a unit told to hand the commit over stalls until someone notices.
-    if (isDelegated.kind === 'yes') {
-      const message = !step.skill ? '' : skills.includes(step.skill) ? ` with the message ${step.skill} produced` : ` with the message the ${step.skill} skill produces`
-      return `stage the finished work with git add, commit it with the commit tool${message} and go on (never hand the commands to the user, never push)${sharedBranch}`
-    }
     if (!step.skill) return `stop and give the user the git add, git commit and git push commands to run (never commit or push yourself)${sharedBranch}`
     return skills.includes(step.skill)
       ? `stop and ask the user to run the commit commands ${step.skill} produced, then push the branch (never commit or push yourself; no need to run it again)${sharedBranch}`
@@ -159,11 +125,9 @@ export function describeRequirement(state: StepState, session: Session, position
   // why: a held unit's merge or PR is the one the hierarchy refuses, so the step names the hold and never the action it forbids.
   if ((step.observe === 'integrated' || step.observe === 'pr.created') && state.fact === facts.hierarchyHeld) {
     const hold = state.detail ?? state.fact
-    if (isDelegated.kind === 'unreadable') return describeUnknownDelegation(isDelegated.failure)
-    return isDelegated.kind === 'yes' ? `send blocked to the coordinator naming the hold (${hold}), then end your turn (never merge or open the PR yourself)`
-      : `stop and tell the user the issue hierarchy holds this unit: ${hold} (never merge or open the PR yourself)`
+    return `stop and tell the user the issue hierarchy holds this unit: ${hold} (never merge or open the PR yourself)`
   }
-  // why: the merge is a commit, which only the user (or under delegation the coordinator's merge_child) makes, so the step only follows the ancestry git then reports.
+  // why: the merge is a commit, which only the user makes, so the step only follows the ancestry git then reports.
   if (step.observe === 'integrated') {
     const { integration } = position
     if (!integration) return 'retry; if it keeps failing, stop and tell the user'
@@ -180,8 +144,6 @@ export function describeRequirement(state: StepState, session: Session, position
     if (integration.state === 'integrated' || integration.state === 'delivered') return `the user's step: merge this unit into ${integration.parent}`
     // why: The gap is the parent's delivery, so the child's worktree holds nothing left to do.
     if (integration.state === 'stranded') return `the user's step: stop and ask them to run a Close out on ${integration.parent} that opens a new PR containing this unit (nothing to do in this worktree)`
-    if (isDelegated.kind === 'unreadable') return describeUnknownDelegation(isDelegated.failure)
-    if (isDelegated.kind === 'yes') return `the coordinator's step: reply done to its assignment; the coordinator integrates this unit into ${integration.parent} with merge_child (never merge yourself)`
     const pullRequest = integration.childPullRequest ? `merge PR #${integration.childPullRequest} and fetch, or ` : ''
     return `the user's step: stop and ask them to ${pullRequest}run ${integration.command} to merge this unit into ${integration.parent} (never merge yourself)`
   }
@@ -197,8 +159,6 @@ export function describeRequirement(state: StepState, session: Session, position
         ? `stop and ask the user to run /flow ${[session.flow, ...session.issues.map(number => `#${number}`)].join(' ')} again, ${target}`
         : `call declare_flow again with the same flow and issues, ${target}`
     }
-    // why: a delegated unit's PR writes are refused by the guard, so the step's own action depends on delegation.
-    if (isDelegated.kind === 'unreadable') return describeUnknownDelegation(isDelegated.failure)
     // why: Only a Close out's PR closes the children's issues, so a unit that would deliver the round otherwise leaves them open.
     const round = session.flow !== 'close-out' && isIntegrationBranch(position.children ?? [])
       ? "; this branch is an integration branch: its round is delivered by a Close out, whose PR also closes the integrated child units' issues" : ''
@@ -222,7 +182,8 @@ export function describeRequirement(state: StepState, session: Session, position
  * @returns The next actions required for the Code step.
  */
 function describeCode(position: Position): string {
-  const steps = isOnBase(checkoutOf(position)) ? [`${branchFirstInstruction} first`] : []
+  const git = checkoutOf(position)
+  const steps = git && isOnBase(git) ? [`first ${describeLandingRule(git.base)}`] : []
   const diagnosis = position.flow.steps.find(step => step.isInWorktree)?.skill
   const change = isCodeJudgedByFix(position.flow, position.unit)
     ? `resume the ${diagnosis} skill at Phase 5: write the regression test if the red is not already one, apply the approved fix, rerun the red command's argv through the run tool until it passes (the green; Bash runs never count), do the Phase 6 cleanup, then call the verify tool`

@@ -40,23 +40,29 @@ persistent_data_initialize() {
 	with_shared_data_lock with_project_data_lock persistent_data_create_category_directories
 }
 
-# ----- CORE SETUP -------------------------------------------------------------
-
-# persistent_data_setup: core entry; initializes storage, then ensures each category's managed link in document order
-persistent_data_setup() {
+# persistent_data_link_all: ensures each category's managed link in document order, an agent's before the session stores linked inside its directory
+persistent_data_link_all() {
 	local ids category_id
 	local -a category_ids=()
 
+	ids=$(inventory_ids all) || return 1
+	[[ -n "$ids" ]] || return 0
+	mapfile -t category_ids <<<"$ids"
+	for category_id in "${category_ids[@]}"; do
+		persistent_data_link_ensure "$category_id" || return 1
+	done
+}
+
+# ----- CORE SETUP -------------------------------------------------------------
+
+# persistent_data_setup: core entry; initializes storage, then ensures every managed link under the shared lock
+# Notes: a session store's link is written inside the shared volume, which every
+#   project on the host mounts, so the links are made under the shared lock.
+persistent_data_setup() {
 	persistent_data_initialize
-	ids=$(inventory_ids all)
-	if [[ -n "$ids" ]]; then
-		mapfile -t category_ids <<<"$ids"
-		for category_id in "${category_ids[@]}"; do
-			persistent_data_link_ensure "$category_id"
-		done
-	fi
+	with_shared_data_lock persistent_data_link_all
 	log_item_success "Agent and tool data linked to the persistent volumes"
 }
 
 export -f persistent_data_create_category_directories \
-	persistent_data_initialize persistent_data_setup
+	persistent_data_initialize persistent_data_link_all persistent_data_setup

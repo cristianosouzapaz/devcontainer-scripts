@@ -161,7 +161,9 @@ function Set-ConfigProperty {
     $sortedConfig = [ordered]@{}
     $allKeys = @($Config.PSObject.Properties.Name | Where-Object { $_ -ne $Key }) + @($Key) | Sort-Object
     foreach ($k in $allKeys) {
-        $sortedConfig[$k] = if ($k -eq $Key) { $Value } else { $Config.$k }
+        # why: assigned inside each branch: an if statement's output unrolls a one-element array
+        #   (e.g. runArgs or mounts) to its single item, which the devcontainer CLI then misreads
+        if ($k -eq $Key) { $sortedConfig[$k] = $Value } else { $sortedConfig[$k] = $Config.$k }
     }
     return $sortedConfig
 }

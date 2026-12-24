@@ -45,7 +45,9 @@ for (const first of ['run', 'verify']) {
     await clock.advance(600)
     expect((await pending).result).toContain('timed out after 0.01 min')
     const unit = sessions.get('sid')?.units[0]
-    expect((first === 'run' ? unit?.runs : unit?.verifyRuns)?.[0]?.outcome).toEqual({ kind: 'timeout', minutes: 0.01 })
+    // why: a run past its deadline is not verified, so it records no evidence; Verify records the timeout as the run it was.
+    if (first === 'run') expect(unit?.runs ?? []).toEqual([])
+    else expect(unit?.verifyRuns[0]?.outcome).toEqual({ kind: 'timeout', minutes: 0.01 })
   })
 }
 

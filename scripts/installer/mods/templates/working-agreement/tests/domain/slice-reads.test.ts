@@ -5,14 +5,14 @@ import { readUnitSlice } from '../../hooks/core/unit-slice'
 import { readSession } from '../../hooks/core/session-records'
 import type { Identity } from '../../hooks/domain/records'
 import type { StepState } from '../../hooks/domain/step-states'
-import { hasMovedSinceCut, hashObject, readDefaultRef, readForkPoint, readParentBranch } from '../../hooks/lib/git'
-import { readDefaultBase } from '../../hooks/core/unit-state'
+import { hasMovedSinceCut, readDefaultRef, readForkPoint, readParentBranch } from '../../hooks/lib/git'
+import { readDefaultBase } from '../../hooks/core/unit-state-pure'
 import { buildView } from '../../hooks/ui/view-model'
 import { buildParentGraph, buildParentPullRequest, buildPullRequest, noFlow, pushedCloseOut } from '../support/builders'
 import { declareFlow, readFlowStatus } from '../support/helpers'
 import { test } from '../support/kit'
 import { parChild, readObservedEndFile, withCommit } from '../support/parallel-worktrees'
-import { createTestPort, createWorld, declarationFile, delegatedFile, linearGraph } from '../support/world'
+import { createTestPort, createWorld, declarationFile, linearGraph } from '../support/world'
 import type { Checkout, Graph, Options, World } from '../support/world'
 
 /** A git fault: the commands that exit 128, and whether it is armed yet. */
@@ -145,8 +145,8 @@ test('a prunable worktree holds no checkout, so the slice reads the tree of its 
   expect(read).toEqual({ isOk: true, value: expect.objectContaining({ end: 'a2', commits: 2, isClean: true }) })
 })
 
-// contract: a remap whose commit listing fails fails the slice, never reading the base as rewritten
-test("a remap whose commit listing exits 128 fails the slice, never reading it as rewritten", async (_$, on) => {
+// contract: a gone base's follow whose commit listing fails fails the slice, never reading the base as rewritten
+test("a base follow whose commit listing exits 128 fails the slice, never reading it as rewritten", async (_$, on) => {
   const checkout: Checkout = { branch: 'feat', graph: {
     commits: {
       a: { parents: [], files: { f: 'a' } }, b: { parents: ['a'], files: { f: 'b' } },
@@ -156,12 +156,9 @@ test("a remap whose commit listing exits 128 fails the slice, never reading it a
   } }
   const world = createWorld(on, checkout, { session: noFlow, failRun: failGit({ commands: ['rev-list c --not b'], isArmed: true }) })
   const port = createTestPort(world)
-  const diff = await port.processes.run(['git', 'diff-tree', '-r', '--no-commit-id', '-m', 'b'], { timeoutMs: 5000 })
-  const key = (await hashObject(port.processes, diff.stdout.trim())).stdout.trim()
-  world.files.set(delegatedFile(key), JSON.stringify({ v: 1, key, sha: 'b', branch: 'parent' }))
   const git = { root: '/repo', branch: 'feat', head: 'c', base: 'main', isUpToDate: true }
   expect(await readUnitSlice(port, { branch: 'feat', issues: [3] }, { base: 'b', skills: [], verifyRuns: [], runs: [] }, git, false))
-    .toEqual(expect.objectContaining({ isOk: false, read: 'remap' }))
+    .toEqual(expect.objectContaining({ isOk: false, read: 'follow' }))
 })
 
 
@@ -330,8 +327,8 @@ test("a fork point whose two copies both fail reports the local copy's failure",
   expect(await readForkPoint(processes, 'par', 'a2')).toEqual({ isOk: false, error: 'the ref refs/remotes/origin/par is unreadable: fatal: remote; check git for-each-ref --format=%(refname) %(objectname) %(symref) refs/remotes/origin/par' })
 })
 
-// contract: a remap whose change hash cannot even run fails the slice as its remap read, never throwing
-test('a remap whose hash-object run is rejected fails the slice as its remap read', async (_$, on) => {
+// contract: a gone base's follow whose change hash cannot even run fails the slice as its follow read, never throwing
+test('a base follow whose hash-object run is rejected fails the slice as its follow read', async (_$, on) => {
   const fault = { isArmed: false }
   const checkout: Checkout = { branch: 'feat', graph: {
     commits: {
@@ -343,13 +340,10 @@ test('a remap whose hash-object run is rejected fails the slice as its remap rea
   const world = createWorld(on, checkout, { session: noFlow,
     beforeRun: argv => fault.isArmed && argv.includes('hash-object') ? Promise.reject(new Error('spawn failed')) : undefined })
   const port = createTestPort(world)
-  const diff = await port.processes.run(['git', 'diff-tree', '-r', '--no-commit-id', '-m', 'b'], { timeoutMs: 5000 })
-  const key = (await hashObject(port.processes, diff.stdout.trim())).stdout.trim()
-  world.files.set(delegatedFile(key), JSON.stringify({ v: 1, key, sha: 'b', branch: 'parent' }))
   fault.isArmed = true
   const git = { root: '/repo', branch: 'feat', head: 'c', base: 'main', isUpToDate: true }
   expect(await readUnitSlice(port, { branch: 'feat', issues: [3] }, { base: 'b', skills: [], verifyRuns: [], runs: [] }, git, false))
-    .toEqual(expect.objectContaining({ isOk: false, read: 'remap' }))
+    .toEqual(expect.objectContaining({ isOk: false, read: 'follow' }))
 })
 
 // contract: the default base read keeps why its ref could not be read, never only that the repository is unreadable

@@ -5,60 +5,79 @@ import type { Next } from 'claude-code'
 import { endHandoffTurn } from '../../hooks/features/handoff'
 import { handleStopFailure } from '../../hooks/handlers/turn'
 import { test } from '../support/kit'
+import { nounCaller } from '../support/noun-caller'
 import { reloadModule } from '../support/reload'
-import { failRootRead, startSkill } from '../support/helpers'
+import { failRootRead, rootUnreadable, startSkill } from '../support/helpers'
 import type { World } from '../support/world'
 import { enterPrompt, handoffTurn, quiet, stopFailure, turn } from '../support/auto-handoff'
 import { expectHeld, judgeQuietAnswer, queueHandoff, readFailure, startDirect, unknownYet } from '../support/transient-handoff'
 
-// why: each way an API error's kind stays unknown or lasting, from the /handoff prompt to the StopFailure.
-const heldCases: { name: string; run: ($: Engine, world: World) => Promise<void> }[] = [
-  ...['invalid_request', 'billing_error', 'something_new'].map(kind => ({
-    name: `a ${kind} StopFailure`, run: async ($: Engine, world: World) => { await handoffTurn($, world, { promptId: 'P', reason: 'error', failure: kind }) },
+/** A way an API error's kind stays unknown or lasting, from the /handoff prompt to the StopFailure, and the words its failure then has. */
+interface HeldCase { name: string; reason: string; run: ($: Engine, world: World) => Promise<void> }
+
+/** The words of an API error that is lasting, or that no later kind can reach, since the /handoff prompt recorded no id. */
+const plainEnd = 'turn ended with error'
+
+const heldCases: HeldCase[] = [
+  ...['invalid_request', 'billing_error', 'something_new'].map((kind): HeldCase => ({
+    name: `a ${kind} StopFailure`, reason: plainEnd, run: async ($, world) => { await handoffTurn($, world, { promptId: 'P', reason: 'error', failure: kind }) },
   })),
-  { name: 'no StopFailure', run: async ($, world) => { await handoffTurn($, world, { promptId: 'P', reason: 'error' }) } },
-  { name: 'a subagent\'s StopFailure', run: async ($, world) => {
+  { name: 'no StopFailure', reason: unknownYet, run: async ($, world) => { await handoffTurn($, world, { promptId: 'P', reason: 'error' }) } },
+  { name: 'a subagent\'s StopFailure', reason: unknownYet, run: async ($, world) => {
     await handoffTurn($, world, { promptId: 'P', reason: 'error' })
     await stopFailure($, 'rate_limit', { promptId: 'P', agentId: 'sub' })
   } },
-  { name: 'a StopFailure with no prompt id', run: async ($, world) => {
+  { name: 'a StopFailure with no prompt id', reason: unknownYet, run: async ($, world) => {
     await handoffTurn($, world, { promptId: 'P', reason: 'error' })
     await stopFailure($, 'rate_limit')
   } },
-  { name: 'a /handoff prompt with no prompt id', run: async ($, world) => {
+  { name: 'a /handoff prompt with no prompt id', reason: plainEnd, run: async ($, world) => {
     await enterPrompt($, `/handoff ${world.commandArgs.at(-1) ?? ''}`)
     await handoffTurn($, world, { reason: 'error' })
     await stopFailure($, 'rate_limit', { promptId: 'P' })
   } },
-  { name: 'a /handoff prompt carrying the previous prompt\'s id', run: async ($, world) => {
+  { name: 'a /handoff prompt carrying the previous prompt\'s id', reason: plainEnd, run: async ($, world) => {
     await handoffTurn($, world, { promptId: 'Q', reason: 'error' })
     await stopFailure($, 'rate_limit', { promptId: 'Q' })
   } },
-  { name: 'a wake entering while /handoff is queued', run: async ($, world) => {
+  { name: 'a wake entering while /handoff is queued', reason: plainEnd, run: async ($, world) => {
     await enterPrompt($, 'wake', 'W')
     await handoffTurn($, world, { reason: 'error' })
     await stopFailure($, 'rate_limit', { promptId: 'W' })
   } },
 ]
 
-for (const { name, run } of heldCases) {
-  // contract: a /handoff turn's API error whose kind is not proved transient for its own prompt keeps automatic handoff held until /flow handoff
-  test(`${name} keeps the failed handoff held`, async ($, on) => {
+/**
+ * Asserts that the chat shows a failed handoff in the words given and owes its notice in the same words, marked as saying themselves what
+ * comes next only where they do.
+ * @param world - The world.
+ * @param reason - The words.
+ */
+const expectFailure = (world: World, reason: string): void => {
+  const saved = world.sessions.get('sid')
+  expect(readFailure(world)).toBe(reason)
+  expect(saved?.handoffNotice).toEqual({ kind: 'failed', key: saved?.handoff?.key, reason, ...reason === unknownYet ? { isOutcomeWorded: true } : {} })
+}
+
+for (const { name, reason, run } of heldCases) {
+  // contract: a /handoff turn's API error whose kind is not proved transient for its own prompt is worded as what is known of it, on the record and the notice it owes, and op 4 starts no handoff after it
+  test(`${name} keeps the failed handoff held`, { plugins: [nounCaller] }, async ($, on) => {
     const world = await queueHandoff($, on)
     await run($, world)
+    expectFailure(world, reason)
     await expectHeld($, world)
   })
 }
 
 // contract: an earlier prompt's StopFailure that arrives after the /handoff prompt entered never attaches to the handoff
-test('an earlier turn\'s delayed StopFailure leaves the handoff held', async ($, on) => {
+test('an earlier turn\'s delayed StopFailure leaves the handoff held', { plugins: [nounCaller] }, async ($, on) => {
   const world = await queueHandoff($, on)
   await enterPrompt($, 'more', 'Q2')
   await turn($, world, 'e', quiet, 'error')
   await enterPrompt($, `/handoff ${world.commandArgs.at(-1) ?? ''}`, 'P')
   await stopFailure($, 'rate_limit', { promptId: 'Q2' })
   await handoffTurn($, world, { reason: 'error' })
-  expect(readFailure(world)).toBe(unknownYet)
+  expectFailure(world, unknownYet)
   await expectHeld($, world)
 })
 
@@ -84,18 +103,20 @@ test('a retry lost to a reload keeps its retry mark and holds', async (_$, on) =
 })
 
 // contract: a handoff whose document's root read failed holds after a quiet answer, keeping no API error
-test('a handoff failed on its root read stays held', async ($, on) => {
+test('a handoff failed on its root read stays held', { plugins: [nounCaller] }, async ($, on) => {
   const flag = { isUnreadable: false }
   const world = await queueHandoff($, on, { failRun: argv => flag.isUnreadable ? failRootRead(argv) : undefined })
   flag.isUnreadable = true
   await handoffTurn($, world, { promptId: 'P' })
   flag.isUnreadable = false
-  expect(readFailure(world)).toContain('the handoff document cannot be judged')
+  const handoff = world.sessions.get('sid')?.handoff
+  expect(readFailure(world)).toContain(`the handoff document cannot be judged: ${rootUnreadable}`)
+  expect(handoff?.state === 'failed' ? handoff.apiError : 'none').toBeUndefined()
   await expectHeld($, world)
 })
 
 // contract: a delivery turn running when the /handoff prompt enters keeps its StopFailure of that prompt from the handoff, whose own error end is then of unknown kind
-test('a delivery turn\'s StopFailure carrying the /handoff prompt id is not the handoff\'s', async ($, on) => {
+test('a delivery turn\'s StopFailure carrying the /handoff prompt id is not the handoff\'s', { plugins: [nounCaller] }, async ($, on) => {
   const world = await queueHandoff($, on)
   await $.turn.start({ text: 'work', turnId: 'd' })
   await enterPrompt($, `/handoff ${world.commandArgs.at(-1) ?? ''}`, 'P')
@@ -103,6 +124,6 @@ test('a delivery turn\'s StopFailure carrying the /handoff prompt id is not the 
   await stopFailure($, 'rate_limit', { promptId: 'P' })
   await $.turn.complete({ reason: 'error', answer: '', durationMs: 0, isAborted: false, turnId: 'd' })
   await handoffTurn($, world, { reason: 'error' })
-  expect(readFailure(world)).toBe(unknownYet)
+  expectFailure(world, unknownYet)
   await expectHeld($, world)
 })

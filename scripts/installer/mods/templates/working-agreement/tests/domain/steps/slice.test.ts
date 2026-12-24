@@ -383,12 +383,13 @@ test('a base repaired in another chat replaces the inherited rewritten base for 
 
 /**
  * Builds a branch cut from an integration branch that is ahead of the default branch.
+ * @param next - The integration branch, named as spawn names a holder's unit branch where a test needs one.
  * @returns The graph: main at c0, next at n1, feat at f1 on top of n1.
  */
-function cutFromNext(): Graph {
+function cutFromNext(next = 'next'): Graph {
   return {
     commits: { c0: { parents: [], files: {} }, n1: { parents: ['c0'], files: { 'src/next.ts': 'n' } }, f1: { parents: ['n1'], files: { 'src/next.ts': 'n', 'src/a.ts': 'a' } } },
-    refs: { main: 'c0', 'origin/main': 'c0', next: 'n1', 'origin/next': 'n1', feat: 'f1', 'origin/feat': 'f1' }, upstreams: { feat: 'origin/feat' },
+    refs: { main: 'c0', 'origin/main': 'c0', [next]: 'n1', [`origin/${next}`]: 'n1', feat: 'f1', 'origin/feat': 'f1' }, upstreams: { feat: 'origin/feat' },
   }
 }
 
@@ -415,63 +416,67 @@ test('a PR into another base than the unit base came from is a mismatch that nam
 })
 
 test('a unit cut from its holder\'s branch with its base taken from main is told to re-declare, and re-declaration alone makes it that branch\'s child', async ($, on) => {
+  const holder = 'feat/70-next'
   // why: the hierarchy and the reflog already place the unit under next, so only the PR's retarget, and the re-declaration, change.
   const options: Options = { session: noFlow, prs: [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1' })], issueLabels: { 1: ['ready-for-agent'] },
-    holders: { 70: 'next' }, parents: { 1: 70 } }
-  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(), created: { feat: 'next' } } }
+    holders: { 70: holder }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(holder), created: { feat: holder } } }
   const { clock, sessions } = createWorld(on, checkout, options)
   await declareFlow($, 'small-feature', [1])
   await runFlowCommand($, 'skip verify covered separately')
   expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
-  options.prs = [buildPullRequest({ baseRefName: 'next', headRefOid: 'f1' })]
+  options.prs = [buildPullRequest({ baseRefName: holder, headRefOid: 'f1' })]
   await clock.advance(61000)
   const status = await readFlowStatus($)
-  expect(status).toContain("▸ PR #5 · #1's unit was cut from next, the branch the hierarchy gives, but its base was taken from main")
-  expect(status).toContain('Slice       c0..f1 · base from main, PR into next')
-  expect(await readPromptContext($)).toContain("call declare_flow again with the same flow and issues, so the unit's base is taken from next")
+  expect(status).toContain(`▸ PR #5 · #1's unit was cut from ${holder}, the branch the hierarchy gives, but its base was taken from main`)
+  expect(status).toContain(`Slice       c0..f1 · base from main, PR into ${holder}`)
+  expect(await readPromptContext($)).toContain(`call declare_flow again with the same flow and issues, so the unit's base is taken from ${holder}`)
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
-  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: holder })
   const redeclared = await readFlowStatus($)
   expect(redeclared).toContain('Slice       n1..f1')
   expect(redeclared).toContain('▸ Integrate\n')
 })
 
 test('a unit cut from its holder\'s branch whose PR into main was closed instead of retargeted becomes that branch\'s child by re-declaration alone', async ($, on) => {
+  const holder = '70-next'
   // why: a closed PR cannot be retargeted, and it stays the latest PR the declaration reads.
   const options: Options = { session: noFlow, prs: [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1' })], issueLabels: { 1: ['ready-for-agent'] },
-    holders: { 70: 'next' }, parents: { 1: 70 } }
-  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(), created: { feat: 'next' } } }
+    holders: { 70: holder }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: { ...cutFromNext(holder), created: { feat: holder } } }
   const { sessions } = createWorld(on, checkout, options)
   await declareFlow($, 'small-feature', [1])
   expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
   options.prs = [buildPullRequest({ baseRefName: 'main', headRefOid: 'f1', state: 'CLOSED' })]
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
-  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: holder })
   await runFlowCommand($, 'skip verify covered separately')
   expect(await readFlowStatus($)).toContain('▸ Integrate\n')
 })
 
 test('a newer closed PR into the default branch does not move a base that an older merged PR delivered onto the holder\'s branch', async ($, on) => {
-  const graph = cutFromNext()
+  const holder = 'feat/70-next'
+  const graph = cutFromNext(holder)
   graph.commits.f0 = { parents: ['n1'], files: { 'src/next.ts': 'n', 'src/a.ts': 'a0' } }
   graph.commits.f1 = { parents: ['f0'], files: { 'src/next.ts': 'n', 'src/a.ts': 'a' } }
-  const options: Options = { session: noFlow, issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 },
+  const options: Options = { session: noFlow, issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: holder }, parents: { 1: 70 },
     prs: [buildPullRequest({ number: 1, state: 'MERGED', baseRefName: 'main', headRefName: 'feat', headRefOid: commitOid('f0') }),
       buildPullRequest({ number: 2, state: 'CLOSED', baseRefName: 'main', headRefName: 'feat', headRefOid: commitOid('f1') })] }
-  const { sessions } = createWorld(on, { branch: 'feat', graph: { ...graph, created: { feat: 'next' } } }, options)
+  const { sessions } = createWorld(on, { branch: 'feat', graph: { ...graph, created: { feat: holder } } }, options)
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
   expect(sessions.get('sid')?.units[0]?.base).toBe('f1')
 })
 
 test('a unit whose origin became provable after its declaration takes its holder\'s branch as base by re-declaration alone', async ($, on) => {
-  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 } }
-  const checkout: Checkout = { branch: 'feat', graph: cutFromNext() }
+  const holder = '70-next'
+  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: holder }, parents: { 1: 70 } }
+  const checkout: Checkout = { branch: 'feat', graph: cutFromNext(holder) }
   const { sessions } = createWorld(on, checkout, options)
   await declareFlow($, 'small-feature', [1])
   expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })
-  checkout.graph!.created = { feat: 'next' }
+  checkout.graph!.created = { feat: holder }
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
-  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: 'next' })
+  expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'n1', baseBranch: holder })
   await runFlowCommand($, 'skip verify covered separately')
   expect(await readFlowStatus($)).toContain('▸ Integrate\n')
 })
@@ -484,13 +489,14 @@ test('a unit with no holder keeps its default base after re-declaring, though it
 })
 
 test('a hierarchy read that fails at re-declaration keeps the default base, and the hold names the failed read', async ($, on) => {
+  const holder = 'feat/70-next'
   const failing = { isOn: false }
-  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: 'next' }, parents: { 1: 70 },
+  const options: Options = { session: noFlow, prs: [], issueLabels: { 1: ['ready-for-agent'] }, holders: { 70: holder }, parents: { 1: 70 },
     failRun: argv => failing.isOn && argv.some(arg => /i\d+:issue\(number:\d+\)\{number parent\{/.test(arg)) ? { exitCode: 1, stderr: 'HTTP 502: Bad Gateway' } : undefined }
-  const checkout: Checkout = { branch: 'feat', graph: cutFromNext() }
+  const checkout: Checkout = { branch: 'feat', graph: cutFromNext(holder) }
   const { clock, sessions } = createWorld(on, checkout, options)
   await declareFlow($, 'small-feature', [1])
-  checkout.graph!.created = { feat: 'next' }
+  checkout.graph!.created = { feat: holder }
   failing.isOn = true
   expect((await declareFlow($, 'small-feature', [1])).deny).toBeUndefined()
   expect(sessions.get('sid')?.units[0]).toMatchObject({ base: 'c0', baseBranch: 'main' })

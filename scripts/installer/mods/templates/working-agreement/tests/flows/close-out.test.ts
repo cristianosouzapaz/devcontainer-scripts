@@ -1,14 +1,11 @@
 import { expect } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
 
 import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, noFlow, verifyFile } from '../support/builders'
-import { approveVerify, callModTool, completeDelivery, declareFlow, readCurrentStep, readFlowStatus, runFlowCommand } from '../support/helpers'
-import { createEmptySession } from '../../hooks/domain/records'
+import { approveVerify, completeDelivery, declareFlow, readCurrentStep, readFlowStatus, runFlowCommand } from '../support/helpers'
 import { buildChildEntry, buildRoundPullRequest, observedEndFile, parentCheckout, roundCloseOut, seedChildren, seedObservedEnd, withCommit, withoutBranch } from '../support/parallel-worktrees'
-import { createWorld, delegatedFile, linearGraph, root, scopeFile, seedDelegation } from '../support/world'
-import type { Checkout, Options, World } from '../support/world'
+import { createWorld, linearGraph, root } from '../support/world'
+import type { Checkout, Options } from '../support/world'
 
 test('a Close out starts at Verify', async ($, on) => {
   const git: Checkout = { branch: 'feat', isDirty: true }
@@ -19,121 +16,18 @@ test('a Close out starts at Verify', async ($, on) => {
 
 })
 
-/** A delegated unit's Close out world after its Verify passed on c1, whose fault is armed only once Verify ran. */
-interface CommittedAfterVerify { world: World; fault: { isOn: boolean } }
-
-/**
- * Builds a delegated Close out unit whose Verify passed, then commits c2 after it, a change no delegated-commit record holds.
- * @param $ - The engine.
- * @param on - The test's hook registration.
- * @param options - Faults asked only while the returned fault is on.
- * @returns The world and its fault switch.
- */
-async function commitAfterVerify($: Engine, on: On, options: (fault: { isOn: boolean }) => Options = () => ({})): Promise<CommittedAfterVerify> {
-  const branch = 'feat/1-close'
-  const graph = linearGraph({ [branch]: 1 }, verifyFile, 1)
-  const outside = { ...graph, commits: { ...graph.commits, c2: { parents: ['c1'], files: { ...graph.commits.c1!.files, 'src/a.ts': 'two' } } } }
-  const git: Checkout = { branch, graph }
-  const fault = { isOn: false }
-  const world = createWorld(on, git, { session: noFlow, verifyFile, ...options(fault) })
-  seedDelegation(world, 'coord', [1])
-  world.seedChat('coord', { ...createEmptySession('coord'), role: 'coordinator' })
-  await declareFlow($, 'close-out', [1])
-  approveVerify(world)
-  expect((await $.tool.call({ tool: 'mcp__working-agreement__verify' })).result).toContain('Verify passed')
-  git.graph = { ...outside, refs: { ...outside.refs, [branch]: 'c2' } }
-  return { world, fault }
-}
-
-// contract: a commit after Verify whose change no readable record holds, while a delegated-commit record is unreadable, is never judged made outside the tools, and /flow status names the record and its cause until it reads
-test('a delegated unit\'s commit after Verify is not set aside while a delegated-commit record is unreadable', async ($, on) => {
-  const { world } = await commitAfterVerify($, on)
-  world.files.set(delegatedFile('broken'), '{')
-  const unread = await readFlowStatus($)
-  expect(unread).not.toContain('committed outside Verify')
-  expect(unread).toMatch(new RegExp(`Verify +not set aside: 1 delegated-commit record\\(s\\) are unreadable: ${delegatedFile('broken')}: [^;]*JSON[^;]*; check `))
-  world.files.delete(delegatedFile('broken'))
-  const read = await readFlowStatus($)
-  expect(read).toContain('↷ Verify · committed outside Verify')
-  expect(read).not.toContain('not set aside')
-})
-
-// contract: a commit after Verify whose change cannot be keyed is never set aside, and /flow status names the change read and its cause
-test('a delegated unit\'s commit after Verify whose change cannot be read is not set aside, and the status names the read', async ($, on) => {
-  const { fault } = await commitAfterVerify($, on, fault => ({ failRun: argv => fault.isOn && argv.includes('diff-tree') ? { exitCode: 128, stderr: 'fatal: bad object' } : undefined }))
-  fault.isOn = true
-  const status = await readFlowStatus($)
-  expect(status).not.toContain('committed outside Verify')
-  expect(status).toMatch(/Verify +not set aside: the change of c2 is unreadable: [^;]*fatal: bad object[^;]*; check git diff-tree/)
-})
-
-// contract: a commit after Verify whose delegation scope cannot be read is never set aside, and /flow status names the scope read and its cause
-test('a delegated unit\'s commit after Verify whose delegation cannot be read is not set aside, and the status names the read', async ($, on) => {
-  const { fault } = await commitAfterVerify($, on, fault => ({ failRead: path => fault.isOn && path === scopeFile('coord') }))
-  fault.isOn = true
-  const status = await readFlowStatus($)
-  expect(status).not.toContain('committed outside Verify')
-  expect(status).toContain(`not set aside: the delegation scope ${scopeFile('coord')} is unreadable: the read failed (no implementation for fs.read); check ${scopeFile('coord')}`)
-})
-
-// contract: each unreadable delegated-commit record is named with its own cause, never one cause for all
-test('a delegated unit\'s commit after Verify with two unreadable records names each record with its own cause', async ($, on) => {
-  const { world } = await commitAfterVerify($, on, () => ({ failRead: path => path === delegatedFile('eio') }))
-  world.files.set(delegatedFile('broken'), '{')
-  world.files.set(delegatedFile('eio'), '{}')
-  world.files.set(delegatedFile('shape'), '{"v":1}')
-  const status = await readFlowStatus($)
-  expect(status).not.toContain('committed outside Verify')
-  expect(status).toMatch(new RegExp(`not set aside: 3 delegated-commit record\\(s\\) are unreadable: .*${delegatedFile('broken')}: [^,;]*JSON`))
-  expect(status).toContain(`${delegatedFile('eio')}: the read failed (no implementation for fs.read)`)
-  expect(status).toContain(`${delegatedFile('shape')}: its keys or values are not those of a delegated-commit record`)
-})
-
-// contract: a commit after Verify whose delegated-commit records cannot be listed is never set aside, and /flow status names the listing and its cause
-test('a delegated unit\'s commit after Verify whose delegated-commit records cannot be listed is not set aside, and the status names the listing', async ($, on) => {
-  const records = delegatedFile('x').slice(0, delegatedFile('x').lastIndexOf('/'))
-  const { world, fault } = await commitAfterVerify($, on, fault => ({ listFails: directory => fault.isOn && directory === records }))
-  // why: a record in the directory keeps its absence unproven, so the failed listing is unknown, never no records.
-  world.files.set(delegatedFile('held'), '{}')
-  fault.isOn = true
-  const status = await readFlowStatus($)
-  expect(status).not.toContain('committed outside Verify')
-  expect(status).toContain(`not set aside: the delegated-commit records in ${records} are unreadable: no implementation for fs.list; check ${records}`)
-})
-
-test('a delegated unit\'s commit made outside its tools after Verify sets Verify aside on the pane only, until a pass on its tree', async ($, on) => {
+// contract: a unit's commit made outside the mod's tools after Verify reopens Verify as any change does: no step is set aside
+test('a unit\'s commit made outside the mod\'s tools after Verify reopens Verify, as any change does', async ($, on) => {
   const branch = 'feat/1-close'
   const graph = linearGraph({ [branch]: 1 }, verifyFile, 1)
   const outside = { ...graph, commits: { ...graph.commits, c2: { parents: ['c1'], files: { ...graph.commits.c1!.files, 'src/a.ts': 'two' } } } }
   const git: Checkout = { branch, graph }
   const world = createWorld(on, git, { session: noFlow, verifyFile })
-  seedDelegation(world, 'coord', [1])
-  world.seedChat('coord', { ...createEmptySession('coord'), role: 'coordinator' })
   await declareFlow($, 'close-out', [1])
-  // why: work committed before any Verify of the unit is still verified first.
-  expect(await readCurrentStep($)).toBe('Verify')
   approveVerify(world)
   expect((await $.tool.call({ tool: 'mcp__working-agreement__verify' })).result).toContain('Verify passed')
   git.graph = { ...outside, refs: { ...outside.refs, [branch]: 'c2' } }
-  const aside = await readFlowStatus($)
-  expect(aside).toContain('↷ Verify · committed outside Verify')
-  expect(aside).toContain('✓ Commit')
-  expect(await readCurrentStep($)).toBe('PR')
-  /**
-   * Reads the unit's state as the coordinator's plan reports it.
-   * @returns The plan's line for the unit's issue.
-   */
-  const readPlan = async (): Promise<string> => {
-    world.chat.id = 'coord'
-    const line = (await callModTool($, 'plan')).text.split('\n').find(each => each.startsWith('#1 ')) ?? ''
-    world.chat.id = 'sid'
-    return line
-  }
-  // why: the set-aside frees the pane only: a tip no Verify ran on is not finished for spawn and plan.
-  expect(await readPlan()).toContain('unit working')
-  expect((await $.tool.call({ tool: 'mcp__working-agreement__verify' })).result).toContain('Verify passed')
-  expect(await readFlowStatus($)).toContain('✓ Verify')
-  expect(await readPlan()).toContain('unit finished')
+  expect(await readCurrentStep($)).toBe('Verify')
 })
 
 test('a Close out unit runs from Verify to a merged PR', async ($, on) => {

@@ -1,5 +1,5 @@
 import { flattenTree, isDecisionTicket, isIntegrationIssue } from '../domain/hierarchy'
-import type { Session } from '../domain/records'
+import type { Identity, Session } from '../domain/records'
 import type { GitState } from '../lib/git'
 import { readOrigin, readReflog } from '../lib/git'
 import { listPullRequests } from '../lib/github'
@@ -7,10 +7,11 @@ import { readAncestors, readDescendants } from '../lib/hierarchy'
 import type { HierarchyIssue, HierarchyNode } from '../lib/hierarchy'
 import { fail, succeed } from '../lib/result'
 import type { Result } from '../lib/result'
+import { readUnit } from './branch-units'
 import type { EnginePort } from './engine-port'
-import { describeUnsettled, judgeOrigin, listUnsettledUnder, readSettleContext } from './hierarchy'
+import { listUnsettledUnder, readSettleContext } from './hierarchy'
+import { describeUnsettled, judgeOrigin } from './hierarchy-pure'
 import { sessionMemory } from './session-memory'
-import { readRecordedBase } from './spawn-record'
 import { resolveUnitBranch } from './unit-state'
 
 /** What a unit's PR into the default branch must close beyond its declared issues and children, and the last-PR wait, null for none. */
@@ -39,7 +40,7 @@ export async function readHierarchyHold(port: EnginePort, session: Session, git:
   const branch = session.unit?.branch
   if (!branch) return undefined
   if (port.isGithubCacheOnly) return sessionMemory.hierarchyHolds.get(branch) || undefined
-  const hold = await judgeHold(port, session.issues, branch, git, kind)
+  const hold = await judgeHold(port, session, branch, git, kind)
   sessionMemory.hierarchyHolds.set(branch, hold ?? '')
   return hold
 }
@@ -47,18 +48,19 @@ export async function readHierarchyHold(port: EnginePort, session: Session, git:
 /**
  * Judges the hold, failing closed: a read that fails holds the unit, naming the read.
  * @param port - The engine calls.
- * @param issues - The unit's declared issues.
+ * @param session - The unit's session, with its declared issues.
  * @param branch - The unit branch.
  * @param git - The checkout.
  * @param kind - Whether the unit is a child unit, and whether its branch is gone.
  * @returns The hold, or undefined.
  */
-async function judgeHold(port: EnginePort, issues: number[], branch: string, git: GitState, kind: HoldKind): Promise<string | undefined> {
+async function judgeHold(port: EnginePort, session: Session, branch: string, git: GitState, kind: HoldKind): Promise<string | undefined> {
+  const { issues } = session
   const { isChild, isBranchGone } = kind
   // why: a branch that is gone was already merged where its observed end says, so no origin is left to guard; its descendants still are.
-  const guarded = isBranchGone ? undefined : await judgeHoldOrigin(port, issues, branch, git, isChild)
+  const guarded = isBranchGone || !session.unit ? undefined : await judgeHoldOrigin(port, issues, session.unit, git, isChild)
   if (guarded) return guarded
-  const context = await readSettleContext(port)
+  const context = await readSettleContext(port, issue => resolveUnitBranch(port, issue))
   if (!context.isOk) return `whether ${branch}'s descendants are settled in it is unknown: ${context.error}`
   const unsettled = await listUnsettledUnder(port, issues, branch, { ...context.value, isClosedByPullRequest: !isChild })
   if (!unsettled.isOk) return `whether ${branch}'s descendants are settled in it is unknown: ${unsettled.error}`
@@ -69,17 +71,18 @@ async function judgeHold(port: EnginePort, issues: number[], branch: string, git
  * Judges whether the current hierarchy still allows the unit's merge target or PR, by where its reflog proves it was cut from.
  * @param port - The engine calls.
  * @param issues - The unit's declared issues.
- * @param branch - The unit branch.
+ * @param identity - The unit's identity, whose branch is judged and whose declaration names its base branch.
  * @param git - The checkout.
  * @param isChild - Whether the unit is a child unit.
  * @returns The hold, or undefined when the origin is allowed.
  */
-async function judgeHoldOrigin(port: EnginePort, issues: number[], branch: string, git: GitState, isChild: boolean): Promise<string | undefined> {
+async function judgeHoldOrigin(port: EnginePort, issues: number[], identity: Identity, git: GitState, isChild: boolean): Promise<string | undefined> {
+  const { branch } = identity
   const reflog = await readReflog(port.processes, branch)
   const origin = reflog.isOk ? await readOrigin(port.processes, reflog.value, branch, git.base) : reflog
   if (!origin.isOk) return `where ${branch} was cut from is unknown: ${origin.error}`
-  const recorded = await readRecordedBase(port, issues[0] ?? 0)
-  const guard = await judgeOrigin(port, { issues, branch, origin: origin.value, defaultBranch: git.base, recorded, isPullRequest: !isChild, resolve: issue => resolveUnitBranch(port, issue) })
+  const { baseBranch } = await readUnit(port, identity)
+  const guard = await judgeOrigin(port, { issues, branch, origin: origin.value, defaultBranch: git.base, declared: baseBranch, isPullRequest: !isChild, resolve: issue => resolveUnitBranch(port, issue) })
   if (!guard.isOk) return `whether the hierarchy still allows ${branch}'s base is unknown: ${guard.error}`
   return guard.value ?? undefined
 }

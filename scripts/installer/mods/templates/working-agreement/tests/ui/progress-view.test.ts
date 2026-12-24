@@ -4,7 +4,7 @@ import type { Next, PaneCloseInput } from 'claude-code'
 
 import { handlePaneClose } from '../../hooks/handlers/pane-render'
 import { renewModuleState } from '../../hooks/lib/module-state'
-import { coordinator } from '../support/builders'
+import { coordinator, noFlow } from '../support/builders'
 import { test } from '../support/kit'
 import { checkTheme, mountPane, readFlowStatus, readKeyLabels, runFlowCommand, textOf } from '../support/helpers'
 import type { DrawnNode } from '../support/helpers'
@@ -60,6 +60,24 @@ test('p opens the Progress view from the coordinator\'s Flow view', async ($, on
   await pane.unmount()
 })
 
+// contract: a bare /flow in a session with no flow opens the pane on "No flow declared." with the Progress button alone, which opens the Progress view, and a later bare /flow returns the pane to that view
+test('a bare /flow with no flow opens the pane with the Progress button, and returns to it from Progress', async ($, on) => {
+  const world = await createProgressWorld(on, caseNamed('the example graph'), { session: noFlow })
+  await runFlowCommand($, '')
+  expect(world.opened).toEqual([{ id: 'working-agreement', title: 'Flow' }])
+  const pane = await mountPane($)
+  const hotkeys = async (): Promise<unknown[]> => (await pane.findAll({ type: 'Button' })).map(button => button.props['hotkey'])
+  expect(textOf(await pane.drawn())).toContain('No flow declared.')
+  expect(await hotkeys()).toEqual(['p'])
+  await pane.press({ key: 'p' })
+  await world.clock.settle()
+  expect(await readKeyLabels(pane)).toEqual(['Milestone', 'Branch', 'Progress'])
+  await runFlowCommand($, '')
+  expect(textOf(await pane.drawn())).toContain('No flow declared.')
+  expect(await hotkeys()).toEqual(['p'])
+  await pane.unmount()
+})
+
 // contract: /flow progress opens the Progress view in a coordinator session
 test('/flow progress opens the Progress view', async ($, on) => {
   const world = await createProgressWorld(on, caseNamed('the example graph'))
@@ -85,15 +103,26 @@ test('Escape returns the Progress view to Flow', async (_$, on) => {
   expect(passed).toHaveLength(1)
 })
 
-// contract: a unit session's Flow view has no Progress button, and /flow progress opens nothing there
-test('a unit session has no Progress button and /flow progress refuses', async ($, on) => {
+// contract: a unit session's Flow view has a Progress button on `p`, as every session's has
+test('a unit session\'s Flow view offers the Progress button', async ($, on) => {
   const world = createWorld(on, { branch: 'feat' }, { session: { flow: 'fix', issues: [1] } })
   await world.ready
   await readFlowStatus($)
   const pane = await mountPane($)
-  expect((await pane.findAll({ type: 'Button' })).map(button => button.props['hotkey'])).not.toContain('p')
-  expect((await runFlowCommand($, 'progress')).text).toContain('runs only in a coordinator session')
-  expect(world.paneViews).not.toContain('progress')
+  expect((await pane.findAll({ type: 'Button' })).map(button => button.props['hotkey'])).toContain('p')
+  await pane.unmount()
+})
+
+// contract: /flow progress opens the Progress view in a session that is not a coordinator, while an integration issue is open
+test('/flow progress opens the Progress view in a unit session', async ($, on) => {
+  const world = await createProgressWorld(on, caseNamed('the example graph'), { session: { flow: 'fix', issues: [1] } })
+  const pane = await mountPane($)
+  await world.clock.settle()
+  const before = world.opened.length
+  expect((await runFlowCommand($, 'progress')).text).toBe('Progress view opened.')
+  await world.clock.settle()
+  expect(world.opened.slice(before)).toEqual([{ id: 'working-agreement', title: 'Flow', closeOnEscape: true }])
+  expect(await readKeyLabels(pane)).toEqual(['Milestone', 'Branch', 'Progress'])
   await pane.unmount()
 })
 

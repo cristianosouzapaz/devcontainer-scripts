@@ -6,25 +6,43 @@
     generated .code-workspace, e.g. a shared notes vault).
 #>
 
-function Get-ExtraFolderDevcontainerSource {
+function Get-ExtraFolderMachinePath {
     <#
     .SYNOPSIS
-        Computes the devcontainer.json mount source for an extra folder.
+        Computes an extra folder's host path, recorded per Docker context and
+        project in the machine config (Set-MachineConfig) and passed to the runner by the host
+        commands as the mount source.
     .DESCRIPTION
         Absolute Windows paths (e.g. C:\Users\me\vault) and absolute POSIX paths
         (e.g. /srv/data/vault, meant to resolve on a remote Docker host) are used
         as-is. Paths relative to the Windows home are prefixed with
-        ${localEnv:USERPROFILE}. Extra folders are only ever mounted through
-        devcontainer.json's mounts array - never duplicated as a docker-compose.yml
-        volume - so this is the sole source-string builder.
+        ${localEnv:USERPROFILE} and written with forward slashes, which both
+        Windows and the Linux runner read as separators.
     .PARAMETER Folder
         Extra folder object (as returned by Get-ExtraFolderList).
     .OUTPUTS
-        System.String - the devcontainer.json mount source.
+        System.String - the folder's host path.
     #>
     param($Folder)
     if ($Folder.IsAbsolute) { return $Folder.RawPath }
-    return '${localEnv:USERPROFILE}\' + $Folder.RawPath
+    return '${localEnv:USERPROFILE}/' + ($Folder.RawPath -replace '\\', '/')
+}
+
+function Get-ExtraFolderEnvName {
+    <#
+    .SYNOPSIS
+        The localEnv variable an extra folder's mount source reads in devcontainer.json.
+    .DESCRIPTION
+        The definition names no machine path: its mount source is
+        ${localEnv:DEVKIT_EXTRA_<NAME>}, which the host commands set from the
+        context's machine config, so one definition serves every machine.
+    .PARAMETER Name
+        The extra folder's name.
+    .OUTPUTS
+        System.String - DEVKIT_EXTRA_ and the name upper-cased, hyphens as underscores.
+    #>
+    param([string]$Name)
+    return 'DEVKIT_EXTRA_' + ($Name.ToUpperInvariant() -replace '-', '_')
 }
 
 function Resolve-ExtraFolderHostPath {
@@ -33,7 +51,7 @@ function Resolve-ExtraFolderHostPath {
         Resolves an extra folder's raw input to a concrete path on this host,
         for existence validation only.
     .DESCRIPTION
-        Not used to build the generated mount string (Get-ExtraFolderDevcontainerSource
+        Not used to build the recorded host path (Get-ExtraFolderMachinePath
         keeps the ${localEnv:USERPROFILE} placeholder for portability) - only to let
         Test-Path check, on the machine actually running project-init.ps1, whether
         the folder exists.
@@ -83,7 +101,9 @@ function Get-ExtraFolderList {
         as a filesystem-safe slug and used as both the container mount target
         (/workspace/<name>) and the .code-workspace folder name; it is rejected
         and re-prompted if it duplicates another extra folder's name, the project
-        name, or any repo's folder name. These names are reserved beneath the
+        name, or any repo's folder name, or if its DEVKIT_EXTRA_<NAME> variable is
+        already taken by another extra folder (names differing only by case or by
+        - versus _). These names are reserved beneath the
         shared /workspace root, where the project repository and additional
         repositories are created.
     .PARAMETER ProjectName
@@ -104,6 +124,7 @@ function Get-ExtraFolderList {
 
     $accepted      = [System.Collections.ArrayList]@()
     $acceptedNames = [System.Collections.Generic.HashSet[string]]@()
+    $acceptedEnv   = [System.Collections.Generic.HashSet[string]]@()
     if (-not [string]::IsNullOrWhiteSpace($ProjectName)) {
         [void]$acceptedNames.Add($ProjectName)
     }
@@ -153,6 +174,11 @@ function Get-ExtraFolderList {
         }
         if ($acceptedNames.Contains($name)) {
             Write-Message "[!] Name '$name' is already in use. Entry skipped." -Level 'Warning'
+            continue
+        }
+
+        if (-not $acceptedEnv.Add((Get-ExtraFolderEnvName -Name $name))) {
+            Write-Message "[!] Name '$name' clashes with another extra folder (case or - versus _). Entry skipped." -Level 'Warning'
             continue
         }
 

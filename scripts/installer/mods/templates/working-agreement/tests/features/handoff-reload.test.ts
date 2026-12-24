@@ -3,24 +3,29 @@ import type { Next } from 'claude-code'
 
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { createFeaturePort } from '../../hooks/core/feature-port'
+import { noteToolCall } from '../../hooks/core/turn-state'
 import {
   endHandoffTurn, handoffResumeLead, recordHandoffDocument, startHandoff,
 } from '../../hooks/features/handoff'
-import { handleMailPromptSubmit } from '../../hooks/handlers/mail'
 import { handleTurnComplete, handleTurnStart } from '../../hooks/handlers/turn'
 import { handleStop } from '../../hooks/handlers/worktree'
-import { arrangeUnit, deliver, unitBox } from '../support/auto-handoff'
+import { arrangeUnit } from '../support/auto-handoff'
 import { writeHandoffDocument } from '../support/auto-handoff-run'
-import { failRootRead, runFlowCommand } from '../support/helpers'
+import { buildChangedCheckout, buildVerifyRun, verifyFile } from '../support/builders'
+import { failRootRead, runFlowCommand, become } from '../support/helpers'
 import { test } from '../support/kit'
-import { become, mailBox, readBox } from '../support/mail'
 import { createModuleHarness, newProcess, nextTurnId, reloadModule } from '../support/reload'
 import type { ModuleHarness } from '../support/reload'
 import { createTestPort, createWorld, handoffTurnText, root } from '../support/world'
 import type { Options, World } from '../support/world'
+import { handleOwnPromptEntry } from '../../hooks/handlers/prompt'
+import type { WorkingAgreementHandoff } from '../../types'
 
 /** What a test's harness saw of the engine: the /handoff arguments, and a reload to run at the next /clear. */
 interface Seen { args: string; reloadAtClear: boolean }
+
+/** What op 1 answers another plugin of a chat's handoff to hold its mail by: whether the mail is frozen, and the /handoff turn. */
+type Hold = Pick<WorkingAgreementHandoff, 'mailFrozen' | 'handoffTurnId'>
 
 /** The document a /handoff turn writes in these tests. */
 const documentPath = '/tmp/handoff.md'
@@ -54,8 +59,7 @@ const startTurn = (harness: ModuleHarness, turnId = nextTurnId(harness), text = 
  * @returns Once the turn's end settled.
  */
 async function completeTurn(harness: ModuleHarness, turnId = harness.turns.last): Promise<void> {
-  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId } as never,
-    (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
+  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId } as never, (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
   await harness.world.clock.settle()
 }
 
@@ -70,14 +74,31 @@ async function stop(harness: ModuleHarness): Promise<string> {
 }
 
 /**
+ * Builds a unit at Code whose tree moved past its passing Verify, which blocks the Stop of a turn that called a tool, but for the /handoff turn's.
+ * @param on - The test's hook registration.
+ * @returns The world.
+ */
+const createStaleUnit = (on: Parameters<typeof createWorld>[0]): World =>
+  createWorld(on, buildChangedCheckout(), { verifyFile, approvedConfig: verifyFile, unit: { verifyRuns: [buildVerifyRun({ tree: 'zero' })] } })
+
+/**
+ * Reads how the chat's handoff holds its mail, as op 1 answers it.
+ * @param harness - The direct-dispatch harness.
+ * @returns The hold, null when op 1 answered none.
+ */
+async function readHold(harness: ModuleHarness): Promise<Hold | null> {
+  const read = (await harness.port.readFlow({ form: 'session', fields: ['handoff'] })).handoff
+  return read?.kind === 'found' ? { mailFrozen: read.value.mailFrozen, handoffTurnId: read.value.handoffTurnId } : null
+}
+
+/**
  * Enters a prompt, as the engine does when one is submitted, and reads the context the mod added to it.
  * @param harness - The direct-dispatch harness.
  * @param prompt - The prompt.
  * @returns The added context, joined.
  */
 async function enterPrompt(harness: ModuleHarness, prompt: string): Promise<string> {
-  const result = await handleMailPromptSubmit(harness.port, { prompt, permission_mode: 'default' } as never,
-    (async () => ({})) as unknown as Next<'classic.UserPromptSubmit'>)
+  const result = await handleOwnPromptEntry(harness.port, { prompt, permission_mode: 'default' } as never, (async () => ({})) as unknown as Next<'classic.UserPromptSubmit'>)
   return (result.additionalContext ?? []).join('\n')
 }
 
@@ -166,17 +187,18 @@ test('a reload after the handoff document is written still clears and continues 
   expect({ commands: world.commands, prompts: continuations(world) }).toEqual({ commands: ['handoff', 'clear'], prompts: [continuationFor(documentPath)] })
 })
 
-// contract: an automatic handoff a reload interrupted after its document was written completes and tells its coordinator it continued from that document
-test('an automatic handoff adopted after a reload tells its coordinator it continued', async (_$, on) => {
-  const { harness } = arrange(arrangeUnit(on).world)
+// contract: an automatic handoff a reload interrupted after its document was written completes, with one /clear and one continuation, and owes the notice that it continued from that document
+test('an automatic handoff adopted after a reload completes and owes the notice that it continued', async (_$, on) => {
+  const { world } = arrangeUnit(on)
+  const { harness } = arrange(world)
   await bindHandoff(harness, true)
   await writeHandoffDocument(harness, documentPath)
-  harness.world.files.set(documentPath, 'Continue.')
+  world.files.set(documentPath, 'Continue.')
   await reloadModule(harness)
   await completeTurn(harness)
-  const notices = readBox(harness.world, mailBox('coordinator-coord'), 'new').map(mail => mail.body).filter(body => body.includes(`continued in a new session from ${documentPath}`))
-  expect({ commands: harness.world.commands, prompts: continuations(harness.world), notices: notices.length })
-    .toEqual({ commands: ['handoff', 'clear'], prompts: [continuationFor(documentPath)], notices: 1 })
+  expect({ commands: world.commands, prompts: continuations(world), notice: world.sessions.get('next')?.handoffNotice }).toEqual({
+    commands: ['handoff', 'clear'], prompts: [continuationFor(documentPath)], notice: { kind: 'continued', key: world.sessions.get('sid')?.claim?.key, document: documentPath },
+  })
 })
 
 // contract: a document written at the path the /handoff arguments name, a Write no load heard, completes a handoff adopted after a reload
@@ -274,34 +296,40 @@ test('a reload before the document\'s Write completes once the new load hears th
   expect({ commands: harness.world.commands, prompts: continuations(harness.world) }).toEqual({ commands: ['handoff', 'clear'], prompts: [continuationFor(documentPath)] })
 })
 
-// contract: an adopted /handoff turn's Stop, dispatched through handleStop with no turn start heard since the reload, is not blocked and takes no mail; mail stays held past the turn's end and is delivered once the continuation enters
-test('an adopted /handoff turn\'s Stop is not blocked and takes no mail', async (_$, on) => {
-  const { harness } = arrange(arrangeUnit(on).world)
+// contract: an adopted /handoff turn's Stop, dispatched through handleStop with no turn start heard since the reload, is not blocked though the unit's Verify is stale, while a later turn's is; op 1 answers the mail frozen from the adoption, with the /handoff turn's id until that turn's end, until the continuation enters
+test('an adopted /handoff turn\'s Stop is not blocked, and op 1 answers its mail frozen until the continuation enters', async (_$, on) => {
+  const { harness } = arrange(createStaleUnit(on))
   await bindHandoff(harness)
   await reloadModule(harness)
-  deliver(harness.world, 'm1', 'Hello.')
+  const turnId = harness.turns.last
+  // why: the core holds a Stop for a stale Verify only once the turn called a tool, as the /handoff turn does to write its document.
+  noteToolCall({ tool: 'Write' })
   const block = await stop(harness)
+  const adopted = await readHold(harness)
   await writeHandoffDocument(harness, documentPath)
   await completeTurn(harness)
-  const afterEnd = await stop(harness)
-  const unread = readBox(harness.world, unitBox, 'new').length
-  const entered = await enterPrompt(harness, continuations(harness.world)[0] ?? '')
-  expect({ block, afterEnd, unread, prompts: continuations(harness.world).length, delivered: entered.includes('Hello.'), left: readBox(harness.world, unitBox, 'new').length })
-    .toEqual({ block: '', afterEnd: '', unread: 1, prompts: 1, delivered: true, left: 0 })
+  const ended = await readHold(harness)
+  await enterPrompt(harness, continuations(harness.world)[0] ?? '')
+  const entered = await readHold(harness)
+  await startTurn(harness)
+  noteToolCall({ tool: 'Read' })
+  expect({ block, adopted, ended, entered, isLaterHeld: (await stop(harness)).includes('Verify is stale') }).toEqual({
+    block: '', adopted: { mailFrozen: true, handoffTurnId: turnId }, ended: { mailFrozen: true, handoffTurnId: null }, entered: { mailFrozen: false, handoffTurnId: null }, isLaterHeld: true,
+  })
 })
 
-// contract: a Stop the new load hears while its session start still runs finds the adopted handoff, so it is not blocked and takes no mail
-test('a Stop heard before the reloaded session start completes takes no mail', async (_$, on) => {
-  const world = arrangeUnit(on).world
+// contract: a Stop the new load hears while its session start still runs finds the adopted handoff, so it is not blocked though the unit's Verify is stale, and op 1 already answers the mail frozen with the /handoff turn's id
+test('a Stop heard before the reloaded session start completes is not blocked, and op 1 already answers the adopted turn', async (_$, on) => {
+  const world = createStaleUnit(on)
   const base = createTestPort(world)
-  const early = { isArmed: false, block: 'not heard', unread: -1 }
+  const early = { isArmed: false, block: 'not heard', hold: null as Hold | null }
   const { harness } = arrange(world, {
     updateProcessState: async change => {
       if (early.isArmed) {
         early.isArmed = false
-        deliver(world, 'm1', 'Hello.')
+        noteToolCall({ tool: 'Write' })
         early.block = await stop(harness)
-        early.unread = readBox(world, unitBox, 'new').length
+        early.hold = await readHold(harness)
       }
       return base.updateProcessState(change)
     },
@@ -309,23 +337,22 @@ test('a Stop heard before the reloaded session start completes takes no mail', a
   await bindHandoff(harness)
   early.isArmed = true
   await reloadModule(harness)
-  expect({ block: early.block, unread: early.unread, afterStart: await stop(harness), left: readBox(world, unitBox, 'new').length })
-    .toEqual({ block: '', unread: 1, afterStart: '', left: 1 })
+  expect({ block: early.block, hold: early.hold, afterStart: await stop(harness) })
+    .toEqual({ block: '', hold: { mailFrozen: true, handoffTurnId: harness.turns.last }, afterStart: '' })
 })
 
 for (const event of ['start', 'end'] as const) {
-  // contract: when no load hears the adopted /handoff turn's end, the next turn start or turn end with another id fails the handoff naming the document, and the next Stop delivers the mail that waits
-  test(`a turn ${event} with another id fails an adopted handoff whose end went unheard`, async (_$, on) => {
+  // contract: when no load hears the adopted /handoff turn's end, the next turn start or turn end with another id fails the handoff naming the document, and op 1 then answers the mail not frozen and no /handoff turn
+  test(`a turn ${event} with another id fails an adopted handoff whose end went unheard, and frees its mail`, async (_$, on) => {
     const { harness } = arrange(arrangeUnit(on).world)
     await bindHandoff(harness)
     await writeHandoffDocument(harness, documentPath)
     await reloadModule(harness)
+    const adopted = await readHold(harness)
     if (event === 'start') await startTurn(harness)
     else await completeTurn(harness, 'other')
-    deliver(harness.world, 'm1', 'Hello.')
-    const block = await stop(harness)
-    expect({ document: readReason(harness.world).includes(documentPath), delivered: block.includes('Hello.'), commands: harness.world.commands })
-      .toEqual({ document: true, delivered: true, commands: ['handoff'] })
+    expect({ isFrozen: adopted?.mailFrozen, document: readReason(harness.world).includes(documentPath), freed: await readHold(harness), commands: harness.world.commands })
+      .toEqual({ isFrozen: true, document: true, freed: { mailFrozen: false, handoffTurnId: null }, commands: ['handoff'] })
   })
 }
 
@@ -362,31 +389,6 @@ test('a reload between /clear and the continuation fails the handoff naming its 
   await completeTurn(harness)
   expect({ document: readReason(harness.world, 'next').includes(documentPath), commands: harness.world.commands, prompts: continuations(harness.world) })
     .toEqual({ document: true, commands: ['handoff', 'clear'], prompts: [] })
-})
-
-// contract: a reload while the carried unit's spawn record is rebound keeps the new load's failure naming the document, and the replaced load submits no continuation
-test('a reload during the carried unit\'s rebind keeps the new load\'s failure', async (_$, on) => {
-  const world = arrangeUnit(on).world
-  const base = createTestPort(world)
-  const armed = { isOn: false }
-  const { harness } = arrange(world, {
-    files: {
-      ...base.files,
-      read: async path => {
-        if (armed.isOn && world.chat.id === 'next' && path.endsWith('/spawn/1.json')) {
-          armed.isOn = false
-          await reloadModule(harness)
-        }
-        return base.files.read(path)
-      },
-    },
-  })
-  await bindHandoff(harness, true)
-  await writeHandoffDocument(harness, documentPath)
-  armed.isOn = true
-  await completeTurn(harness)
-  expect({ isArmed: armed.isOn, document: readReason(world, 'next').includes(documentPath), prompts: continuations(world) })
-    .toEqual({ isArmed: false, document: true, prompts: [] })
 })
 
 // contract: a carry-over cleanup that fails after the continuation was submitted leaves no handoff failure on either chat

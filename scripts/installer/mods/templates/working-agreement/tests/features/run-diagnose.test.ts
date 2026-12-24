@@ -1,26 +1,22 @@
 import { expect } from 'claude-code/testing'
 import { test } from '../support/kit'
 import { noFlow, diagnosed, diagnosisComment } from '../support/builders'
-import { declareFlow } from '../support/helpers'
 import { argv } from '../support/run'
-import { buildScope, createWorld, markSpawned, scopeFile } from '../support/world'
+import { createWorld } from '../support/world'
 import type { Checkout, Options } from '../support/world'
 
-for (const [session, reason] of [[noFlow, 'No unit declared'], [{ flow: 'close-out' }, 'no Diagnose step']] as const) {
-  test(`run refuses outside Diagnose: ${reason}`, async ($, on) => {
-    const { sessions } = createWorld(on, { branch: 'fix' }, { session })
-    const result = await $.tool.call({ tool: 'mcp__working-agreement__run', argv })
-    expect(result.result).toContain(reason)
-    expect(result.isError).not.toBe(true)
-    expect(sessions.get('sid')?.units.flatMap(unit => unit.runs)).toEqual([])
-  })
-}
+test('run refuses with no unit declared', async ($, on) => {
+  const { sessions } = createWorld(on, { branch: 'fix' }, { session: noFlow })
+  const result = await $.tool.call({ tool: 'mcp__working-agreement__run', argv })
+  expect(result.result).toContain('No unit declared')
+  expect(result.isError).not.toBe(true)
+  expect(sessions.get('sid')?.units.flatMap(unit => unit.runs)).toEqual([])
+})
 
 for (const flow of ['small-feature', 'close-out']) {
-  test(`a delegated unit's run in ${flow} runs queued and records no Diagnose evidence`, async ($, on) => {
+  // contract: in a flow with no Diagnose step, any unit's run runs queued and records no Diagnose evidence, with no delegation read
+  test(`a unit's run in ${flow} runs queued and records no Diagnose evidence`, async ($, on) => {
     const world = createWorld(on, { branch: 'fix' }, { session: { flow }, spawnCode: 7, spawnOutput: 'tail' })
-    markSpawned(world, [1])
-    world.files.set(scopeFile('coord'), buildScope('coord', [1]))
     const result = await $.tool.call({ tool: 'mcp__working-agreement__run', argv })
     expect(result.result).toContain('Run fail')
     expect(result.result).toContain('tail')
@@ -137,17 +133,4 @@ test('run discards evidence when the command changes worktree content and names 
   const result = await $.tool.call({ tool: 'mcp__working-agreement__run', argv })
   expect(result.result).toContain('no record written. Changed paths: "src/a.ts"')
   expect(sessions.get('sid')?.units[0]?.runs).toEqual([])
-})
-
-// contract: outside Diagnose the run tool judges the delegation from native parents read fresh, and an unreadable one refuses the run, naming the read, with nothing run or recorded
-test('a run outside Diagnose is refused, naming the read, when a declared sub-issue\'s native parent cannot be read', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat', isDirty: true, tree: 'feat-tree' }, { session: noFlow,
-    gh: args => args.some(arg => arg.includes('{number parent{')) ? { exitCode: 1, stderr: 'HTTP 502' } : undefined })
-  markSpawned(world, [1])
-  world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-  await declareFlow($, 'small-feature', [1, 11])
-  const result = (await $.tool.call({ tool: 'mcp__working-agreement__run', argv: ['./check'] })).result
-  expect(result).toContain('Run refused: whether this unit is delegated could not be read (the ancestor chain of #11 on GitHub is unreadable: ')
-  expect(result).toContain('nothing was run or recorded; call run again once GitHub answers, or send blocked.')
-  expect(world.sessions.get('sid')?.units[0]?.runs ?? []).toEqual([])
 })

@@ -28,6 +28,8 @@ export interface QueuedRun {
   facts?: Pick<CallFacts, 'command' | 'commandEnded'>
   /** Called before each command spawns, once the dispatch's signal has not stopped it. */
   onCommand?: (index: number) => void
+  /** Runs every command whatever an earlier one ended with, until one reaches the deadline, as a gate's top does; left out, the run stops at the first that did not pass. */
+  isFailSlow?: boolean
 }
 
 /** A command that ran to its end or its deadline, with its outcome. */
@@ -39,7 +41,7 @@ interface QueuedCancelled { kind: 'cancelled'; start: StartFact }
 /** The turn's holder process ended before or while a command ran. */
 interface QueuedLockLost { kind: 'lock lost'; start: StartFact }
 
-/** Every command ran, up to and including the first that did not pass. */
+/** Every command ran, up to and including the first that did not pass, or, fail-slow, until the deadline passed. */
 interface QueuedRan { kind: 'ran'; start: StartFact; commands: QueuedCommand[] }
 
 /** How a queued run ended; start tells whether a command started, the highest over its commands. */
@@ -56,7 +58,7 @@ export async function refreshQueueView(port: EnginePort, reads?: ViewReads): Pro
 }
 
 /**
- * Runs the commands in order under a held Verify turn until one does not pass, the dispatch is cancelled or the lock is lost; a throw from
+ * Runs the commands in order under a held Verify turn until one does not pass (every one when fail-slow), the dispatch is cancelled or the lock is lost; a throw from
  * a command propagates unchanged.
  * @param port - The engine calls.
  * @param run - The commands, their context, the dispatch's signal and the held turn.
@@ -79,8 +81,11 @@ export async function runQueuedCommands(port: EnginePort, run: QueuedRun): Promi
     const result = execution.run
     if (result.kind === 'cancelled') return { kind: 'cancelled', start: state.start }
     const outcome = verifyOutcome(result, minutes)
+    // why: past the deadline after a red, a fail-slow run starts nothing more, and that unstarted command judges nothing, so the red stands.
+    if (result.start === 'unspawned' && ran.some(command => command.outcome.kind !== 'pass')) break
     ran.push({ argv, execution, outcome })
-    if (outcome.kind !== 'pass') break
+    // why: the deadline is shared by every command, so once one reaches it the rest could only time out too.
+    if (outcome.kind === 'timeout' || (outcome.kind !== 'pass' && !run.isFailSlow)) break
   }
   return { kind: 'ran', start: state.start, commands: ran }
 }

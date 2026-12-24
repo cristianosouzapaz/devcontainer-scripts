@@ -1,15 +1,15 @@
-import type { CommandRunResult, On, PromptOrigin, SkillPromptArgs, ToolCallResult } from 'claude-code'
+import type { CommandRunResult, On, PromptOrigin, SkillPromptArgs, ToolCallArgs, ToolCallResult } from 'claude-code'
 import { expect } from 'claude-code/testing'
 import type { Engine, MockClock, Mounted } from 'claude-code/testing'
 import type { FlowStepState, FlowView } from '../../types'
 import type { EnginePort } from '../../hooks/core/engine-port'
 import { locatePosition } from '../../hooks/core/position'
-import { readGit } from '../../hooks/core/repository'
+import { readGit } from '../../hooks/core/repository-pure'
 import type { GitState } from '../../hooks/lib/git'
 import { readSession } from '../../hooks/core/session-records'
-import { buildPullRequest, verifyFile } from './builders'
+import { buildPullRequest, coreToolNames, verifyFile } from './builders'
 import { keyWidth } from '../../hooks/ui/theme'
-import { common, createTestPort, dispatchCommand, root } from './world'
+import { appendMessage, common, createTestPort, dispatchCommand, handoffTurnText, root } from './world'
 import type { Checkout, Options, World } from './world'
 
 /** What a flow test hands the delivery: its checkout and GitHub answers to change, its clock, the views published and the user's terminal approval. */
@@ -18,7 +18,7 @@ interface DeliveryFixture { git: Checkout; options: Options; clock: MockClock; v
 // why: the engine types leave out the timer globals, yet only real time is charged to a hook's ten-second budget.
 declare function setTimeout(handler: () => void, delayMs: number): unknown
 
-interface PaneOptions { columns?: number; rows?: number; requestId?: string; title?: string }
+interface PaneOptions { columns?: number; rows?: number; offset?: number; requestId?: string; title?: string }
 
 /** Holds what the pane and the herdr sidebar last showed: the pane's current step with its symbol, and the sidebar's step token. */
 export interface Surfaces { pane?: string; sidebar?: string }
@@ -29,8 +29,14 @@ export interface DrawnNode { type?: string; props?: Record<string, unknown>; chi
 /** What the model reads of a tool call. */
 export interface ToolOutcome { text: string; isError: boolean; deny?: string }
 
+/** The kit's model-call counter, so each tool use the kit plays gets an id of its own. */
+const modelCalls = { next: 0 }
+
 /** The environment of a session inside herdr, where every re-read reports the sidebar tokens. */
 export const inside = { HERDR_ENV: '1', HERDR_PANE_ID: 'pane id' }
+
+/** The session id of issue 12's unit, as the tests that spawn it record it. */
+export const unitSession = 'unit-12'
 
 /** The words every refusal or row names a failed root read with. */
 export const rootUnreadable = 'the repository root is unreadable'
@@ -60,11 +66,11 @@ export function takeDraft(world: Pick<World, 'box'>): string {
 }
 
 /**
- * Starts the session as every real session starts before its first prompt: the mod registers its tools there, and holds its own prompts until it has.
+ * Starts the session as a person's session starts before its first prompt: the mod registers its tools there, and holds its own prompts until it has.
  * @param $ - The engine.
  * @returns Once the start ran.
  */
-export const startSession = async ($: Engine): Promise<void> => { await $.session.start({ cwd: root, surface: null, isInteractive: false }) }
+export const startSession = async ($: Engine): Promise<void> => { await $.session.start({ cwd: root, surface: null, isInteractive: true }) }
 
 /**
  * Reads the Flow pane as `/flow status` prints it.
@@ -102,19 +108,6 @@ export const enterOwnPrompt = async ($: Engine, prompt: string): Promise<string>
  */
 export const peerPrompt = (...texts: string[]): string =>
   texts.map(text => `<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="peer" from-mode="prompting">\n${text}\n</cross-session-message>`).join('\n')
-
-/**
- * Enters the nudge of the world's latest send as the peer prompt it wakes its receiver with.
- *
- * @param $ - The test's engine.
- * @param world - The world, whose latest send is the nudge.
- * @returns The context it entered with, joined, or '' when there is none.
- */
-export const enterNudge = async ($: Engine, world: Pick<World, 'sends'>): Promise<string> => {
-  const sent = world.sends.at(-1)
-  if (!sent) throw new Error('no nudge was sent')
-  return enterOwnPrompt($, peerPrompt(sent.text))
-}
 
 /**
  * Names the step the prompt context calls current.
@@ -156,14 +149,21 @@ export const declareFlow = ($: Engine, id: string, issues: number[] = [], agentI
   $.tool.call({ tool: 'mcp__working-agreement__declare_flow', flow: id, issues, ...(agentId ? { agentId } : {}) })
 
 /**
+ * Names a tool as the engine does, under the prefix of the plugin that registers it.
+ * @param tool - The tool's bare name.
+ * @returns The core's name of a core tool, the delegation layer's of any other.
+ */
+const nameModTool = (tool: string): string => `mcp__working-agreement${(coreToolNames as readonly string[]).includes(tool) ? '' : '-delegation'}__${tool}`
+
+/**
  * Calls one of the mod's tools.
  * @param $ - The test's engine.
- * @param tool - The tool's name after the mod's prefix.
+ * @param tool - The tool's name after its plugin's prefix: the core's for a core tool, else the delegation layer's.
  * @param args - The call's arguments.
  * @returns What the model reads: the text, whether it is an error, and any deny.
  */
 export async function callModTool($: Engine, tool: string, args: object = {}): Promise<ToolOutcome> {
-  const result = await $.tool.call({ tool: `mcp__working-agreement__${tool}`, ...args } as never)
+  const result = await $.tool.call({ tool: nameModTool(tool), ...args } as never)
   return { text: result.text ?? String(result.result ?? ''), isError: result.isError === true, ...(result.deny ? { deny: result.deny } : {}) }
 }
 
@@ -191,15 +191,56 @@ export const startSkill = async ($: Engine, skill: string, source: SkillPromptAr
 }
 
 /**
+ * Plays one model message: the loop's context gains one assistant message carrying every call's tool use, then each call runs in order
+ * with its own id, so a guard reading the context finds the message that carries its call. A subagent's first message opens its context.
+ * @param $ - The test's engine.
+ * @param world - The world whose contexts the message lands in.
+ * @param calls - The tool calls the message carries.
+ * @param agentId - The loop, absent for the main one.
+ * @returns Each call's answer, in order.
+ */
+export async function callModel($: Engine, world: World, calls: readonly ToolCallArgs[], agentId?: string): Promise<ToolCallResult[]> {
+  const loop = `${world.chat.id}/${agentId ?? ''}`
+  if (agentId !== undefined && !world.transcripts.has(loop)) appendMessage(world.transcripts, loop, { role: 'user', content: [{ type: 'text', text: 'the task' }] })
+  // why: the test engine keeps a tool_use_id the test passes (kit probe on 2.1.329, issuecomment-7614649589), which a kit test pins.
+  const ids = calls.map(() => `toolu_kit_${modelCalls.next += 1}`)
+  appendMessage(world.transcripts, loop, { role: 'assistant', content: calls.map((call, index) => {
+    const { tool, ...input } = call as { tool: string } & Record<string, unknown>
+    return { type: 'tool_use' as const, id: ids[index]!, name: tool, input }
+  }) })
+  const answers: ToolCallResult[] = []
+  for (const [index, call] of calls.entries()) {
+    const answer = await $.tool.call({ ...call, tool_use_id: ids[index], ...(agentId === undefined ? {} : { agentId }) } as ToolCallArgs)
+    answers.push(answer)
+    // why: the engine raises a Skill call's skill.prompt with the installed text; a hook's $ cannot, so the model's own engine does it here.
+    const skill = call.tool === 'Skill' && answer.deny === undefined ? String((call as { skill?: unknown }).skill).split(':').pop() : undefined
+    const text = skill ? world.files.get(`${await world.boundaries.readClaudeDir()}/skills/${skill}/SKILL.md`) : undefined
+    if (skill && text !== undefined) await $.skill.prompt({ skill, text: text.replace(/^---\n[\s\S]*?\n---\n/, '').trimStart(), source: 'userSettings' })
+  }
+  return answers
+}
+
+/**
+ * Starts ponytail in a loop with a model Skill call, so its text stands in that loop's context as it does after a real start.
+ * @param $ - The test's engine.
+ * @param world - The world.
+ * @param agentId - The loop, absent for the main one.
+ * @returns Once the skill's text is in the context.
+ */
+export const startPonytail = async ($: Engine, world: World, agentId?: string): Promise<void> => {
+  await callModel($, world, [{ tool: 'Skill', skill: 'ponytail' }], agentId)
+}
+
+/**
  * Mounts the stored pane view without requesting another refresh.
  * @param $ - The test engine.
- * @param options - Dimensions and pane identity varied by the scenario.
+ * @param options - Dimensions, scroll offset and pane identity varied by the scenario.
  * @returns The mounted terminal pane.
  */
 export function mountPane($: Engine, options: PaneOptions = {}): Promise<Mounted<'terminal', 'Pane'>> {
-  const { columns = 80, rows = 50, requestId = 'working-agreement', title = 'Flow' } = options
+  const { columns = 80, rows = 50, offset = 0, requestId = 'working-agreement', title = 'Flow' } = options
   return $.ui.mount({ plugin: 'working-agreement', surface: 'terminal', component: 'Pane', requestId,
-    props: { title, isFocused: true, bodyColumns: columns, placement: 'dock', scroll: { offset: 0, bodyRows: rows }, view: {} },
+    props: { title, isFocused: true, bodyColumns: columns, placement: 'dock', scroll: { offset, bodyRows: rows }, view: {} },
     viewport: { columns, rows },
   })
 }
@@ -281,10 +322,10 @@ export function readSurfaces(world: World): Surfaces {
 }
 
 /**
- * Reads one keyed row of `/flow status`.
- * @param status - The status text.
+ * Reads one keyed row of `/flow status` or `/flow report`.
+ * @param status - The text.
  * @param key - The row's key.
- * @returns The row, or empty when the status has none.
+ * @returns The row, or empty when the text has none.
  */
 export const readStatusRow = (status: string | undefined, key: string): string => (status ?? '').split('\n').find(line => line.startsWith(key)) ?? ''
 
@@ -306,16 +347,6 @@ export function releaseVerifyHolder(world: World, root = common): void {
   const lock = `${root}/working-agreement/locks/verify`
   const holder = world.hostLocks.queues.get(lock)?.find(ticket => ticket.id === 'holder/0')
   if (holder) world.hostLocks.end(lock, holder)
-}
-
-/**
- * Resolves a revision in the world's repository.
- * @param world - The world.
- * @param revision - The revision.
- * @returns The commit, empty when it does not resolve.
- */
-export async function readRevision(world: World, revision: string): Promise<string> {
-  return (await createTestPort(world).processes.run(['git', 'rev-parse', '--verify', '--quiet', revision], { timeoutMs: 5000 })).stdout
 }
 
 /**
@@ -371,33 +402,6 @@ export async function outlastBudget<T>(world: World, call: Promise<T>): Promise<
   releaseVerifyHolder(world)
   while (!state.isSettled && Date.now() - started < 60_000) { await world.clock.advance(1000); await waitReal(100) }
   return call
-}
-
-/**
- * Makes another session hold the repository's spawn lock, as a spawn, close or retirement does while it runs.
- * @param world - The test world.
- */
-export function holdSpawnLock(world: World): void {
-  world.hostLocks.seed(`${common}/working-agreement/locks/spawn`, 'holder')
-}
-
-/**
- * Waits until a holder the test started queues behind the held spawn lock, so a test drives the wait without settling across it.
- * @param world - The test world.
- * @returns Once the holder waits in the queue.
- */
-export function awaitSpawnWaiter(world: World): Promise<void> {
-  return world.hostLocks.queued(`${common}/working-agreement/locks/spawn`)
-}
-
-/**
- * Ends the other session's hold on the spawn lock that holdSpawnLock made, as its process ending would.
- * @param world - The test world.
- */
-export function releaseSpawnLock(world: World): void {
-  const lock = `${common}/working-agreement/locks/spawn`
-  const holder = world.hostLocks.queues.get(lock)?.find(ticket => ticket.id === 'holder')
-  if (holder) world.hostLocks.end(lock, holder)
 }
 
 /**
@@ -475,4 +479,34 @@ export async function settleWhileClockRuns<T>(world: World, pending: Promise<T>,
   }
   await step(seconds)
   return watched
+}
+
+/**
+ * Moves the world's chat to a session, as a turn of that session would run.
+ * @param world - The world.
+ * @param sessionId - The session to become.
+ */
+export const become = (world: World, sessionId: string): void => { world.chat.id = sessionId }
+
+/**
+ * Runs `/flow handoff` in the world's chat through its /handoff turn, its `/clear` and the carry-over and rebind.
+ * @param $ - The engine.
+ * @param world - The world.
+ */
+export async function handOffChat($: Engine, world: World): Promise<void> {
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 't' })
+  await $.tool.call({ tool: 'Write', file_path: '/tmp/handoff.md', content: 'Continue.' })
+  await endTurn($)
+  await world.clock.settle()
+}
+
+/**
+ * Refreshes the world's chat's issue facts through `/flow status`, which syncs them with GitHub.
+ * @param $ - The engine.
+ */
+export async function syncIssues($: Engine): Promise<void> {
+  await runFlowCommand($, 'status')
 }

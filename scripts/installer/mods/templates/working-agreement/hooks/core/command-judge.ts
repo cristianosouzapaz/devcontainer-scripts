@@ -1,10 +1,17 @@
 import { isGitCommit } from '../domain/bash-guards-commits'
+import { judgeApprovalBash, judgeHeredocBash, judgeReservedFlowBash } from '../domain/bash-guards-flow'
+import { judgeIssueBash } from '../domain/bash-guards-github'
+import { judgeRecordsBash } from '../domain/bash-guards-records'
 import { judgeClosedList, quoteArgv, resolutionKey } from '../domain/closed-list'
 import type { Resolution } from '../domain/closed-list'
 import { reachesGit } from '../domain/shell-walk'
 import type { GitAliases } from '../domain/shell-walk'
 import { runProcess } from '../lib/process'
+import { readCallerSocket } from './caller-socket'
 import type { EnginePort } from './engine-port'
+
+/** An early guard's deny, and whether it is a write guard's, which a copy that is not live words as its own refusal. */
+export interface EarlyDeny { deny: string; isWriteGuard: boolean }
 
 // why: each round resolves one `git reset` or `git checkout` operand; a line holds few, and a bound keeps a pathological one from looping.
 const maxResolutions = 8
@@ -98,4 +105,23 @@ export function denyClosedListArgv(port: EnginePort, argv: readonly string[]): P
  */
 export async function runsGitCommit(port: EnginePort, command: string): Promise<boolean> {
   return isGitCommit(command, needsAliases(command) ? await readAliases(port) : {})
+}
+
+/**
+ * Judges a Bash command by the guards that come before the closed list: the user's approval and `/flow` steps, an early-ending heredoc, a
+ * raw issue write and a records write; the delegation layer defers to them, so they keep their precedence over its own.
+ * @param port - The engine calls.
+ * @param command - The command.
+ * @returns The deny, or undefined when none matches.
+ */
+export async function judgeEarlyBash(port: EnginePort, command: string): Promise<EarlyDeny | undefined> {
+  // why: the Verify config approval and the user's /flow steps are the user's, from their own terminal, in every session: no agent command names the script or types a step.
+  const approvalDeny = judgeApprovalBash(command) ?? judgeReservedFlowBash(command, await readCallerSocket(port))
+  if (approvalDeny) return { deny: approvalDeny, isWriteGuard: true }
+  // why: a heredoc that ends early runs the rest of its body as shell, in any session.
+  const heredocDeny = judgeHeredocBash(command)
+  if (heredocDeny) return { deny: heredocDeny, isWriteGuard: false }
+  // why: every GitHub issue write goes through the issue tools, which check its fields; a raw one is refused before it runs; the records, the mailbox among them, are written only through the mod's own code, a best effort.
+  const writeDeny = judgeIssueBash(command) ?? judgeRecordsBash(command)
+  return writeDeny ? { deny: writeDeny, isWriteGuard: true } : undefined
 }

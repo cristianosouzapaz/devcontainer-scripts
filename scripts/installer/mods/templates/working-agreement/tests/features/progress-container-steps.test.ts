@@ -1,6 +1,7 @@
 import { expect } from 'claude-code/testing'
 
 import { listUnsettledUnder, readSettleContext } from '../../hooks/core/hierarchy'
+import { resolveUnitBranch } from '../../hooks/core/unit-state'
 import { layoutProgress } from '../../hooks/ui/progress-layout'
 import { coordinator } from '../support/builders'
 import { inside } from '../support/helpers'
@@ -75,7 +76,7 @@ async function moveTo(world: World, live: { github: { answer: ReturnType<typeof 
  */
 async function unsettledIn(world: World, issues: number[]): Promise<number[]> {
   const port = createTestPort(world)
-  const context = await readSettleContext(port)
+  const context = await readSettleContext(port, issue => resolveUnitBranch(port, issue))
   if (!context.isOk) throw new Error(context.error)
   const unsettled = await listUnsettledUnder(port, issues, trunk, context.value)
   if (!unsettled.isOk) throw new Error(unsettled.error)

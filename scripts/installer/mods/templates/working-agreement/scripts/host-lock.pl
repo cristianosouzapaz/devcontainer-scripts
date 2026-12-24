@@ -1,9 +1,12 @@
-# Holds one of the mod's host locks: a kernel flock on a permanent lock file, taken first come, first served through a
-# queue of ticket files that each waiter keeps flocked for as long as it lives. The lock dies with its holder, so no
-# reader ever judges a lock by its age.
+# Holds one of the mod's host locks: one of its N slots, each a kernel flock on a permanent slot file `<lock>.s<k>`, taken first
+# come, first served through a queue of ticket files that each waiter keeps flocked for as long as it lives. A slot dies with its
+# holder, so no reader ever judges a lock by its age.
 #
-#   perl host-lock.pl wait <lock> <id> [--wait <s>] [--watch <dir>] [--kill-group <file>] [--renames]
-#       Queues for the lock under <id> and holds it until this process ends. Prints `pid <pid>` first, so its caller can end it
+#   perl host-lock.pl wait <lock> <id> [--slots <n>] [--wait <s>] [--watch <dir>] [--kill-group <file>] [--renames]
+#       Queues for one of the lock's <n> slots (default 1) under <id> and holds it until this process ends. Only the head, the first
+#       live ticket that holds no slot, takes one, and only while fewer than its own <n> slot files are flocked: a waiter is never
+#       overtaken, and a count lowered below the holders admits nobody until fewer than that many hold. It takes the lowest free k,
+#       then marks its ticket with it. Prints `pid <pid>` first, so its caller can end it
 #       with SIGTERM, then, with --renames, `ticket <path>`, its ticket, then one line per event: `pos <n> <m>` (n-th of m in the queue), `locked`,
 #       `timeout` (the wait ran out before the lock), and `poke`
 #       (the watched directory's entries changed, or, while it waits for the lock, a second passed with no other poke). It ends when its parent is gone, on SIGTERM, SIGINT or SIGHUP,
@@ -14,13 +17,20 @@
 #       request still present once this process ended was never acted on. A request file
 #       `<ticket>.ln`, of the same shape, hard-links the source to the target, never over an existing one, and prints `linked` or
 #       `link-failed <reason>`. A rename of the ticket onto itself is a ping: answered only while this process holds the lock.
-#       With --kill-group, a holder that ends stops the process group whose id the file holds before it lets the lock go,
-#       so a command its dead session started never overlaps the next holder's.
+#       With --kill-group, a holder writes a pointer `<lock>.s<k>.kg` beside its slot file naming the group record file before it prints `locked`; once it
+#       ends it stops that group (group-stop.pl) before it lets the lock go, so a command its dead session started never overlaps
+#       the next holder's, and removes the pointer once the group is proven gone. When it is not, it prints
+#       `group-survived <pgid> <reason>` and keeps the pointer.
+#       Any holder that takes a slot whose pointer exists first stops the group it names: once that group is gone it removes the
+#       dead run's working files and the pointer; otherwise it prints `group-unknown <pgid> <reason>` once, leaves that slot refused
+#       and takes another, ending without the lock only once all <n> are refused. A head also reaps every unflocked slot k >= <n>
+#       that carries a pointer, naming a refused one the same way, never waiting on it.
 #   perl host-lock.pl list <lock>
-#       Prints the live queue, one `<state> <id>` line per ticket: while the lock is held, `held` and the ticket its holder marked
-#       first, with an empty id while no live ticket carries the mark; then `wait` for the others, in arrival order.
+#       Prints the live queue: one `held <id>` line per flocked slot file, in slot order, naming the live ticket marked with that
+#       slot, or an empty id while none is; then `wait <id>` for every other live ticket, in arrival order. A slot counts as held
+#       by its flock alone, so one whose ticket vanished stays held.
 #   perl host-lock.pl held <lock>
-#       Prints the holder's id and exits 0 while the lock is held; exits 1 while it is free.
+#       Prints one holder id per flocked slot, as list does, and exits 0 while any slot is held; exits 1 while none is.
 #
 # Only perl-base modules are used. Nothing forks, and perl opens every fd above stderr close-on-exec, so no child ever
 # inherits the lock. The lock lives on a local filesystem: flock over a network filesystem is not supported.
@@ -28,6 +38,13 @@ use strict;
 use warnings;
 use Fcntl qw(:flock O_RDWR O_CREAT O_EXCL);
 use POSIX qw(EEXIST ENOENT);
+use File::Basename qw(basename dirname);
+
+BEGIN {
+	my $dir = dirname(__FILE__);
+	$dir = "./$dir" unless $dir =~ m{^/};
+	require "$dir/group-stop.pl";
+}
 
 # why: an orphan check, a poke and a lock attempt each wait at most this long, so a dead parent frees the lock within about a second.
 my $tick = 0.25;
@@ -37,10 +54,7 @@ my $rename_tick = 0.01;
 # why: a watched state can change with no entry renamed, a file rewritten in place, so a waiter is poked at least this often to read it again.
 my $heartbeat_ticks = 4;
 
-# why: a group stopped with SIGTERM gets this many 50 ms looks, time for its log readers to flush, before SIGKILL.
-my $kill_grace_ticks = 40;
-
-my %state = (ticket => undef, staged => undef, kill_group => undef, is_locked => 0);
+my %state = (ticket => undef, staged => undef, kill_group => undef, pointer => undef, slot => undef, slot_handle => undef);
 
 # fail <message>: prints the message on stderr and exits 2.
 sub fail {
@@ -87,7 +101,7 @@ sub next_sequence {
 	return $value;
 }
 
-# read_ticket <handle>: reads a ticket's id, its first line, and whether its second line marks it as the holder's.
+# read_ticket <handle>: reads a ticket's id, its first line, and the slot its second line marks it as holding, or undef.
 sub read_ticket {
 	my ($handle) = @_;
 	seek($handle, 0, 0);
@@ -95,10 +109,10 @@ sub read_ticket {
 	my $mark = <$handle> // '';
 	chomp $id;
 	chomp $mark;
-	return ($id, $mark eq 'held');
+	return ($id, $mark =~ /^held (\d+)$/ ? $1 : undef);
 }
 
-# live_tickets <queue> <own>: lists the live tickets in arrival order as [name, id, is_holder] triples, removing each one whose owner is gone.
+# live_tickets <queue> <own>: lists the live tickets in arrival order as [name, id, slot] triples, slot undef for a waiter, removing each one whose owner is gone.
 # Notes: a ticket nobody holds a flock on belongs to a process that ended, so it is removed at once, with no age judgement.
 sub live_tickets {
 	my ($queue, $own) = @_;
@@ -114,7 +128,7 @@ sub live_tickets {
 	for my $name (@names) {
 		my $path = "$queue/$name";
 		if (defined $own && $name eq $own->{name}) {
-			push @live, [$name, $own->{id}, $state{is_locked}];
+			push @live, [$name, $own->{id}, $state{slot}];
 			next;
 		}
 		my $handle = open_rw($path, 0);
@@ -133,18 +147,40 @@ sub live_tickets {
 	return @live;
 }
 
-# is_held <lock>: tells whether some process holds the lock, without waiting for it.
-sub is_held {
+# slot_indexes <lock>: lists the k of every slot file the lock has, in order.
+sub slot_indexes {
 	my ($lock) = @_;
-	my $handle = open_rw($lock, 0);
-	# why: a lock file never made has no holder; any other error leaves the holder unknown, which is never a free lock.
+	my $dir;
+	# why: a directory never made holds no slot; any other error leaves the holders unknown, which is never a free lock.
+	if (!opendir($dir, dirname($lock))) {
+		return () if $! == ENOENT;
+		fail('cannot read ' . dirname($lock) . ": $!");
+	}
+	my $base = basename($lock);
+	my @indexes = sort { $a <=> $b } map { /^\Q$base\E\.s(\d+)$/ ? $1 : () } readdir($dir);
+	closedir($dir);
+	return @indexes;
+}
+
+# is_slot_held <lock> <k>: tells whether some process holds the slot, without waiting for it.
+sub is_slot_held {
+	my ($lock, $slot) = @_;
+	my $path = "$lock.s$slot";
+	my $handle = open_rw($path, 0);
+	# why: a slot file never made has no holder; any other error leaves the holder unknown, which is never a free slot.
 	if (!$handle) {
 		return 0 if $! == ENOENT;
-		fail("cannot open $lock: $!");
+		fail("cannot open $path: $!");
 	}
 	my $is_free = flock($handle, LOCK_SH | LOCK_NB);
 	close($handle);
 	return !$is_free;
+}
+
+# held_slots <lock>: lists the k of every flocked slot file, in order, this process's own included.
+sub held_slots {
+	my ($lock) = @_;
+	return grep { (defined $state{slot} && $_ == $state{slot}) || is_slot_held($lock, $_) } slot_indexes($lock);
 }
 
 # take_ticket <lock> <id>: joins the queue with a flocked ticket, staged under a name no sweep reads, then renamed into place.
@@ -177,25 +213,44 @@ sub signature {
 	return $names;
 }
 
-# kill_group <file>: stops the process group whose id the file holds, SIGTERM first, then SIGKILL past the grace.
-sub kill_group {
-	my ($path) = @_;
-	open(my $handle, '<', $path) or return;
-	my $text = <$handle> // '';
+# write_pointer <pointer> <record>: names the held work's group record beside the lock, written whole by a rename.
+sub write_pointer {
+	my ($pointer, $record) = @_;
+	open(my $handle, '>', "$pointer.tmp") or fail("cannot write $pointer.tmp: $!");
+	print {$handle} "$record\n";
+	close($handle) or fail("cannot write $pointer.tmp: $!");
+	rename("$pointer.tmp", $pointer) or fail("cannot write $pointer: $!");
+}
+
+# reap <slot file>: stops the group a dead holder's pointer beside the slot file names, then removes its run's working files and the pointer.
+# Returns: nothing once the pointer is gone or never existed, or (<pgid>, <reason>) while its group is not proven gone.
+# Notes: only a record under the mod's runs directory, beside this lock's records directory, is acted on; any other is unknown.
+sub reap {
+	my ($slot_file) = @_;
+	my $pointer = "$slot_file.kg";
+	open(my $handle, '<', $pointer) or return ();
+	my $record = <$handle> // '';
 	close($handle);
-	return unless $text =~ /^\s*(\d+)\s*$/ && $1 > 1;
-	my $group = $1;
-	kill('TERM', -$group) or return;
-	for (1 .. $kill_grace_ticks) {
-		return unless kill(0, -$group);
-		select(undef, undef, undef, 0.05);
-	}
-	kill('KILL', -$group);
+	chomp $record;
+	my $runs = dirname(dirname($slot_file)) . '/runs';
+	return ('-', "its pointer $pointer names $record, not a group record under $runs") unless $record =~ /\.pgid$/ && dirname($record) eq $runs;
+	my ($outcome, $pgid, $reason) = GroupStop::stop($record);
+	return ($pgid, "$reason (pointer $pointer)") unless $outcome eq 'gone';
+	GroupStop::remove_run_files($record);
+	unlink $pointer;
+	return ();
 }
 
 # cleanup: stops the held work's command group, removes this process's ticket; the kernel drops the flocks as the process exits.
 sub cleanup {
-	kill_group($state{kill_group}) if $state{is_locked} && defined $state{kill_group};
+	if (defined $state{slot} && defined $state{kill_group}) {
+		my ($outcome, $pgid, $reason) = GroupStop::stop($state{kill_group});
+		if ($outcome eq 'gone') {
+			GroupStop::remove_run_files($state{kill_group});
+			unlink $state{pointer} if defined $state{pointer};
+		}
+		else { local $SIG{PIPE} = 'IGNORE'; print STDOUT "group-survived $pgid $reason\n" }
+	}
 	$state{kill_group} = undef;
 	unlink $state{staged} if defined $state{staged};
 	unlink $state{ticket}{path}, "$state{ticket}{path}.mv", "$state{ticket}{path}.ln" if defined $state{ticket};
@@ -217,7 +272,7 @@ sub parse_options {
 			$options{renames} = 1;
 			next;
 		}
-		fail("unknown option $name") unless $name =~ /^--(wait|watch|kill-group)$/;
+		fail("unknown option $name") unless $name =~ /^--(wait|watch|kill-group|slots)$/;
 		fail("$name needs a value") unless @_;
 		$options{$1} = shift;
 	}
@@ -257,12 +312,14 @@ sub wait_mode {
 	fail('wait needs <lock> <id>') unless defined $id && length $id;
 	fail('an id is one line') if $id =~ /\n/;
 	my $options = parse_options(@rest);
+	my $slots = $options->{slots} // 1;
+	fail('--slots needs an integer of at least 1') unless $slots =~ /^\d+$/ && $slots >= 1;
 	$state{kill_group} = $options->{'kill-group'};
 	my $parent = getppid();
 	$SIG{$_} = \&finish for qw(TERM INT HUP PIPE);
 	$| = 1;
 	say_line("pid $$");
-	my $lock_handle = open_rw($lock, 1) or fail("cannot open $lock: $!");
+	my %refused;
 	my $own = take_ticket($lock, $id);
 	say_line("ticket $own->{path}") if $options->{renames};
 	my $started = time();
@@ -299,13 +356,21 @@ sub wait_mode {
 			$shown = $position;
 			say_line($position);
 		}
-		if ($index == 0 && flock($lock_handle, LOCK_EX | LOCK_NB)) {
-			# why: readers name the holder by this mark, never by arrival order, which a ticket re-created under a lower number breaks.
+		my ($head) = grep { !defined $live[$_][2] } 0 .. $#live;
+		my $slot = $head == $index ? take_slot($lock, $slots, \%refused) : undef;
+		# why: only the slots this waiter may take count, so a refused slot at or above its count never ends a waiter that has a free one.
+		finish() if !defined $slot && (grep { $_ < $slots } keys %refused) >= $slots;
+		if (defined $slot) {
+			if (defined $options->{'kill-group'}) {
+				write_pointer("$lock.s$slot.kg", $options->{'kill-group'});
+				$state{pointer} = "$lock.s$slot.kg";
+			}
+			# why: readers name each slot's holder by this mark, never by arrival order, which a ticket re-created under a lower number breaks.
 			seek($own->{handle}, 0, 2);
-			print {$own->{handle}} "held\n";
+			print {$own->{handle}} "held $slot\n";
 			$own->{handle}->flush();
 			$is_locked = 1;
-			$state{is_locked} = 1;
+			$state{slot} = $slot;
 			say_line('locked');
 			next;
 		}
@@ -317,32 +382,75 @@ sub wait_mode {
 	}
 }
 
-# holder_index <live>: names the index of the live ticket its holder marked, or undef while none carries the mark.
-sub holder_index {
-	my @live = @_;
-	my ($marked) = grep { $live[$_][2] } 0 .. $#live;
-	return $marked;
+# take_slot <lock> <n> <refused>: takes the lowest slot below n that is neither flocked nor refused, while fewer than n slot files
+# are flocked, reaping each pointer it meets first; returns its k, or undef while none is free.
+# Notes: the slot's flock is kept for the life of this process. A slot whose pointer's group is not proven gone is refused: its
+# line is printed once, and this waiter never takes it while its pointer stays. Unflocked slots at or above n are reaped too, never waited on.
+sub take_slot {
+	my ($lock, $slots, $refused) = @_;
+	# why: a pointer removed by hand, the documented recovery, makes its slot available again.
+	delete $refused->{$_} for grep { !-e "$lock.s$_.kg" } keys %$refused;
+	my @held = held_slots($lock);
+	return undef unless @held < $slots;
+	my %is_held = map { $_ => 1 } @held;
+	for my $slot (grep { $_ >= $slots && !$is_held{$_} && !$refused->{$_} } slot_indexes($lock)) {
+		my @report = reap_free_slot($lock, $slot);
+		next unless @report;
+		$refused->{$slot} = 1;
+		say_line("group-unknown $report[0] $report[1]");
+	}
+	for my $slot (0 .. $slots - 1) {
+		next if $refused->{$slot} || $is_held{$slot};
+		my $handle = open_rw("$lock.s$slot", 1) or fail("cannot open $lock.s$slot: $!");
+		next unless flock($handle, LOCK_EX | LOCK_NB);
+		my @report = reap("$lock.s$slot");
+		if (@report) {
+			close($handle);
+			$refused->{$slot} = 1;
+			say_line("group-unknown $report[0] $report[1]");
+			next;
+		}
+		$state{slot_handle} = $handle;
+		return $slot;
+	}
+	return undef;
 }
 
-# list_mode <lock>: prints the live queue, the holder first.
+# reap_free_slot <lock> <k>: reaps a pointer beside a slot this waiter will never take, holding the slot's flock while it does.
+# Returns: nothing once the pointer is gone or absent or the slot is held, or (<pgid>, <reason>) while its group is not proven gone.
+sub reap_free_slot {
+	my ($lock, $slot) = @_;
+	return () unless -e "$lock.s$slot.kg";
+	my $handle = open_rw("$lock.s$slot", 0) or return ();
+	return () unless flock($handle, LOCK_EX | LOCK_NB);
+	my @report = reap("$lock.s$slot");
+	close($handle);
+	return @report;
+}
+
+# slot_holders <lock> <live>: names the holder of each flocked slot, in slot order, by the live ticket marked with it or an empty id.
+sub slot_holders {
+	my ($lock, @live) = @_;
+	my %by_slot = map { defined $_->[2] ? ($_->[2] => $_->[1]) : () } @live;
+	return map { $by_slot{$_} // '' } held_slots($lock);
+}
+
+# list_mode <lock>: prints the live queue, the holders first.
 sub list_mode {
 	my ($lock) = @_;
 	my @live = live_tickets("$lock.q", undef);
-	my $is_held = is_held($lock);
-	my $holder = $is_held ? holder_index(@live) : undef;
-	# why: a held lock is never listed as free, even while no live ticket names its holder.
-	say_line('held ' . (defined $holder ? $live[$holder][1] : '')) if $is_held;
-	say_line("wait $live[$_][1]") for grep { !defined $holder || $_ != $holder } 0 .. $#live;
+	# why: a held slot is never listed as free, even while no live ticket names its holder.
+	say_line("held $_") for slot_holders($lock, @live);
+	say_line("wait $_->[1]") for grep { !defined $_->[2] } @live;
 	exit 0;
 }
 
-# held_mode <lock>: prints the holder's id while the lock is held, empty while no live ticket names it.
+# held_mode <lock>: prints each held slot's holder id, empty while no live ticket names it, and exits 1 while none is held.
 sub held_mode {
 	my ($lock) = @_;
-	exit 1 unless is_held($lock);
-	my @live = live_tickets("$lock.q", undef);
-	my $holder = holder_index(@live);
-	say_line(defined $holder ? $live[$holder][1] : '');
+	my @holders = slot_holders($lock, live_tickets("$lock.q", undef));
+	exit 1 unless @holders;
+	say_line($_) for @holders;
 	exit 0;
 }
 

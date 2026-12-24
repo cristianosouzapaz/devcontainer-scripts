@@ -1,6 +1,6 @@
-import type { SessionContextBreakdown, SessionContextUsage } from 'claude-code'
-import type { Next } from 'claude-code'
+import type { SessionContextBreakdown, SessionContextUsage, Next } from 'claude-code'
 import { handoffResumeLead, isLongSession, startHandoff } from '../../hooks/features/handoff'
+import { rowKinds } from '../../hooks/domain/rows'
 import { writeHandoffDocument } from '../support/auto-handoff-run'
 import { createFeaturePort } from '../../hooks/core/feature-port'
 import { handleTurnComplete, handleTurnStart } from '../../hooks/handlers/turn'
@@ -9,20 +9,12 @@ import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { test } from '../support/kit'
-import { callModTool, endTurn, enterNudge, failRootRead, rootUnreadable, enterOwnPrompt, readCurrentStep, readFlowStatus, readPromptContext, runFlowCommand, startSession, startSkill } from '../support/helpers'
-import { freshParents, readDelegation } from '../../hooks/core/delegation-coverage'
-import { sendMail } from '../../hooks/core/mailbox'
-import { awaitSpawnWaiter, holdSpawnLock, releaseSpawnLock } from '../support/helpers'
-import { createModuleHarness, newProcess, reloadModule } from '../support/reload'
-import { buildScope, createGate, createTestPort, createWorld, markSpawned, records, root, scopeFile, seedDelegation, testEpoch } from '../support/world'
+import { advanceTicks, endTurn, enterOwnPrompt, failRootRead, readCurrentStep, readFlowStatus, readPromptContext, rootUnreadable, runFlowCommand, startSession, startSkill } from '../support/helpers'
+import { callNoun, nounCaller } from '../support/noun-caller'
+import { createModuleHarness, newProcess } from '../support/reload'
+import { createGate, createWorld, records, root, handoffTurnText } from '../support/world'
 import type { Options, World } from '../support/world'
-import { unitAt } from '../support/mail'
-import { handoffTurnText } from '../support/world'
-
-
-/** The spawn lock's file. */
-const spawnLock = `${records}/locks/spawn`
-
+import type { WorkingAgreementFlow } from '../../types'
 
 // contract: /flow handoff whose /handoff turn writes one document clears, then submits exactly one prompt of the mod, the continuation
 test('a handoff whose /handoff turn leaves one document clears and continues from it in a new session', async ($, on) => {
@@ -52,8 +44,7 @@ test('the pane\'s c continues in a new session with exactly one prompt, the cont
   await world.clock.settle()
   await handleTurnStart(harness.port, { text: handoffTurnText(harness.world), turnId: 'h1' } as never, (async () => ({ turnId: 'h1' })) as unknown as Next<'turn.start'>)
   await writeHandoffDocument(harness)
-  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'h1' } as never,
-    (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
+  await handleTurnComplete(harness.port, { reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'h1' } as never, (async () => ({ text: '' })) as unknown as Next<'turn.complete'>)
   await world.clock.settle()
   expect({ commands: world.commands, atClear: atClear.prompts, prompts: world.prompts })
     .toEqual({ commands: ['handoff', 'clear'], atClear: 0, prompts: [`${handoffResumeLead}/tmp/handoff.md. Read it first, then follow its suggested skills.`] })
@@ -72,15 +63,18 @@ test('a handoff cancelled with /flow handoff cancel runs no /clear', async ($, o
   expect(commands).toEqual(['handoff'])
 })
 
-// contract: a handoff started while a turn runs waits for its own /handoff turn: the live turn's end and its writes are not the handoff's
-test('a handoff started mid-turn is armed only by the next turn, so the live turn\'s end neither fails nor takes it', async ($, on) => {
+// contract: a handoff typed while a turn runs is refused and starts nothing; run once the turn ends, it starts and completes on its own /handoff turn
+test('a handoff typed mid-turn is refused, and run after the turn ends it starts and completes on its own turn', async ($, on) => {
   const world = createWorld(on, { branch: 'feat', isDirty: true })
   const { commands, prompts, clock, sessions } = world
   await $.turn.start({ text: 'work', turnId: 'w' })
-  await runFlowCommand($, 'handoff')
+  expect((await runFlowCommand($, 'handoff')).text).toContain('Run it again once the turn ends.')
   await clock.settle()
+  expect({ handoff: sessions.get('sid')?.handoff, commands: [...commands] }).toEqual({ handoff: undefined, commands: [] })
   await $.tool.call({ tool: 'Write', file_path: '/tmp/notes.md', content: 'Not the handoff.' })
   await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'w' })
+  await clock.settle()
+  await runFlowCommand($, 'handoff')
   await clock.settle()
   expect(sessions.get('sid')?.handoff?.state).toBe('running')
   expect(commands).toEqual(['handoff'])
@@ -203,17 +197,6 @@ test('handoff continues the previous identity and its mirror evidence in the new
   expect(await enterOwnPrompt($, resume)).toContain('current step: Code')
 })
 
-/** The spawn record of an issue. */
-const spawnFile = (issue: number): string => `${records}/spawn/${issue}.json`
-
-/**
- * Reads the session an issue's spawn record names.
- * @param world - The world.
- * @param issue - The issue.
- * @returns The recorded session id, or undefined.
- */
-const readRecordedSession = (world: World, issue: number): unknown => (JSON.parse(world.files.get(spawnFile(issue)) ?? '{}') as Record<string, unknown>).sessionId
-
 /**
  * Builds a unit at Code of a Fix whose handoff clears into the chat ids given, one per `/clear`.
  * @param on - The test's hook registration.
@@ -233,21 +216,28 @@ function arrangeHandoff(on: Parameters<typeof createWorld>[0], ids: string[] = [
 }
 
 /**
+ * Builds a unit whose cleared chat starts blank and stays so, as every write of it that carries the unit or a handoff misses until the
+ * fault is disarmed.
+ * @param on - The test's hook registration.
+ * @param fault - Whether those writes miss.
+ * @returns The world.
+ */
+const arrangeBlankChat = (on: Parameters<typeof createWorld>[0], fault: { isArmed: boolean }): World =>
+  arrangeHandoff(on, ['next'], { missSessionWrite: value => fault.isArmed && value.sessionId === 'next' && !!(value.unit ?? value.handoff) })
+
+/**
  * Runs `/flow handoff` through its /handoff turn, its `/clear` and the carry-over.
  * @param $ - The engine.
  * @param world - The world.
- * @param afterWrite - Changes the records once the document is written, before the turn ends, as another process does then.
- * @param settled - Waits for what follows the turn's end; a settle by default.
  */
-async function handOff($: Engine, world: World, afterWrite?: () => void, settled = (): Promise<void> => world.clock.settle()): Promise<void> {
+async function handOff($: Engine, world: World): Promise<void> {
   await runFlowCommand($, 'handoff')
   await world.clock.settle()
   await startSkill($, 'handoff')
   await $.turn.start({ text: handoffTurnText(world), turnId: 't' })
   await $.tool.call({ tool: 'Write', file_path: '/tmp/handoff.md', content: 'Continue.' })
-  afterWrite?.()
   await endTurn($)
-  await settled()
+  await world.clock.settle()
 }
 
 /**
@@ -261,233 +251,359 @@ const readHandoffReason = (world: World, id = 'next'): string | undefined => {
   return handoff?.state === 'failed' ? handoff.reason : undefined
 }
 
-// contract: a delegated unit's handoff rebinds its spawn record to the new session, every other field kept, so the new session is the delegated unit, and a second handoff rebinds again
-test('a delegated unit\'s handoff leaves its spawn record naming the new session, which delegation then finds, and a second handoff rebinds again', async ($, on) => {
-  const world = arrangeHandoff(on, ['next', 'third'])
-  world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-  const record = { isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId: 'sid', assignId: 'a1', startedAt: '2026-01-01T00:00:00.000Z', base: 'main', future: { kept: true } }
-  world.files.set(spawnFile(1), JSON.stringify(record))
-  await handOff($, world)
-  expect(world.sessions.get('next')?.unit).toEqual({ branch: 'feature', issues: [1] })
-  expect(readHandoffReason(world)).toBeUndefined()
-  expect(JSON.parse(world.files.get(spawnFile(1)) ?? '{}')).toEqual({ ...record, sessionId: 'next', predecessors: ['sid'] })
-  expect(await readDelegation(createTestPort(world), [1], freshParents(true))).toMatchObject({ kind: 'found', value: { sessionId: 'coord' } })
-  await handOff($, world)
-  expect(JSON.parse(world.files.get(spawnFile(1)) ?? '{}')).toEqual({ ...record, sessionId: 'third', predecessors: ['sid', 'next'] })
-  expect(await readDelegation(createTestPort(world), [1], freshParents(true))).toMatchObject({ kind: 'found', value: { sessionId: 'coord' } })
-})
+/**
+ * Enters the handoff's continuation, as the engine enters the mod's own prompt, after which mail flows again.
+ * @param $ - The engine.
+ * @param world - The world.
+ * @returns The context it entered with, joined.
+ */
+const enterContinuation = ($: Engine, world: World): Promise<string> => enterOwnPrompt($, world.prompts.findLast(text => text.startsWith(handoffResumeLead)) ?? '')
 
-// contract: a handoff's rebind of a unit whose spawn record carries a dispatched close names the new session and keeps that dispatched close unchanged
-test('a handoff rebinds a unit whose close is unconfirmed, keeping its dispatched close unchanged', async ($, on) => {
-  const world = arrangeHandoff(on)
-  world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-  const closeDispatched = { since: '2026-01-01T00:00:00.000Z', workspaceId: 'w1', origin: 'merge' }
-  const record = { isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId: 'sid', closeDispatched }
-  world.files.set(spawnFile(1), JSON.stringify(record))
-  await handOff($, world)
-  expect(JSON.parse(world.files.get(spawnFile(1)) ?? '{}')).toEqual({ ...record, sessionId: 'next', predecessors: ['sid'] })
-})
+/**
+ * Reads this chat's handoff as op 1 answers it to another plugin. The test loads `nounCaller`.
+ * @param $ - The engine.
+ * @returns The answer's `handoff` field.
+ */
+const askHandoff = async ($: Engine): Promise<WorkingAgreementFlow['handoff']> =>
+  (await callNoun($, 'flow', { form: 'session', fields: ['handoff'] }) as WorkingAgreementFlow).handoff
 
-// contract: mail waiting for a delegated unit is delivered at its handoff's continuation prompt, and mail that arrives later nudges the continued session, whose nudge prompt delivers it
-test('after a delegated unit\'s handoff, waiting mail enters with the continuation prompt and later mail nudges the continued session', async ($, on) => {
-  const world = arrangeHandoff(on)
-  seedDelegation(world, 'coord', [1])
-  await handOff($, world)
-  // why: a /clear starts the cleared chat's session, which registers its tick.
-  await startSession($)
-  // why: the coordinator's session writes the mail, so the nudge goes to the continued session.
-  const port = { ...createTestPort(world), readSessionId: async () => 'coord' }
-  const coordinatorMail = (body: string): Promise<unknown> => sendMail(port, { kind: 'inform', to: unitAt(1), issue: 1, body, from: 'coordinator-coord' })
-  await coordinatorMail('Waiting since the handoff.')
-  const resume = world.prompts.find(text => text.startsWith('Continue from the handoff document'))!
-  expect(await enterOwnPrompt($, resume)).toContain('Waiting since the handoff.')
-  await $.turn.start({ text: resume, turnId: 'r' })
-  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'r' })
-  await world.clock.settle()
-  await coordinatorMail('Arrived while idle.')
-  expect(world.sends.at(-1)?.to).toBe(world.chat.id)
-  expect(await enterNudge($, world)).toContain('Arrived while idle.')
-})
-
-// contract: a handoff of a unit no scope covers moves only its own spawn record to the new session; no delegation, no other session's mailbox and no other record changes, and the handoff completes
-test('an undelegated unit\'s handoff moves only its own spawn record, gains no delegation and completes', async ($, on) => {
-  const world = arrangeHandoff(on)
-  markSpawned(world, [1])
-  world.files.set(spawnFile(2), JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId: 'other' }))
-  const other = world.files.get(spawnFile(2))
-  await handOff($, world)
-  expect(JSON.parse(world.files.get(spawnFile(1)) ?? '{}')).toEqual({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId: 'next', mailEpoch: testEpoch(1), predecessors: ['sid'] })
-  expect(world.files.get(spawnFile(2))).toBe(other)
-  expect([...world.files.keys()].filter(path => path.startsWith(`${records}/delegation/`))).toEqual([])
-  expect(await readDelegation(createTestPort(world), [1], freshParents(true))).toEqual({ kind: 'absent' })
-  expect(readHandoffReason(world)).toBeUndefined()
-})
-
-for (const [name, record, reason] of [['missing', undefined, 'the file does not exist'], ['naming a third session', 'third', 'it names session third']] as const) {
-  // contract: a delegated handoff whose spawn record is missing or names a third session leaves it untouched, says this session is not the unit with the file to check, and is not completed
-  test(`a delegated handoff whose spawn record is ${name} is confirmed unchanged and not completed`, async ($, on) => {
-    const world = arrangeHandoff(on)
-    world.files.set(scopeFile('coord'), buildScope('coord', [1]))
-    if (record) markSpawned(world, [1], record)
-    const before = world.files.get(spawnFile(1))
-    await handOff($, world)
-    expect(world.files.get(spawnFile(1))).toBe(before)
-    expect(readHandoffReason(world)).toBe(`cleared and carried #1; its spawn record ${spawnFile(1)} was not changed (${reason}), so this session is not #1's delegated unit; check that file`)
-  })
+/**
+ * Expects the chat to owe its failure's notice once: op 4 settles it, as another plugin does once it told whom the notice is for, and two
+ * ticks later none is owed again. The test loads `nounCaller`.
+ * @param $ - The engine.
+ * @param world - The world.
+ * @param key - The failed handoff's key.
+ */
+async function expectOwedOnce($: Engine, world: World, key: string): Promise<void> {
+  const readNotice = (): unknown => world.sessions.get(world.chat.id)?.handoffNotice
+  expect(readNotice()).toEqual({ kind: 'failed', key, reason: readHandoffReason(world, world.chat.id) })
+  expect(await callNoun($, 'step', { form: 'settle', notice: key })).toEqual({ kind: 'settled' })
+  await advanceTicks(world, 2)
+  expect(readNotice()).toBeUndefined()
 }
 
-// contract: a spawn record the rebind cannot read leaves whether it names the new session unknown, with the file and the error, and the handoff is not completed
-test('a spawn record the rebind cannot read shows the unknown Handoff row and no completed handoff', async ($, on) => {
+// contract: a handoff failure the cleared chat cannot record, as when its unit's declaration cannot be read there, leaves the record showing no failure and is logged with both errors, and no rejection goes unhandled
+test('a handoff failure the cleared chat cannot record is logged with both errors', async ($, on) => {
   const options: Options = {}
   const world = arrangeHandoff(on, ['next'], options)
-  seedDelegation(world, 'coord', [1])
+  // why: armed in the cleared chat only, so the handoff reads its unit record and what follows its /clear meets the fault.
+  options.failRead = path => path.startsWith(`${records}/u/`) && world.chat.id === 'next'
+  await handOff($, world)
+  expect(readHandoffReason(world)).toBeUndefined()
+  expect(world.logs.some(entry => /the handoff failed \(.+\), and recording that failure failed too \(.+\)/s.test(entry.text))).toBe(true)
+})
+
+// contract: a handoff failure whose writes all failed is recorded by the first tick after the fault clears, and its notice is owed once under the handoff's key
+test('a handoff failure that could not be recorded is recorded by the next tick once the fault clears, owing one notice', { plugins: [nounCaller] }, async ($, on) => {
+  const options: Options = {}
+  const world = arrangeHandoff(on, ['next'], options)
+  await startSession($)
+  options.failRead = path => path.startsWith(`${records}/u/`) && world.chat.id === 'next'
+  await handOff($, world)
+  expect(world.logs.some(entry => entry.text.includes('and recording that failure failed too ('))).toBe(true)
+  options.failRead = () => false
+  await advanceTicks(world, 1)
+  await expectOwedOnce($, world, world.sessions.get('sid')?.claim?.key ?? '')
+})
+
+// contract: a carry-over whose cleared chat stays blank while its write, the takeover's and the takeover's retry all fail keeps the takeover, so the first tick after the fault clears leaves the chat with the unit, the failure in its carry-over wording and its notice, owed once
+test('a takeover that cannot be written after /clear is taken over by the tick once the fault clears, owing one notice', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeBlankChat(on, fault)
+  await startSession($)
+  await handOff($, world)
+  expect(world.sessions.get('next')?.unit ?? null).toBeNull()
+  fault.isArmed = false
+  await advanceTicks(world, 1)
+  expect({ unit: world.sessions.get('next')?.unit, reason: readHandoffReason(world)?.startsWith('the carry-over failed after /clear (') })
+    .toEqual({ unit: { branch: 'feature', issues: [1] }, reason: true })
+  await expectOwedOnce($, world, world.sessions.get('sid')?.claim?.key ?? '')
+})
+
+// contract: a handoff failure kept because its write failed is dropped, logged, at /flow handoff cancel, so the next handoff's tick leaves that run running, and op 1 answers its mail frozen
+test('a kept handoff failure is dropped at cancel, and the tick leaves the next handoff running with mail frozen', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  // why: a missed write reaches the mod as a write that keeps losing, while a throwing store hook is skipped by the engine.
+  const world = arrangeHandoff(on, ['next'], { missSessionWrite: value => fault.isArmed && value.handoff?.state === 'failed' })
+  await startSession($)
   await runFlowCommand($, 'handoff')
   await world.clock.settle()
   await startSkill($, 'handoff')
   await $.turn.start({ text: handoffTurnText(world), turnId: 't' })
-  await $.tool.call({ tool: 'Write', file_path: '/tmp/handoff.md', content: 'Continue.' })
-  options.failRead = path => path === spawnFile(1)
+  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 't' })
+  await world.clock.settle()
+  expect(world.logs.some(entry => entry.text.includes('and recording that failure failed too ('))).toBe(true)
+  fault.isArmed = false
+  await runFlowCommand($, 'handoff cancel')
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  await advanceTicks(world, 1)
+  expect(world.sessions.get('sid')?.handoff?.state).toBe('running')
+  expect(await askHandoff($)).toMatchObject({ kind: 'found', value: { mailFrozen: true } })
+  expect(world.logs.filter(entry => entry.text.includes('is dropped unrecorded: the handoff was cancelled'))).toHaveLength(1)
+})
+
+for (const shape of [{ name: 'in the session that started the unit', isCarried: false }, { name: 'in a session an earlier handoff carried here', isCarried: true }]) {
+  // contract: a handoff failure whose write missed is recorded by the next tick with the trail its first write had, in the session that started the unit and in one an earlier handoff carried here alike, whose own origin is no other handoff, and its notice is owed once
+  test(`a missed handoff failure is recorded by the next tick with its trail, ${shape.name}, owing one notice`, { plugins: [nounCaller] }, async ($, on) => {
+    const chat = shape.isCarried ? 'next' : 'sid'
+    const fault = { isArmed: false }
+    const world = arrangeHandoff(on, ['next'], { missSessionWrite: value => fault.isArmed && value.sessionId === chat && value.handoff?.state === 'failed' })
+    await startSession($)
+    if (shape.isCarried) {
+      await handOff($, world)
+      await enterContinuation($, world)
+    }
+    fault.isArmed = true
+    await runFlowCommand($, 'handoff')
+    await world.clock.settle()
+    await startSkill($, 'handoff')
+    await $.turn.start({ text: handoffTurnText(world), turnId: 't2' })
+    await $.tool.call({ tool: 'Write', file_path: '/tmp/draft.md', content: 'Draft.' })
+    await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 't2' })
+    await world.clock.settle()
+    const missed = world.sessions.get(chat)?.handoff
+    expect(missed?.state).toBe('running')
+    fault.isArmed = false
+    await advanceTicks(world, 1)
+    expect(readHandoffReason(world, chat)).toMatch(/^turn interrupted; trail: .*heard Write \/tmp\/draft\.md/)
+    await expectOwedOnce($, world, missed?.key ?? '')
+  })
+}
+
+// contract: a takeover kept because its write failed is dropped, logged, once a carry-over landed first in its chat and submitted its continuation, whose record the tick leaves as it is
+test('a kept takeover meets a carry-over that landed first, and the tick drops it, leaving the record', async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeBlankChat(on, fault)
+  await startSession($)
+  await handOff($, world)
+  fault.isArmed = false
+  const key = world.sessions.get('sid')?.claim?.key ?? ''
+  const landed = { ...world.sessions.get('next')!, unit: { branch: 'feature', issues: [1] }, carried: key,
+    handoffNotice: { kind: 'pending' as const, key, document: '/tmp/handoff.md', isAutomatic: false, isSubmitted: true as const } }
+  world.seedChat('next', landed)
+  await advanceTicks(world, 1)
+  expect({ handoff: world.sessions.get('next')?.handoff, notice: world.sessions.get('next')?.handoffNotice })
+    .toEqual({ handoff: undefined, notice: landed.handoffNotice })
+  expect(world.logs.filter(entry => entry.text.includes(`the kept failure of handoff ${key} is dropped unrecorded: the chat's record no longer allows the takeover`))).toHaveLength(1)
+})
+
+// contract: a handoff failure kept in its chat is dropped, logged, once the chat's record shows another handoff with its own key, which keeps its run, its record and the mail freeze op 1 answers, and that handoff's own failure is then recorded, its notice in place of the older handoff's pending one
+test('a kept handoff failure meets another handoff on its chat, and the tick drops it, leaving that handoff running with mail frozen', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeHandoff(on, ['next'], {
+    missSessionWrite: value => fault.isArmed && value.sessionId === 'next' && value.handoff?.state === 'failed',
+    beforePromptSubmit: text => {
+      if (text.startsWith(handoffResumeLead)) throw new Error('prompt failed')
+    },
+  })
+  await startSession($)
+  await handOff($, world)
+  const first = world.sessions.get('next')?.handoffNotice?.key ?? ''
+  expect(world.sessions.get('next')?.handoffNotice?.kind).toBe('pending')
+  fault.isArmed = false
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  const running = world.sessions.get('next')?.handoff
+  expect(running?.state === 'running' && running.key !== first).toBe(true)
+  await advanceTicks(world, 1)
+  expect(world.sessions.get('next')?.handoff).toEqual(running)
+  expect(await askHandoff($)).toMatchObject({ kind: 'found', value: { mailFrozen: true } })
+  expect(world.logs.filter(entry => entry.text.includes(`the kept failure of handoff ${first} is dropped unrecorded: `))).toHaveLength(1)
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 'tb' })
+  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 'tb' })
+  await world.clock.settle()
+  expect(readHandoffReason(world)).toMatch(/^turn interrupted/)
+  expect(world.sessions.get('next')?.handoffNotice).toMatchObject({ kind: 'failed', key: running?.key })
+})
+
+/**
+ * Builds a unit whose carry-over into `next` lands and submits its continuation, while the settle of its pending notice right after
+ * misses until the fault is disarmed.
+ * @param on - The test's hook registration.
+ * @param fault - Whether the settle's write misses; armed by the continuation's submit.
+ * @returns The world.
+ */
+function arrangeMissedSettle(on: Parameters<typeof createWorld>[0], fault: { isArmed: boolean }): World {
+  // why: a manual handoff's settle is the first write of the cleared chat that leaves it with no notice.
+  return arrangeHandoff(on, ['next'], {
+    missSessionWrite: value => fault.isArmed && value.sessionId === 'next' && !value.handoffNotice,
+    beforePromptSubmit: text => {
+      if (text.startsWith(handoffResumeLead)) fault.isArmed = true
+    },
+  })
+}
+
+// contract: a carried chat whose pending notice the carry-over could not settle has it settled by the next tick, logged, never only at the next session start
+test('a carried chat whose settle misses once has its pending notice settled by the next tick', async ($, on) => {
+  const fault = { isArmed: false }
+  const world = arrangeMissedSettle(on, fault)
+  await startSession($)
+  await handOff($, world)
+  const notice = world.sessions.get('next')?.handoffNotice
+  expect(notice?.kind === 'pending' && notice.isSubmitted).toBe(true)
+  fault.isArmed = false
+  await advanceTicks(world, 1)
+  expect(world.sessions.get('next')?.handoffNotice).toBeUndefined()
+  expect(world.logs.filter(entry => entry.text.includes(`the pending notice of handoff ${notice?.key ?? ''} is not settled (`))).toHaveLength(1)
+})
+
+// contract: a session id read that fails once after the continuation was submitted never fails the handoff: its pending notice is settled, and op 1 answers no failure, no notice and no correction, so nothing is owed to a coordinator
+test('a session id read that fails once after the continuation is submitted fails nothing, and nothing is owed', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: false }
+  const world = arrangeHandoff(on, ['next'], {
+    beforeSessionId: () => {
+      if (!fault.isArmed) return
+      fault.isArmed = false
+      throw new Error('session id lost')
+    },
+    beforePromptSubmit: text => {
+      if (text.startsWith(handoffResumeLead)) fault.isArmed = true
+    },
+  })
+  await startSession($)
+  await handOff($, world)
+  await advanceTicks(world, 2)
+  const saved = world.sessions.get('next')
+  expect({ isReadLost: !fault.isArmed, handoff: saved?.handoff?.state, notice: saved?.handoffNotice }).toEqual({ isReadLost: true, handoff: undefined, notice: undefined })
+  expect(await askHandoff($)).toMatchObject({ kind: 'found', value: { state: null, notice: null, correction: null } })
+})
+
+// contract: a carried chat whose pending notice is still unsettled records a later handoff's failure at once, and that failure's own notice, in place of the pending one, is owed once
+test('a carried chat whose settle missed records a later interrupted handoff at once, owing its notice alone', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: false }
+  const world = arrangeMissedSettle(on, fault)
+  await startSession($)
+  await handOff($, world)
+  fault.isArmed = false
+  expect(world.sessions.get('next')?.handoffNotice?.kind).toBe('pending')
+  await enterContinuation($, world)
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  const key = world.sessions.get('next')?.handoff?.key ?? ''
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 'ta' })
+  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 'ta' })
+  await world.clock.settle()
+  expect(readHandoffReason(world)).toMatch(/^turn interrupted/)
+  await expectOwedOnce($, world, key)
+})
+
+// contract: a handoff failure kept in its carried chat is dropped, logged, once that chat started a newer handoff whose own failure was recorded and its notice settled through op 4 before any tick; that failure stays, and no notice is owed again
+test('a kept handoff failure meets a newer handoff\'s failure already settled, and the tick drops it, leaving that failure', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeHandoff(on, ['next'], {
+    missSessionWrite: value => fault.isArmed && value.sessionId === 'next' && value.handoff?.state === 'failed',
+    beforePromptSubmit: text => {
+      if (text.startsWith(handoffResumeLead)) throw new Error('prompt failed')
+    },
+  })
+  await startSession($)
+  await handOff($, world)
+  const first = world.sessions.get('next')?.handoffNotice?.key ?? ''
+  fault.isArmed = false
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 'tb' })
+  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 0, isAborted: true, turnId: 'tb' })
+  await world.clock.settle()
+  const failed = world.sessions.get('next')?.handoff
+  expect(readHandoffReason(world)).toMatch(/^turn interrupted/)
+  await expectOwedOnce($, world, failed?.key ?? '')
+  expect(world.sessions.get('next')?.handoff).toEqual(failed)
+  expect(world.logs.filter(entry => entry.text.includes(`the kept failure of handoff ${first} is dropped unrecorded: `))).toHaveLength(1)
+})
+
+// contract: a carry-over the lock-up starts whose handoff failure cannot be recorded, as when the cleared chat's session store refuses the unit and the handoff alike, ends the run all the same: op 1 answers mail not frozen, /flow handoff cancel resets the run and /flow handoff starts another
+test('a lock-up carry-over whose failure cannot be recorded ends the run, so mail flows, cancel resets it and a new handoff starts', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeBlankChat(on, fault)
+  await startSession($)
+  await runFlowCommand($, 'handoff')
+  await world.clock.settle()
+  const running = world.sessions.get('sid')?.handoff
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 't' })
   await endTurn($)
   await world.clock.settle()
-  expect(readHandoffReason(world)).toBe(`cleared and carried #1; the spawn record ${spawnFile(1)} is unreadable: the read failed (no implementation for fs.read); check ${spawnFile(1)} (this session is next)`)
+  // why: the document lands after the /handoff turn ended, so the lock-up, not that turn's end, carries the handoff over.
+  world.files.set(running?.state === 'running' ? running.document : '', 'Continue.')
+  await advanceTicks(world, 3)
+  fault.isArmed = false
+  expect(await askHandoff($)).toMatchObject({ kind: 'found', value: { mailFrozen: false } })
+  const cancelled = (await runFlowCommand($, 'handoff cancel')).text ?? ''
+  const started = (await runFlowCommand($, 'handoff')).text ?? ''
+  expect({ cleared: world.commands.includes('clear'), cancelled, started, record: world.sessions.get(world.chat.id)?.handoff?.state })
+    .toEqual({ cleared: true, cancelled: 'Handoff reset. Nothing was cleared.', started: expect.stringContaining('Continuing in a new session'), record: 'running' })
 })
 
-// contract: a two-issue unit whose one record is rebound and whose other write fails names both records, and the handoff is not completed
-test('a rebind whose second record\'s write fails shows the partial Handoff row naming both records', async ($, on) => {
-  const world = arrangeHandoff(on, ['next'], { session: { flow: 'fix', issues: [1, 2] }, renameFails: target => target === spawnFile(2) })
-  seedDelegation(world, 'coord', [1, 2])
-  await handOff($, world)
-  expect(readRecordedSession(world, 1)).toBe('next')
-  expect(readRecordedSession(world, 2)).toBe('sid')
-  expect(readHandoffReason(world)).toBe(`cleared and carried #1, #2; #1's spawn record ${spawnFile(1)} now names this session; #2's spawn record ${spawnFile(2)} was not changed `
-    + '(its write failed: rename failed), so this session is not #2\'s delegated unit; check that file')
-})
-
-// contract: a spawn record that is no valid record is never rewritten by the rebind: it stays byte-for-byte unchanged, and the Handoff row names it with its defect
-test('a spawn record that is no valid record is left unchanged by the rebind and named on the Handoff row', async ($, on) => {
-  const world = arrangeHandoff(on, ['next'])
-  seedDelegation(world, 'coord', [1])
-  const invalid = JSON.stringify({ isStarted: true, sessionId: 7 })
-  // why: written once the document is, since a unit whose own spawn record cannot be read has every tool but send denied by its cancel gate.
-  await handOff($, world, () => { world.files.set(spawnFile(1), invalid) })
-  expect(world.files.get(spawnFile(1))).toBe(invalid)
-  expect(readHandoffReason(world)).toBe(`cleared and carried #1; the spawn record ${spawnFile(1)} is unreadable: not a valid spawn record: \`sessionId\` is a number (7); `
-    + `check ${spawnFile(1)} (this session is next)`)
-})
-
-// contract: a rebind rename the spawn lock's holder never answered is worded as an unverified write, never rebound or unchanged
-test('a rebind rename the lock holder never answers is worded as an unverified write', async ($, on) => {
-  const fault = { isArmed: true }
-  const options: Options = {}
-  const world = arrangeHandoff(on, ['next'], options)
-  options.renameFails = target => {
-    if (fault.isArmed && target === spawnFile(1) && world.chat.id === 'next') {
-      fault.isArmed = false
-      world.hostLocks.kill(spawnLock, 'next')
-    }
-    return false
-  }
-  seedDelegation(world, 'coord', [1])
-  await handOff($, world)
-  expect(readHandoffReason(world)).toMatch(new RegExp(`^cleared and carried #1; whether ${spawnFile(1)} names session next is unreadable: its rename was never answered, `
-    + `so the write is unverified \\(.+\\); check ${spawnFile(1)} \\(this session is next\\)$`))
-})
-
-// contract: a rebind write whose outcome cannot be read back leaves the record unknown, never rebound or unchanged
-test('a rebind write that fails and cannot be read back shows the unknown Handoff row', async ($, on) => {
-  const options: Options = {}
-  options.renameFails = target => {
-    if (target !== spawnFile(1)) return false
-    options.failRead = path => path === spawnFile(1)
-    return true
-  }
-  const world = arrangeHandoff(on, ['next'], options)
-  seedDelegation(world, 'coord', [1])
-  await handOff($, world)
-  expect(readHandoffReason(world)).toBe(`cleared and carried #1; whether ${spawnFile(1)} names session next is unreadable: its write failed (rename failed), `
-    + `and reading it back failed: the read failed (no implementation for fs.read); check ${spawnFile(1)} (this session is next)`)
-})
-
-// contract: a spawn lock this process loses during the rebind leaves the record unknown or unchanged as established, never a completed handoff
-test('a spawn lock lost during the rebind shows no completed handoff', async ($, on) => {
-  const options: Options = {}
-  const world = arrangeHandoff(on, ['next'], options)
-  seedDelegation(world, 'coord', [1])
-  // why: the lock is lost as the rebind reads the record, before its write.
-  options.failRead = path => {
-    if (path === spawnFile(1) && world.chat.id === 'next') world.hostLocks.kill(spawnLock, 'next')
-    return false
-  }
-  await handOff($, world)
-  const record = readRecordedSession(world, 1)
-  expect([record, readHandoffReason(world)]).toEqual(record === 'sid'
-    ? ['sid', `cleared and carried #1; its spawn record ${spawnFile(1)} was not changed (this process lost the spawn lock before the write), so this session is not #1's delegated unit; check that file`]
-    : [record, `cleared and carried #1; whether ${spawnFile(1)} names session next is unreadable: this process lost the spawn lock during the rebind; `
-      + `check ${spawnFile(1)} (this session is next)`])
-})
-
-// contract: a rebind whose spawn lock is lost between staging its write and the rename never renames over the record a competing writer wrote meanwhile, and is not completed
-test('a rebind that loses the spawn lock between staging and rename leaves a competing writer\'s record in place', async ($, on) => {
-  const competitor = JSON.stringify({ isStarted: true, isPrompted: true, mode: 'default', model: 'default', sessionId: 'sid', effort: 'high', reason: 'escalated: competitor' })
-  // why: it acts at the rebind's staging write, before the rename.
-  const world = arrangeHandoff(on, ['next'], { afterWrite: path => {
-    if (world.chat.id === 'next' && path.startsWith(`${records}/spawn/.tmp-`) && world.hostLocks.kill(spawnLock, 'next')) world.files.set(spawnFile(1), competitor)
+// contract: /flow handoff cancel while this load carries a claimed handoff into the cleared chat is refused, saying so, and resets nothing: the continuation is still submitted
+test('/flow handoff cancel during a carry-over is refused and resets nothing', async ($, on) => {
+  const answer = { text: '' }
+  const world = arrangeHandoff(on, ['next'], { beforePromptSubmit: async text => {
+    if (text.startsWith(handoffResumeLead)) answer.text = (await runFlowCommand($, 'handoff cancel')).text ?? ''
   } })
-  seedDelegation(world, 'coord', [1])
+  await startSession($)
   await handOff($, world)
-  expect(world.files.get(spawnFile(1))).toBe(competitor)
-  expect(readHandoffReason(world)).toMatch(new RegExp(`^cleared and carried #1; (its spawn record ${spawnFile(1)} was not changed \\(this process lost the spawn lock before the write\\)`
-    + `|whether ${spawnFile(1)} names session next is unreadable: its rename was never answered, so the write is unverified \\(the lock holder ended before it answered the rename)`))
+  expect({ refused: answer.text.includes('A handoff is being carried into the cleared chat'), commands: world.commands,
+    continued: world.prompts.filter(text => text.startsWith(handoffResumeLead)).length }).toEqual({ refused: true, commands: ['handoff', 'clear'], continued: 1 })
 })
 
-// contract: the rebind decides from the local spawn records alone, so a scope whose native parent GitHub cannot answer never stops a record that names the cleared session from being rebound
-test('a handoff rebinds a record naming the cleared session even while GitHub cannot answer the scope\'s native parent', async ($, on) => {
-  const world = arrangeHandoff(on, ['next'], { session: { flow: 'fix', issues: [31] }, comments: { 31: [diagnosisComment] },
-    gh: args => args.some(arg => arg.includes('{number parent{')) ? { exitCode: 1, stderr: 'HTTP 502' } : undefined })
-  world.files.set(scopeFile('coord'), buildScope('coord', [3]))
-  markSpawned(world, [31])
-  await handOff($, world)
-  expect(readRecordedSession(world, 31)).toBe('next')
-  expect(readHandoffReason(world)).toBeUndefined()
-})
-
-// contract: when no record named the cleared session, a declared issue whose parent the issue sync has not recorded is read fresh from GitHub, so a parent outside every scope completes the handoff as undelegated
-test('a handoff whose record names another session reads an unrecorded parent fresh and completes as undelegated when no scope covers it', async ($, on) => {
-  const world = arrangeHandoff(on, ['next'], { session: { flow: 'fix', issues: [31] }, comments: { 31: [diagnosisComment] }, parents: { 31: 4 } })
-  world.files.set(scopeFile('coord'), buildScope('coord', [3]))
-  markSpawned(world, [31], 'third')
-  await handOff($, world)
-  expect(readRecordedSession(world, 31)).toBe('third')
-  expect(readHandoffReason(world)).toBeUndefined()
-})
-
-// contract: when no record named the cleared session and the scope read fails, the Handoff row says the record was not changed and that whether a scope covers the unit is unknown, never that it is undelegated, and the handoff is not completed
-test('a handoff whose record names another session while GitHub cannot answer the scope says whether a scope covers the unit is unknown', async ($, on) => {
-  // why: gh retries a 502 after host sleeps, which run on the test clock otherwise.
-  const world = arrangeHandoff(on, ['next'], { session: { flow: 'fix', issues: [31] }, comments: { 31: [diagnosisComment] }, isSleepInstant: true,
-    gh: args => args.some(arg => arg.includes('{number parent{')) ? { exitCode: 1, stderr: 'HTTP 502' } : undefined })
-  world.files.set(scopeFile('coord'), buildScope('coord', [3]))
-  markSpawned(world, [31], 'third')
-  await handOff($, world)
-  expect(readRecordedSession(world, 31)).toBe('third')
-  expect(readHandoffReason(world)).toMatch(new RegExp(`^cleared and carried #31; its spawn record ${spawnFile(31)} was not changed \\(it names session third\\), so this session `
-    + 'is not #31\'s delegated unit; check that file; whether a coordinator\'s scope covers #31 is unknown \\(.*ancestor chain.+; check [^;]+\\)$'))
-})
-
-// contract: a handoff whose rebind waits on the spawn lock when the mod reloads leaves the carried session's unknown note and no completed handoff
-test('a reload between the carry-over and the rebind leaves the unknown Handoff row and no completed handoff', async ($, on) => {
-  const world = arrangeHandoff(on)
-  seedDelegation(world, 'coord', [1])
-  holdSpawnLock(world)
-  await handOff($, world, undefined, () => awaitSpawnWaiter(world))
-  await reloadModule(createModuleHarness(world))
-  expect(readHandoffReason(world)).toBe('cleared and carried #1; the rebind of its spawn record to this session has not finished yet; if this row stays after the '
-    + 'continuation prompt, it did not finish in the load that cleared the session; check the sessionId of spawn/<issue>.json under working-agreement in '
-    + 'git rev-parse --git-common-dir against this session\'s id next')
-  expect(readRecordedSession(world, 1)).toBe('sid')
-  // why: the replaced load's rebind still waits on the lock, so it is let finish within the test.
-  releaseSpawnLock(world)
+// contract: /flow handoff after a plain /clear while a handoff waits for its document is refused, naming cancel, and starts nothing: the run this load holds is still under way
+test('/flow handoff after a plain /clear while a handoff waits for its document is refused', async ($, on) => {
+  const world = arrangeHandoff(on, ['next'])
+  await startSession($)
+  await runFlowCommand($, 'handoff')
   await world.clock.settle()
+  await startSkill($, 'handoff')
+  await $.turn.start({ text: handoffTurnText(world), turnId: 't' })
+  await endTurn($)
+  await world.clock.settle()
+  world.chat.id = 'next'
+  const answer = (await runFlowCommand($, 'handoff')).text ?? ''
+  expect({ answer, commands: world.commands }).toEqual({ answer: expect.stringContaining('/flow handoff cancel resets it'), commands: ['handoff'] })
+})
+
+// contract: /flow handoff while this load carries a claimed handoff into the cleared chat is refused, saying so, and starts nothing
+test('/flow handoff during a carry-over is refused and starts nothing', async ($, on) => {
+  const answer = { text: '' }
+  const world = arrangeHandoff(on, ['next'], { beforePromptSubmit: async text => {
+    if (text.startsWith(handoffResumeLead)) answer.text = (await runFlowCommand($, 'handoff')).text ?? ''
+  } })
+  await startSession($)
+  await handOff($, world)
+  expect({ refused: answer.text.includes('A handoff is being carried into the cleared chat'), handoff: world.sessions.get('next')?.handoff, commands: world.commands })
+    .toEqual({ refused: true, handoff: undefined, commands: ['handoff', 'clear'] })
+})
+
+// contract: a handoff cancelled and started again in the same millisecond gets a key of its own, though the cancel left no key on the record
+test('a handoff started again after a cancel in the same millisecond gets another key', async ($, on) => {
+  const world = arrangeHandoff(on)
+  await startSession($)
+  await runFlowCommand($, 'handoff')
+  const first = world.sessions.get('sid')?.handoff
+  await runFlowCommand($, 'handoff cancel')
+  await runFlowCommand($, 'handoff')
+  const second = world.sessions.get('sid')?.handoff
+  expect(first?.state === 'running' && second?.state === 'running' && first.key !== second.key).toBe(true)
+})
+
+// contract: a takeover kept because its write failed takes the chat over once the fault clears while the chat holds only its own carry-over not yet submitted, as a carry-over write that landed though it reported a failure leaves it: the unit stays, and the failure in its carry-over wording and its notice, owed once, replace the pending one
+test('a kept takeover meets its own carry-over not yet submitted, and the tick takes the chat over, owing one notice', { plugins: [nounCaller] }, async ($, on) => {
+  const fault = { isArmed: true }
+  const world = arrangeBlankChat(on, fault)
+  await startSession($)
+  await handOff($, world)
+  fault.isArmed = false
+  const key = world.sessions.get('sid')?.claim?.key ?? ''
+  world.seedChat('next', { ...world.sessions.get('next')!, unit: { branch: 'feature', issues: [1] }, carried: key,
+    handoffNotice: { kind: 'pending', key, document: '/tmp/handoff.md', isAutomatic: false } })
+  await advanceTicks(world, 1)
+  expect({ unit: world.sessions.get('next')?.unit?.branch, reason: readHandoffReason(world)?.startsWith('the carry-over failed after /clear (') })
+    .toEqual({ unit: 'feature', reason: true })
+  await expectOwedOnce($, world, key)
 })
 
 for (const failure of ['carry-over', 'prompt'] as const) {
@@ -516,9 +632,11 @@ for (const failure of ['carry-over', 'prompt'] as const) {
     expect(handoff?.state).toBe('failed')
     const reason = handoff?.state === 'failed' ? handoff.reason : ''
     expect(reason.length).toBeGreaterThan(0)
-    expect(views.at(-1)?.notes.find(note => note.key === 'Handoff')?.value).toBe(`not completed · ${reason}`)
+    // why: the row shows its action itself, so the reason's action tail is not shown twice.
+    const shown = reason.replace(`; ${rowKinds.handoff.action}`, '')
+    expect(views.at(-1)?.notes.find(note => note.key === 'Handoff')?.value).toBe(`not completed · ${shown}`)
     // why: one wording, shown once: the pane's note and the status row are the same fact.
-    expect(((await readFlowStatus($)) ?? '').split('\n').filter(line => line.startsWith('Handoff'))).toEqual([`Handoff     not completed · ${reason}`])
+    expect(((await readFlowStatus($)) ?? '').split('\n').filter(line => line.startsWith('Handoff'))).toEqual([`Handoff     not completed · ${shown}`])
   })
 }
 
@@ -584,39 +702,3 @@ for (const issues of [[], [1], [1, 2]]) {
     expect(briefs.join('\n')).not.toContain('follow-up on')
   })
 }
-
-// group: A unit's mail address across a handoff
-// contract: a handoff of an unmarked unit rebinds its spawn record keeping its mail epoch, so mail sent after it reaches the continuing session at the same address
-test('a handoff keeps the unit\'s mail epoch, and mail sent after it reaches the continuing session', async ($, on) => {
-  const world = arrangeHandoff(on)
-  seedDelegation(world, 'coord', [1])
-  const epoch = (JSON.parse(world.files.get(spawnFile(1)) ?? '{}') as Record<string, unknown>).mailEpoch
-  await handOff($, world)
-  await startSession($)
-  expect(JSON.parse(world.files.get(spawnFile(1)) ?? '{}')).toMatchObject({ sessionId: 'next', mailEpoch: epoch })
-  const resume = world.prompts.find(text => text.startsWith('Continue from the handoff document'))!
-  await enterOwnPrompt($, resume)
-  await $.turn.start({ text: resume, turnId: 'r' })
-  await $.turn.complete({ reason: 'answer', answer: '', durationMs: 0, isAborted: false, turnId: 'r' })
-  await world.clock.settle()
-  const port = { ...createTestPort(world), readSessionId: async () => 'coord' }
-  await sendMail(port, { kind: 'inform', to: unitAt(1), issue: 1, body: 'After the handoff.', from: 'coordinator-coord' })
-  expect(await enterNudge($, world)).toContain('After the handoff.')
-})
-
-// contract: a handoff of a unit a retirement marks rebinds nothing, names the retirement on the Handoff row, submits no continuation prompt, and its session makes no unit mailbox, at its opening or by a send
-test('a handoff of a unit a retirement marks rebinds nothing, reports it and submits no continuation prompt', async ($, on) => {
-  const world = arrangeHandoff(on)
-  seedDelegation(world, 'coord', [1])
-  const retiring = JSON.stringify({ ...JSON.parse(world.files.get(spawnFile(1)) ?? '{}') as object, retiring: '19700101T000000Z', retiringBranch: 'feature' })
-  for (const directory of [...world.directories].filter(each => each.startsWith(`${records}/mail/1_`))) world.directories.delete(directory)
-  // why: marked once the document is written, since a unit a retirement marks has every tool but send denied by its cancel gate.
-  await handOff($, world, () => { world.files.set(spawnFile(1), retiring) })
-  expect(world.files.get(spawnFile(1))).toBe(retiring)
-  expect(readHandoffReason(world)).toBe(`cleared and carried #1; its spawn record ${spawnFile(1)} was not changed: #1's unit is being retired (retirement 19700101T000000Z `
-    + 'is unfinished), so this session is not its delegated unit and goes on with no work of it')
-  expect(world.prompts.filter(text => text.startsWith('Continue from the handoff document'))).toEqual([])
-  await startSession($)
-  await callModTool($, 'send', { kind: 'inform', body: 'Still here.' })
-  expect([...world.directories, ...world.files.keys()].filter(path => path.startsWith(`${records}/mail/1_`))).toEqual([])
-})

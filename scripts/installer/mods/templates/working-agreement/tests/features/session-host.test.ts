@@ -1,16 +1,13 @@
 import { expect } from 'claude-code/testing'
 
-import { judgeSession, stampHost } from '../../hooks/core/host'
+import { stampHost } from '../../hooks/core/host'
+import { judgeSession } from '../../hooks/core/host-judge'
 import { readSessionLiveness } from '../../hooks/core/session-host'
 import { tickMs } from '../../hooks/core/timing'
-import { readUnitSession } from '../../hooks/core/spawn-record'
 import { createEmptySession } from '../../hooks/domain/records'
-import type { SessionRecord } from '../../hooks/domain/records'
-import { coordinator, guarded } from '../support/builders'
-import { readScope } from '../support/delegation'
-import { readFlowStatus, runFlowCommand, startSession } from '../support/helpers'
+import { coordinator } from '../support/builders'
+import { readFlowStatus, startSession, unitSession } from '../support/helpers'
 import { test } from '../support/kit'
-import { unitSession } from '../support/mail'
 import { createModuleHarness, newProcess } from '../support/reload'
 import type { ModuleHarness } from '../support/reload'
 import { buildScope, buildStat, coordinatorHost, createTestPort, createWorld, records, scopeFile, testEpoch } from '../support/world'
@@ -71,31 +68,13 @@ test('a unit session reusing a retired session id records its new host by its fi
   expect(await readSessionLiveness(createTestPort(world), unitSession)).toBe('live')
 })
 
-// contract: a unit session on an engine that refuses to read its own process's /proc files records its process by its first tick, and its coordinator judges it live
+// contract: a unit session on an engine that refuses to read its own process's /proc files records its process in the core's host/ by its first tick, and another session judges it live by that record
 test('a unit whose engine refuses reads of its own /proc files records its host by its first tick and is judged live', async (_$, on) => {
   // why: Claude Code 2.1.334 rejects a $.fs.read of any file under the engine's own /proc/<pid>/, /proc/self/ included, with UNHELD, while another process's stat reads as before.
   const world = arrange(on, { isOwnProcRefused: true })
-  // why: the unit has declared its flow, so its spawn record names a unit session readUnitSession can judge.
-  const identity = { branch: 'fix/12-x', issues: [12] }
-  const record: SessionRecord = { v: 1, sessionId: unitSession, unit: identity, units: [{ identity, skills: [], verifyRuns: [], runs: [] }], info: {}, blocked: { edits: 0 }, gh: 'unknown', isLong: false }
-  world.seedChat(unitSession, record)
   const harness = await startUnit(world)
   expect(JSON.parse(world.files.get(hostFile) ?? 'null')).toEqual({ ...coordinatorHost, pid: harness.pid, pidStart: String(harness.pid * 10) })
-  const port = createTestPort(world)
-  expect(await readSessionLiveness(port, unitSession)).toBe('live')
-  expect((await readUnitSession(port, 12, { live: true })).isOk).toBe(true)
-})
-
-// contract: a coordinator on an engine that refuses to read its own process's /proc files records its process in its scope at /flow delegate, and another session judges it live
-test('a coordinator whose engine refuses reads of its own /proc files keeps its host in its scope and is judged live', async ($, on) => {
-  const world = createWorld(on, { branch: 'feat' }, { session: coordinator, ...guarded(), isOwnProcRefused: true })
-  await runFlowCommand($, 'delegate #3')
-  const { host } = readScope(world) as { host?: typeof coordinatorHost }
-  expect(host).toEqual(coordinatorHost)
-  // why: a unit judges the scope's process from a process of its own, whose own /proc folder is the one its engine refuses.
-  world.ownPid.value = 301
-  world.chat.id = unitSession
-  expect(await judgeSession(createTestPort(world), 'sid', async () => host)).toBe('live')
+  expect(await readSessionLiveness(createTestPort(world), unitSession)).toBe('live')
 })
 
 // contract: a session whose own process identity cannot be read shows a Host fault naming why, and the fault clears once a tick reads it
@@ -152,7 +131,7 @@ test('judging another session from a process whose own /proc files are refused r
   expect(world.runs.filter(run => run.startsWith('cat '))).toEqual([])
 })
 
-// contract: a session whose engine refuses reads of its own /proc files reads its stat line through a child at most once per load
+// contract: a session whose engine refuses reads of its own /proc files reads its stat line through a child at most once per load, its later ticks included, and its record in host/ names its process
 test('a session whose engine refuses reads of its own /proc files runs cat once across its ticks', async ($, on) => {
   const world = createWorld(on, { branch: 'main' }, { session: coordinator, isOwnProcRefused: true })
   await startSession($)

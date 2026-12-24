@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import { test } from '../../support/kit'
 import { buildChanged, buildChangedCheckout, buildVerifyRun, buildWriteCall, diagnosisComment, fixed, verifyFile } from '../../support/builders'
-import { endTurn, inside, readFlowStatus, readPaneCurrentStep, readPromptContext, readSurfaces, releaseVerifyHolder, seedVerifyHolder } from '../../support/helpers'
+import { callModel, endTurn, inside, readFlowStatus, readPaneCurrentStep, readPromptContext, readSurfaces, releaseVerifyHolder, seedVerifyHolder } from '../../support/helpers'
 import type { Surfaces } from '../../support/helpers'
 import { common, createGate, createTestPort, createWorld, records, root } from '../../support/world'
 import { locatePosition } from '../../../hooks/core/position'
@@ -151,7 +151,7 @@ test('row 8: a Verify queued behind another session makes Verify current with no
   gate.open()
   const run = $.tool.call(verify)
   await world.clock.settle()
-  await expectVerifyRunning($, world, ' · Verify waiting (1 ahead)')
+  await expectVerifyRunning($, world, ' · Verify waiting (1 ahead, holder: unknown)')
   expect(world.views.at(-1)?.notes).toContainEqual({ kind: 'queue', key: 'Queue', value: 'Verify waiting: 1 ahead (holder: unknown)', severity: 'info' })
   releaseVerifyHolder(world)
   await world.clock.advance(1000)
@@ -174,7 +174,7 @@ test('row 8b: a Verify holding its turn while it waits for CI makes Verify curre
 })
 
 for (const [name, id, queue] of [
-  ['another ticket id of this session', 'sid/0-other-1 verify', ' · Verify waiting (1 ahead)'],
+  ['another ticket id of this session', 'sid/0-other-1 verify', ' · Verify waiting (1 ahead, holder: unknown)'],
   ['no ticket of this session', 'other/0-other-1 verify', ''],
 ] as [string, string, string][]) {
   // contract: a call whose exact ticket id the readable kernel list does not show claims nothing, even with another ticket of its session listed: the records decide
@@ -205,7 +205,7 @@ test('a waiting call on a tree the slice moved off claims nothing, and Code is c
   const run = $.tool.call(verify)
   await world.clock.settle()
   checkout.tree = 'two'
-  await expectCodeCurrent($, world, 'changed after Verify', ' · Verify waiting (1 ahead)')
+  await expectCodeCurrent($, world, 'changed after Verify', ' · Verify waiting (1 ahead, holder: unknown)')
   releaseVerifyHolder(world)
   await world.clock.advance(1000)
   expect((await run).result).toContain('The commands change the tree')
@@ -217,7 +217,7 @@ test('a listed ticket of this session with no record of its exact id claims noth
   const world = createWorld(on, buildChanged(), fixOptions({ verifyRuns: [passedBefore] }, gate))
   seedVerifyHolder(world)
   world.hostLocks.seed(lock, 'sid/1-other-1 verify', false)
-  await expectCodeCurrent($, world, 'changed after Verify', ' · Verify waiting (1 ahead)')
+  await expectCodeCurrent($, world, 'changed after Verify', ' · Verify waiting (1 ahead, holder: unknown)')
   gate.open()
 })
 
@@ -309,9 +309,11 @@ for (const [outcome, written, after] of [
       checkout.tree = written
     } }))
     gate.open()
+    // why: a typed /ponytail starts the skill without a tool call, so afterTool sees only the write.
+    await $.command.run({ command: 'ponytail', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
     await $.turn.start({ text: 'go', turnId: 't' })
     expect(readSurfaces(world)).toEqual({ pane: '▸ Commit', sidebar: '▸ Commit' })
-    await $.tool.call(buildWriteCall('src/a.ts'))
+    await callModel($, world, [buildWriteCall('src/a.ts')])
     expect(during).toEqual([{ pane: '▸ Code', sidebar: '▸ Code' }])
     expect(readPaneDetail(world, 'Code')).toBe('changed after Verify')
     await world.clock.settle()
@@ -333,6 +335,7 @@ for (const [tool, input] of [['Write', buildWriteCall('src/a.ts')], ['Bash', { t
     const world: World = createWorld(on, checkout, options)
     gate.open()
     await $.session.start({ cwd: root, surface: null, isInteractive: false })
+    await $.command.run({ command: 'ponytail', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
     await $.turn.start({ text: 'go', turnId: 't' })
     expect(readSurfaces(world)).toEqual({ pane: '▸ Commit', sidebar: '▸ Commit' })
     // why: the tick's full read waits on its GitHub issue read until the test opens it, as on a slow link.
@@ -341,7 +344,7 @@ for (const [tool, input] of [['Write', buildWriteCall('src/a.ts')], ['Bash', { t
     await world.clock.advance(60000)
     await world.clock.settle()
     expect(reads.issues > before).toBe(true)
-    const call = $.tool.call(input as never)
+    const call = callModel($, world, [input as never])
     await world.clock.settle()
     expect(during).toHaveLength(1)
     if (tool === 'Write') expect(during[0]).toEqual({ pane: '▸ Code', sidebar: '▸ Code' })
@@ -360,12 +363,13 @@ test('a Write starting while a full read is queued behind a running one waits on
   const world: World = createWorld(on, checkout, options)
   gate.open()
   await $.session.start({ cwd: root, surface: null, isInteractive: false })
+  await $.command.run({ command: 'ponytail', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
   await $.turn.start({ text: 'go', turnId: 't' })
   options.issueGate = github.promise
   await world.clock.advance(60000)
   // why: a watched ref changes while the tick's read waits on GitHub: its forced full read queues behind it.
   await $.classic.FileChanged({ file_path: `${common}/HEAD`, event: 'change' })
-  const call = $.tool.call(buildWriteCall('src/a.ts'))
+  const call = callModel($, world, [buildWriteCall('src/a.ts')])
   await world.clock.settle()
   expect(during).toEqual([{ pane: '▸ Code', sidebar: '▸ Code' }])
   github.open()

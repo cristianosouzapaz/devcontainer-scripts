@@ -11,9 +11,10 @@ import type { Result } from './result'
 export interface GitState { root: string; branch: string; head: string; base: string; isUpToDate: boolean }
 
 /**
- * Describes a checkout listed by git, retaining full branch refs and detached HEADs; a prunable one's directory is gone.
+ * Describes a checkout listed by git, retaining full branch refs and detached HEADs; a prunable one's directory is gone, and a locked one
+ * carries its lock reason.
  */
-export interface Worktree { root: string; head: string; branch: string; isPrunable: boolean }
+export interface Worktree { root: string; head: string; branch: string; isPrunable: boolean; lockReason?: string }
 
 /** Where a branch was proven cut from: the default branch, a local branch, or nothing its reflog proves. */
 export type Origin = { kind: 'default' } | { kind: 'branch'; branch: string } | { kind: 'unproven' }
@@ -226,7 +227,7 @@ async function readOriginHead(processes: ProcessPort): Promise<Read<string>> {
  * @param processes - The engine's process runner.
  * @returns The branch name, or the failed candidate read.
  */
-async function readBaseBranch(processes: ProcessPort): Promise<Answer<string>> {
+export async function readBaseBranch(processes: ProcessPort): Promise<Answer<string>> {
   for (const candidate of baseCandidates) {
     const read: Read<string> = candidate === originHead ? await readOriginHead(processes)
       : await readExactRef(processes, candidate).then(listed => listed.kind === 'found' ? { kind: 'found', value: candidate } : listed)
@@ -341,6 +342,17 @@ export async function judgeAncestry(processes: ProcessPort, base: string, tip: s
 }
 
 /**
+ * Tells whether git answers that the repository holds no object by this id; any other answer, or none, is not proof of absence.
+ * @param processes - The process runner.
+ * @param sha - The object id.
+ * @returns Whether git answered `<sha> missing`.
+ */
+export async function isObjectMissing(processes: ProcessPort, sha: string): Promise<boolean> {
+  const probe = await runProcess(processes, gitArgv(['cat-file', '--batch-check']), undefined, { stdin: `${sha}\n` })
+  return probe.isOk && probe.value.exitCode === 0 && probe.value.stdout.trim() === `${sha} missing`
+}
+
+/**
  * Judges whether any merged pull request's head is in a commit's history; only git's `missing` answer in a complete repository proves
  * an unreadable head absent, so never delivered.
  * @param processes - The process runner.
@@ -354,8 +366,7 @@ export async function judgeDelivered(processes: ProcessPort, heads: string[], ti
   const judged = await Promise.all(heads.map(async head => {
     const ancestry = await judgeAncestry(processes, head, tip)
     if (ancestry.kind !== 'unreadable') return succeed(ancestry.kind === 'yes')
-    const probe = await runProcess(processes, gitArgv(['cat-file', '--batch-check']), undefined, { stdin: `${head}\n` })
-    if (!probe.isOk || probe.value.exitCode !== 0 || probe.value.stdout.trim() !== `${head} missing`) return fail(describeReadFailure(ancestry.failure))
+    if (!await isObjectMissing(processes, head)) return fail(describeReadFailure(ancestry.failure))
     // why: a complete repository holds every commit HEAD reaches, but a shallow one may lack a commit beyond its boundary.
     const shallow = await runProcess(processes, gitArgv(['rev-parse', '--is-shallow-repository']))
     const answer = shallow.isOk && shallow.value.exitCode === 0 ? shallow.value.stdout.trim() : null
@@ -514,7 +525,8 @@ export async function listWorktrees(processes: ProcessPort): Promise<Result<Work
     return { root: lines.find(line => line.startsWith('worktree '))?.slice(9) ?? '',
       head: lines.find(line => line.startsWith('HEAD '))?.slice(5) ?? '',
       branch: lines.find(line => line.startsWith('branch '))?.slice(7) ?? '',
-      isPrunable: lines.some(line => line === 'prunable' || line.startsWith('prunable ')) }
+      isPrunable: lines.some(line => line === 'prunable' || line.startsWith('prunable ')),
+      ...lines.some(line => line.startsWith('locked ')) ? { lockReason: lines.find(line => line.startsWith('locked '))?.slice(7) ?? '' } : {} }
   }))
 }
 
@@ -801,6 +813,34 @@ async function readGitAnswer(processes: ProcessPort, args: string[], absent: num
   if (run.value.exitCode === 0) return succeed(run.value.stdout.trim())
   if (absent.includes(run.value.exitCode)) return succeed(null)
   return fail(run.value.stderr.trim().split('\n')[0] || `git exited ${run.value.exitCode}`)
+}
+
+/**
+ * Reads whether a local branch exists.
+ * @param processes - The engine's process runner.
+ * @param branch - The branch.
+ * @returns Whether `refs/heads/<branch>` exists, or why git could not tell.
+ */
+export async function readBranchExists(processes: ProcessPort, branch: string): Promise<Result<boolean>> {
+  // why: show-ref --verify exits 1 for no such ref, and anything else is a read git could not make.
+  const shown = await readGitAnswer(processes, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], [1])
+  return shown.isOk ? succeed(shown.value !== null) : shown
+}
+
+/**
+ * Lists the local branches and retired unit refs that still hold a commit.
+ * @param processes - The engine's process runner.
+ * @param sha - The commit.
+ * @returns The full names of the refs under `refs/heads/` or `refs/retired/` that contain it, none for a commit git no longer has, or why
+ * git could not tell.
+ */
+export async function readHoldingRefs(processes: ProcessPort, sha: string): Promise<Result<string[]>> {
+  // why: for-each-ref --contains fails on a commit git lacks, and a gc'd commit is held by no ref.
+  const known = await readGitAnswer(processes, ['rev-parse', '-q', '--verify', '--end-of-options', `${sha}^{commit}`], [1])
+  if (!known.isOk) return known
+  if (known.value === null) return succeed([])
+  const listed = await readGitAnswer(processes, ['for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/heads', 'refs/retired'])
+  return listed.isOk ? succeed((listed.value ?? '').split('\n').filter(Boolean)) : listed
 }
 
 /**

@@ -1,12 +1,14 @@
-import type { PublishFault } from '../domain/liveness'
+import type { PublishFault } from '../domain/process-faults'
 import { moduleState } from '../lib/module-state'
 import { formatError } from '../lib/result'
 import type { EnginePort } from './engine-port'
-import { UnansweredRenameError, hostLockPath, withHostLock } from './host-lock'
+import { UnansweredRenameError, withHostLock } from './host-lock'
+import { hostLockPath } from './record-paths'
 import type { HeldLock } from './host-lock'
-import { LostFenceError, readCommonDir } from './record-paths'
+import { readCommonDir } from './record-paths'
+import { LostFenceError } from './record-paths-pure'
 import { clearFault, raiseFault } from './fault-registry'
-import { describePublishFault } from '../domain/liveness'
+import { describePublishFault } from '../domain/process-faults'
 import { describeReadFailure } from '../domain/read-direction'
 
 /** How a fenced publish ended: written, written or not as its holder ended before answering the rename, or refused with nothing written. */

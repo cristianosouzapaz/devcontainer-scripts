@@ -1,0 +1,276 @@
+#!/bin/bash
+set -euo pipefail
+
+# The container's main process (the image CMD, under tini) and the only starter of herdr's
+# server; one per container, so a second one in the same run dir exits 1 at once. Once setup's
+# setup-complete stamp exists, on a live copy, it runs `herdr server` through the kit's wrapper,
+# with setup's session environment record, restarts it through the same gates after a backoff whenever it
+# exits, and on TERM or INT stops it at once, even during a hook or a probe, and exits 0. Each pass
+# writes its stamp, <run dir>/keeper, and, while the server is up, runs every executable of
+# keeper.d in name order, writing the stamp again after each. Passes are 1 s apart while no server
+# child exists, so the server starts within a second of setup completing, and _DEVKIT_PASS_PERIOD
+# seconds apart otherwise. The stamp holds heartbeat, state (waiting-for-setup, starting, up,
+# looping, not-live), exits, refusals and one hook.<name> line per hook still in keeper.d. Once
+# setup completed, it starts the server only while the live-copy marker reads live; on a copy not
+# live it starts none, its stamp reads not-live, and it checks the marker again at each 1 s pass.
+# Every path, the clock and every wait can be overridden through a _DEVKIT_* variable.
+
+# ----- SHARED UTILITIES LOADING -----------------------------------------------
+
+# why: readlink -f, so a symlink on PATH still finds the script tree
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+BOOTSTRAP_LIB_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")/../setup/lib" && pwd)"
+source "$BOOTSTRAP_LIB_DIR/loader.sh"
+
+# ----- INTERNAL CONSTANTS -----------------------------------------------------
+
+KEEPER_HERDR="${_DEVKIT_HERDR:-$(dirname -- "$SCRIPT_PATH")/herdr}"
+KEEPER_HOOK_DIR="${_DEVKIT_KEEPER_D:-$DEVCONTAINER_SCRIPTS_DIR/keeper.d}"
+KEEPER_SLEEP="${_DEVKIT_SLEEP:-sleep}"
+KEEPER_PASS_PERIOD="${_DEVKIT_PASS_PERIOD:-60}"
+# why: the wait while no server child exists, short so the server starts within a second of setup completing
+KEEPER_SETUP_POLL=1
+KEEPER_HOOK_BOUND="${_DEVKIT_HOOK_BOUND:-60}"
+KEEPER_PROBE_BOUND="${_DEVKIT_PROBE_BOUND:-5}"
+KEEPER_BACKOFF_CAP=60
+KEEPER_STABLE_UPTIME=600
+KEEPER_LOOPING_EXITS=3
+# why: the exit statuses kept in the stamp, so a server that never stays up cannot grow it without bound
+KEEPER_KEPT_STATUSES=20
+
+# ----- INTERNAL STATE ---------------------------------------------------------
+
+KEEPER_SERVER_PID=''
+KEEPER_SLEEP_PID=''
+KEEPER_STARTED=0
+KEEPER_BACKOFF=1
+KEEPER_STREAK=0
+KEEPER_STATE='waiting-for-setup'
+KEEPER_HEARTBEAT=0
+KEEPER_EXIT_COUNT=0
+KEEPER_REFUSALS=0
+declare -a KEEPER_STATUSES=()
+declare -A KEEPER_HOOKS=()
+
+# ----- FUNCTIONS --------------------------------------------------------------
+
+# keeper_stamp: prints the keeper's stamp
+# Stdout: the stamp, one key=value per line
+keeper_stamp() {
+	local name
+	printf 'heartbeat=%s\nstate=%s\nexits=%s%s\nrefusals=%s\n' "$KEEPER_HEARTBEAT" "$KEEPER_STATE" \
+		"$KEEPER_EXIT_COUNT" "${KEEPER_STATUSES[*]+": ${KEEPER_STATUSES[*]}"}" "$KEEPER_REFUSALS"
+	for name in "${!KEEPER_HOOKS[@]}"; do
+		printf 'hook.%s=%s\n' "$name" "${KEEPER_HOOKS[$name]}"
+	done | sort
+}
+
+# keeper_write_stamp: replaces the keeper's stamp; a failed write is only warned about, so it never stops the keeper
+keeper_write_stamp() {
+	atomic_write "${_DEVKIT_RUN_DIR}/keeper" keeper_stamp || log_warning "Could not write the keeper's stamp ${_DEVKIT_RUN_DIR}/keeper"
+}
+
+# keeper_session_env <array_name>: fills the named array with env's arguments for a clean environment: HOME, USER, LOGNAME and SHELL as sshd sets them, and the session record
+keeper_session_env() {
+	local -n env_ref="$1"
+	local -a record=()
+	local shell
+	devkit_read_session_env record
+	shell=$(getent passwd "$(id -u)" | cut -d: -f7 || true)
+	# why: sshd falls back to /bin/sh for an empty or missing passwd shell
+	# shellcheck disable=SC2034 # filled for the caller through the nameref
+	env_ref=(-i "HOME=${HOME:-/root}" "USER=$(id -un)" "LOGNAME=$(id -un)"
+		"SHELL=${shell:-/bin/sh}" "${record[@]}")
+}
+
+# keeper_run <command...>: runs the command in the background and waits for it, so a TERM or INT reaches its trap at once
+# Returns: the command's status
+keeper_run() {
+	"$@" 9>&- &
+	wait "$!"
+}
+
+# keeper_start_server: starts herdr's server in the background through the wrapper, in the session environment plus the wrapper's binary seam when set
+# Notes: its stderr goes to <run dir>/server.err, read back for herdr's "already running" refusal.
+keeper_start_server() {
+	local -a env_args=()
+	keeper_session_env env_args
+	env "${env_args[@]}" ${_DEVKIT_HERDR_BIN:+"_DEVKIT_HERDR_BIN=${_DEVKIT_HERDR_BIN}"} "$KEEPER_HERDR" server \
+		</dev/null 2>"${_DEVKIT_RUN_DIR}/server.err" 9>&- &
+	KEEPER_SERVER_PID=$!
+	KEEPER_STARTED=$(devkit_now)
+	KEEPER_STATE='starting'
+	((KEEPER_STREAK < KEEPER_LOOPING_EXITS)) || KEEPER_STATE='looping'
+	log_info "Started herdr's server (pid ${KEEPER_SERVER_PID})"
+}
+
+# keeper_server_up: succeeds when the server child is alive and herdr's API answers, within its bound, a call that never autospawns
+# Notes: past the bound the probe is killed with SIGKILL, since it has nothing to save.
+keeper_server_up() {
+	[[ -n "$KEEPER_SERVER_PID" ]] && kill -0 "$KEEPER_SERVER_PID" 2>/dev/null \
+		&& keeper_run timeout -s KILL "$KEEPER_PROBE_BOUND" "$KEEPER_HERDR" workspace list >/dev/null 2>&1
+}
+
+# keeper_run_hooks: drops the stamp lines of hooks gone from keeper.d, then runs every executable of keeper.d once, in name order, recording each one's status and last output line and writing the stamp after each
+# Notes: a hook gets no arguments and the session environment plus PERSISTENT_DATA_PROJECT_ROOT;
+#   its output goes to <run dir>/hook.out; past the bound, timeout kills its whole process group.
+#   A hook still running at TERM is left to its bound, and the container's stop ends it.
+keeper_run_hooks() {
+	local hook name output status out="${_DEVKIT_RUN_DIR}/hook.out"
+	local -a env_args=()
+	for name in "${!KEEPER_HOOKS[@]}"; do
+		[[ -f "$KEEPER_HOOK_DIR/$name" && -x "$KEEPER_HOOK_DIR/$name" ]] || unset "KEEPER_HOOKS[$name]"
+	done
+	keeper_session_env env_args
+	env_args+=("PERSISTENT_DATA_PROJECT_ROOT=$(persistent_data_root project)")
+	for hook in "$KEEPER_HOOK_DIR"/*; do
+		[[ -f "$hook" && -x "$hook" ]] || continue
+		name="${hook##*/}"
+		status=0
+		keeper_run env "${env_args[@]}" timeout -s KILL "$KEEPER_HOOK_BOUND" "$hook" </dev/null >"$out" 2>&1 || status=$?
+		output=$(<"$out") || output=''
+		output="${output##*$'\n'}"
+		KEEPER_HOOKS[$name]="${status}${output:+ ${output}}"
+		[[ "$status" -eq 0 ]] || log_warning "Pass hook ${name} failed with status ${status}${output:+: ${output}}"
+		KEEPER_HEARTBEAT=$(devkit_now)
+		keeper_write_stamp
+	done
+}
+
+# keeper_pass: writes the heartbeat, starts the server once setup completed on a copy whose live-copy marker reads live, and runs the pass hooks while it is up
+# Notes: a running server is never stopped when the marker changes: the switch fences the source
+#   before it stops the source's server.
+keeper_pass() {
+	local marker=''
+	KEEPER_HEARTBEAT=$(devkit_now)
+	if [[ -z "$KEEPER_SERVER_PID" ]]; then
+		if [[ ! -e "${_DEVKIT_RUN_DIR}/setup-complete" ]]; then
+			KEEPER_STATE='waiting-for-setup'
+		elif ! marker=$(live_copy_marker_state) || [[ "$marker" != live ]]; then
+			[[ "$KEEPER_STATE" == not-live ]] \
+				|| log_warning "This copy is not live: its live-copy marker reads ${marker:-unreadable}, so the devkit keeper starts no herdr server on it; run devkit-switch status on the PC to see which machine is live."
+			KEEPER_STATE='not-live'
+		else
+			keeper_start_server
+		fi
+	fi
+	if keeper_server_up; then
+		if ((KEEPER_HEARTBEAT - KEEPER_STARTED >= KEEPER_STABLE_UPTIME)); then
+			KEEPER_STREAK=0
+			KEEPER_BACKOFF=1
+		fi
+		((KEEPER_STREAK >= KEEPER_LOOPING_EXITS)) || KEEPER_STATE='up'
+		keeper_run_hooks
+	elif [[ -n "$KEEPER_SERVER_PID" ]] && ((KEEPER_STREAK < KEEPER_LOOPING_EXITS)); then
+		KEEPER_STATE='starting'
+	fi
+	keeper_write_stamp
+}
+
+# keeper_sleep <seconds>: sleeps in the background, so a TERM or INT reaches its trap at once
+keeper_sleep() {
+	"$KEEPER_SLEEP" "$1" 9>&- &
+	KEEPER_SLEEP_PID=$!
+	wait "$KEEPER_SLEEP_PID" || true
+	KEEPER_SLEEP_PID=''
+}
+
+# keeper_stop_sleep: ends a pending background sleep and reaps it
+keeper_stop_sleep() {
+	[[ -n "$KEEPER_SLEEP_PID" ]] || return 0
+	kill "$KEEPER_SLEEP_PID" 2>/dev/null || true
+	wait "$KEEPER_SLEEP_PID" 2>/dev/null || true
+	KEEPER_SLEEP_PID=''
+}
+
+# keeper_on_exit <status>: records a server exit and sleeps its backoff; the pass that follows restarts the server through the setup and live gates
+keeper_on_exit() {
+	local status="$1" now
+	now=$(devkit_now)
+	KEEPER_SERVER_PID=''
+	if ((now - KEEPER_STARTED >= KEEPER_STABLE_UPTIME)); then
+		KEEPER_STREAK=0
+		KEEPER_BACKOFF=1
+	fi
+	KEEPER_STREAK=$((KEEPER_STREAK + 1))
+	KEEPER_EXIT_COUNT=$((KEEPER_EXIT_COUNT + 1))
+	KEEPER_STATUSES+=("$status")
+	((${#KEEPER_STATUSES[@]} <= KEEPER_KEPT_STATUSES)) || KEEPER_STATUSES=("${KEEPER_STATUSES[@]:1}")
+	if grep -qF 'herdr server is already running' "${_DEVKIT_RUN_DIR}/server.err" 2>/dev/null; then
+		KEEPER_REFUSALS=$((KEEPER_REFUSALS + 1))
+	fi
+	if ((KEEPER_STREAK >= KEEPER_LOOPING_EXITS)); then
+		KEEPER_STATE='looping'
+	elif [[ "$KEEPER_STATE" == looping ]]; then
+		KEEPER_STATE='starting'
+	fi
+	keeper_write_stamp
+	log_warning "herdr's server exited with status ${status}; restarting it after a ${KEEPER_BACKOFF} s backoff, once setup has completed on a live copy"
+	keeper_sleep "$KEEPER_BACKOFF"
+	KEEPER_BACKOFF=$((KEEPER_BACKOFF * 2 > KEEPER_BACKOFF_CAP ? KEEPER_BACKOFF_CAP : KEEPER_BACKOFF * 2))
+}
+
+# keeper_wait: waits 1 s while no server child exists, else one pass period, or less when the server exits first, which it then handles
+keeper_wait() {
+	local done_pid='' status=0
+	if [[ -z "$KEEPER_SERVER_PID" ]]; then
+		keeper_sleep "$KEEPER_SETUP_POLL"
+		return 0
+	fi
+	# why: a server reaped during a hook's or probe's wait is invisible to wait -n, while wait <pid> still returns its saved status
+	if ! kill -0 "$KEEPER_SERVER_PID" 2>/dev/null; then
+		wait "$KEEPER_SERVER_PID" || status=$?
+		keeper_on_exit "$status"
+		return 0
+	fi
+	"$KEEPER_SLEEP" "$KEEPER_PASS_PERIOD" 9>&- &
+	KEEPER_SLEEP_PID=$!
+	wait -n -p done_pid "$KEEPER_SERVER_PID" "$KEEPER_SLEEP_PID" || status=$?
+	if [[ "$done_pid" == "$KEEPER_SERVER_PID" ]]; then
+		keeper_stop_sleep
+		keeper_on_exit "$status"
+	else
+		KEEPER_SLEEP_PID=''
+	fi
+}
+
+# keeper_stop: the TERM and INT handler; stops the server, waits for it to save and exit, then exits 0
+keeper_stop() {
+	keeper_stop_sleep
+	if [[ -n "$KEEPER_SERVER_PID" ]]; then
+		kill -TERM "$KEEPER_SERVER_PID" 2>/dev/null || true
+		wait "$KEEPER_SERVER_PID" 2>/dev/null || true
+	fi
+	exit 0
+}
+
+# main: refuses to run beside another keeper, then replaces the stamp, runs the first pass at once, then a pass after each wait until TERM or INT
+# Notes: the flock lock belongs to the open file description and ends with every process holding it,
+#   so the lock file a docker stop leaves in /run/devkit never blocks the next start. The lock is fd 9,
+#   fixed so every child is started with it closed (9>&-), even when it could not be opened: a child
+#   holding it would keep the lock past the keeper and refuse the next one.
+main() {
+	local lock="${_DEVKIT_RUN_DIR}/keeper.lock" lock_status=0
+	trap keeper_stop TERM INT
+	devkit_ensure_run_dir
+	# why: >> never truncates, and the group's stderr redirection keeps the shell's own open error out of the log
+	if ! { exec 9>>"$lock"; } 2>/dev/null; then
+		log_warning "Could not open ${lock}; a second keeper will not be refused"
+	else
+		flock -n 9 || lock_status=$?
+		# why: flock -n exits 1 only when another holder has the lock; any other status is an error of the check itself
+		if ((lock_status == 1)); then
+			log_error "Another devkit keeper already runs in this container (it holds ${lock}); this one exits without changing anything."
+			exit 1
+		fi
+		((lock_status == 0)) || log_warning "Could not lock ${lock} (flock exited with status ${lock_status}); a second keeper will not be refused"
+	fi
+	while :; do
+		keeper_pass
+		keeper_wait
+	done
+}
+
+# ----- ENTRY POINT ------------------------------------------------------------
+
+main "$@"

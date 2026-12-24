@@ -3,8 +3,10 @@ set -euo pipefail
 
 # Stable BROWSER and GH_BROWSER target for long-lived terminal sessions: opens the URLs through a
 # live editor connection resolved at every call (see setup/lib/editor.sh). DEVCONTAINER_EDITOR
-# picks the editor; exit codes follow xdg-open: 1 without a URL, 3 when no live editor is found, 4
-# when it rejects the call.
+# picks the editor. With no live editor (a headless session) it prints the URL to open by hand
+# and exits 0; other exit codes follow xdg-open: 1 without a URL, 3 when the editor manifests are
+# unusable, 4 when the editor CLI exits non-zero (for an open, VS Code's CLI does that only when it
+# cannot reach the editor's server).
 
 # ----- SHARED UTILITIES LOADING -----------------------------------------------
 
@@ -17,10 +19,20 @@ source "$BOOTSTRAP_LIB_DIR/loader.sh"
 
 # main <url...>: opens the URLs on the host through the editor's open-URL argument
 main() {
-	local status=0
+	local status=0 selected
+	local -a ids=()
 	if [[ $# -eq 0 ]]; then
 		log_error "Usage: devcontainer-browser <url>"
 		exit 1
+	fi
+	selected=$(editor_select "${DEVCONTAINER_EDITOR:-}") || exit 3
+	mapfile -t ids <<< "$selected"
+	# why: no live editor is a headless session, not an error: the caller (gh auth login --web) goes on with the printed URL
+	if ! editor_resolve "${ids[@]}" >/dev/null; then
+		log_debug "No live editor connection; looked at $(editor_search_places "${ids[@]}")"
+		log_info "Open this URL in your browser:"
+		log_detail "$*"
+		exit 0
 	fi
 	editor_run '' openUrlArgument "$@" || status=$?
 	if [[ $status -ne 0 ]]; then

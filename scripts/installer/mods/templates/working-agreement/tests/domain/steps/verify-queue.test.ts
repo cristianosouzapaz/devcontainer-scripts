@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 import { buildChangedCheckout } from '../../support/builders'
 
 import type { EnginePort } from '../../../hooks/core/engine-port'
-import { hostLockPath } from '../../../hooks/core/host-lock'
+import { hostLockPath } from '../../../hooks/core/record-paths'
 import type { HostLockOutcome } from '../../../hooks/core/host-lock'
 import { readVerifyLock, readVerifyQueue, waitCiIdle, withVerifyTurn } from '../../../hooks/core/verify-queue'
 import type { VerifyWait } from '../../../hooks/core/verify-queue'
@@ -72,7 +72,7 @@ test('a queued Verify shows its place everywhere and runs when the holder finish
   const run = $.tool.call(verify)
   await world.clock.settle()
   expect(world.views.at(-1)?.notes).toContainEqual({ kind: 'queue', key: 'Queue', value: 'Verify waiting: 1 ahead (holder: unknown)', severity: 'info' })
-  expect(world.runs.some(command => command.startsWith('herdr ') && command.includes('· Verify waiting (1 ahead)'))).toBe(true)
+  expect(world.runs.some(command => command.startsWith('herdr ') && command.includes('· Verify waiting (1 ahead, holder: unknown)'))).toBe(true)
   // why: the wait is another session's run, so nobody has to act: the note stays info, and status shows it once.
   expect(((await readFlowStatus($)) ?? '').split('\n').filter(line => line.includes('1 ahead'))).toEqual(['Queue       Verify waiting: 1 ahead (holder: unknown)'])
   expect(world.sessions.get('sid')?.units[0]?.verifyRuns ?? []).toEqual([])
@@ -275,7 +275,7 @@ test('a run waiting in the queue shows Run waiting with the holder, in the pane 
   // why: the seeded holder's ticket names no kind, as a session older than the kinds writes it, so its kind is unknown.
   expect(world.views.at(-1)?.notes).toContainEqual({ kind: 'queue', key: 'Queue', value: 'Run waiting: 1 ahead (holder: unknown)', severity: 'info' })
   expect(world.views.at(-1)?.notes.some(note => note.key === 'Verify')).toBe(false)
-  expect(world.runs.some(command => command.startsWith('herdr ') && command.includes('· Run waiting (1 ahead)'))).toBe(true)
+  expect(world.runs.some(command => command.startsWith('herdr ') && command.includes('· Run waiting (1 ahead, holder: unknown)'))).toBe(true)
   releaseVerifyHolder(world)
   await world.clock.advance(1000)
   expect((await run).result).toContain('red recorded')
@@ -309,8 +309,8 @@ test('a waiter names the holder by call and issues, and a merge gate waits by na
   await world.clock.advance(1)
   const gate = queue(world, 'gate', undefined, 'merge gate')
   await world.clock.advance(1)
-  expect(await readQueueLine(sessionPort(world, 'run'))).toEqual({ kind: 'waiting', pane: 'Run waiting: 1 ahead (holder: #731 verify)', sidebar: 'Run waiting (1 ahead)' })
-  expect(await readQueueLine(sessionPort(world, 'gate'))).toEqual({ kind: 'waiting', pane: 'Merge gate waiting: 2 ahead (holder: #731 verify)', sidebar: 'Merge gate waiting (2 ahead)' })
+  expect(await readQueueLine(sessionPort(world, 'run'))).toEqual({ kind: 'waiting', pane: 'Run waiting: 1 ahead (holder: #731 verify)', sidebar: 'Run waiting (1 ahead, holder: #731 verify)' })
+  expect(await readQueueLine(sessionPort(world, 'gate'))).toEqual({ kind: 'waiting', pane: 'Merge gate waiting: 2 ahead (holder: #731 verify)', sidebar: 'Merge gate waiting (2 ahead, holder: #731 verify)' })
   release.open()
   await world.clock.advance(1000)
   expect((await holding).kind).toBe('done')
@@ -341,8 +341,8 @@ test('a waiter or holder of unknown call names no call', async (_$, on) => {
   const world = createWorld(on, { ...changed }, approved)
   world.hostLocks.seed(lock, 'waiter/1', false)
   world.hostLocks.seed(lock, 'holder/1')
-  expect(await readQueueLine(sessionPort(world, 'waiter'))).toEqual({ kind: 'waiting', pane: 'Waiting: 1 ahead (holder: unknown)', sidebar: 'Waiting (1 ahead)' })
-  world.files.set(hostLockPath(common, 'verify.ci'), 'holder/1')
+  expect(await readQueueLine(sessionPort(world, 'waiter'))).toEqual({ kind: 'waiting', pane: 'Waiting: 1 ahead (holder: unknown)', sidebar: 'Waiting (1 ahead, holder: unknown)' })
+  world.files.set(hostLockPath(common, 'verify.ci-holder-1'), 'holder/1')
   expect(await readQueueLine(sessionPort(world, 'holder'))).toEqual({ kind: 'waiting', pane: 'Holds the queue, waiting for CI', sidebar: 'Waiting for CI' })
 })
 
@@ -385,12 +385,14 @@ test('an unreadable queue list shows the Queue row as unreadable, never as no wa
 
 // contract: a CI marker that cannot be read while this session's Verify holds the queue for CI shows a warn queue-unreadable row naming the marker, drawn in the warning colour; a marker proven absent shows no row
 test('an unreadable CI marker shows the Queue row as unreadable, and an absent one shows none', async ($, on) => {
-  const marker = hostLockPath(common, 'verify.ci')
+  // why: each hold writes its own marker, named by its ticket, so the test finds it once the holder wrote it.
+  const isMarker = (path: string): boolean => path.startsWith(hostLockPath(common, 'verify.ci-'))
   const state = { isFailing: false }
-  const options: Options = { ...waitingForCi([{ status: 'in_progress', labels: ['home'] }]), failRead: path => state.isFailing && path === marker }
+  const options: Options = { ...waitingForCi([{ status: 'in_progress', labels: ['home'] }]), failRead: path => state.isFailing && isMarker(path) }
   const world = createWorld(on, { ...changed }, options)
   const run = $.tool.call(verify)
   await world.clock.settle()
+  const marker = [...world.files.keys()].find(isMarker) ?? 'no marker'
   state.isFailing = true
   expect(await readFlowStatus($)).toContain(`the CI marker ${marker} is unreadable`)
   await world.clock.advance(1000)

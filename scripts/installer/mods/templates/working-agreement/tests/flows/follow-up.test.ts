@@ -2,7 +2,7 @@ import { expect } from 'claude-code/testing'
 
 import { test } from '../support/kit'
 import { buildParentGraph, buildParentPullRequest, buildWriteCall, noFlow, verifyFile } from '../support/builders'
-import { completeDelivery, declareFlow, readCurrentStep, readFlowStatus, runFlowCommand } from '../support/helpers'
+import { callModel, completeDelivery, declareFlow, readCurrentStep, readFlowStatus, runFlowCommand, startPonytail } from '../support/helpers'
 import { buildRoundPullRequest, withCommit } from '../support/parallel-worktrees'
 import { createWorld, linearGraph } from '../support/world'
 import type { Checkout, Options } from '../support/world'
@@ -10,11 +10,12 @@ import type { Checkout, Options } from '../support/world'
 test('a user-declared Follow-up starts at Code and permits file writes', async ($, on) => {
   const git: Checkout = { branch: 'feat-1' }
   const options: Options = { session: noFlow, verifyFile, closingPrs: { 1: [{ number: 5, state: 'OPEN', headRefName: 'feat-1', isCrossRepository: false, baseRepository: { nameWithOwner: 'owner/repo' } }] } }
-  createWorld(on, git, options)
+  const world = createWorld(on, git, options)
   await runFlowCommand($, 'follow-up #1')
   expect(await readCurrentStep($)).toBe('Code')
 
-  expect((await $.tool.call(buildWriteCall('src/a.ts'))).deny).toBeUndefined()
+  await startPonytail($, world)
+  expect((await callModel($, world, [buildWriteCall('src/a.ts')]))[0]?.deny).toBeUndefined()
 })
 
 test('a Follow-up unit runs from Code to a merged PR', async ($, on) => {
@@ -42,7 +43,7 @@ const followUpChildCheckout = (graph = buildParentGraph()): Checkout => ({ branc
 
 test("a Follow-up child is integrated by the user's merge and its issue is required by the parent's Close out", async ($, on) => {
   const checkout = followUpChildCheckout()
-  const options: Options = { session: noFlow, closingPrs: { 1: [parentClosing] }, parents: { 1: 60 }, holders: { 60: 'par' } }
+  const options: Options = { session: noFlow, closingPrs: { 1: [parentClosing] }, parents: { 1: 60 }, declaredHolders: { 60: 'par' } }
   const world = createWorld(on, checkout, options)
   expect((await runFlowCommand($, 'follow-up #1')).text).toContain('base from par (branch reflog)')
   await runFlowCommand($, 'skip verify covered by the parent')
