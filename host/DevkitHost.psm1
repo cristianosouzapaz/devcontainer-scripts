@@ -16,8 +16,8 @@
 #   pinned together by the release pipeline. The digest is used only while the shipped runner/
 #   files still have that content tag; otherwise, when both are empty, or when its pull fails, the
 #   runner is built from the files shipped beside this module, on the target daemon
-$script:RunnerImage = ''
-$script:RunnerContentTag = ''
+$script:RunnerImage = 'ghcr.io/cristianosouzapaz/devkit-runner@sha256:59b183f076af7c4e1f3aaf9325585fd0efc955c81dbc4239a8bae8239cfeb51f'
+$script:RunnerContentTag = '8fb77a153c05'
 
 $script:SharedVolume = 'devcontainer-shared-data'
 
